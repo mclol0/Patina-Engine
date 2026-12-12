@@ -35,6 +35,7 @@ pub mod text;
 pub mod tilemap;
 pub mod ttf_msdf;
 pub mod ui;
+pub mod visibility2d;
 pub mod water;
 
 pub use anim::{
@@ -117,5 +118,11 @@ pub use ttf_msdf::{
 pub use ui::{
     ClipStack2d, IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8,
     intersect_clip_rect_2d,
+};
+pub use visibility2d::{
+    FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, GpuFogOfWar2dUniform,
+    MAX_FOW_GRID_DIM, MAX_VISIBILITY_INDICES_2D, MAX_VISIBILITY_VERTICES_2D,
+    VISIBILITY_MASK_2D_WGSL, VisibilityPolygon2d, VisibilityVertex2d,
+    compute_visibility_polygon_2d,
 };
 pub use water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};

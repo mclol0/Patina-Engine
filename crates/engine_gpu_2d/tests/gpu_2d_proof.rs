@@ -4400,3 +4400,243 @@ fn live_2d_color_lut_gameboy_cube_crt_scanlines_curvature_and_recovery() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_visibility_polygon_fog_of_war_iris_wipe_resize_and_recovery() {
+    use engine_gpu_2d::{
+        FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, ShadowSegment2d, VisibilityPolygon2d,
+        compute_visibility_polygon_2d,
+    };
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [220, 175, 55, 255], // bright warm golden floor across entire map
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let red_tex = renderer
+        .register_rgba8_texture(&mut gpu, "fow_red", 2, 2, &make_solid([235, 64, 58, 255]))
+        .unwrap();
+    let ui_tex = renderer
+        .register_rgba8_texture(&mut gpu, "fow_ui", 2, 2, &make_solid([250, 250, 250, 255]))
+        .unwrap();
+
+    let mut left_carpet = Sprite2d::new(red_tex, [8.0, 8.0], [66.0, 74.0]);
+    left_carpet.layer = Layer2d::GROUND;
+    left_carpet.stable_id = 1;
+    let mut right_carpet = Sprite2d::new(red_tex, [86.0, 8.0], [66.0, 74.0]);
+    right_carpet.layer = Layer2d::GROUND;
+    right_carpet.stable_id = 2;
+    let mut ui_badge = Sprite2d::new(ui_tex, [136.0, 4.0], [18.0, 12.0]);
+    ui_badge.layer = Layer2d::UI;
+    ui_badge.stable_id = 3;
+    let sprites = [left_carpet, right_carpet, ui_badge];
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // Vertical wall splitting the room at x = 80 (y in [6..84])
+    let wall = ShadowSegment2d::new([80.0, 6.0], [80.0, 84.0]);
+    let mut grid = FogOfWarGrid2d::new(40, 23, [0.0, 0.0], 4.0);
+
+    // Explorer starts top-left (22, 22) -> reveals explored memory there, then walks to (52, 58).
+    let poly_prev = compute_visibility_polygon_2d([22.0, 22.0], 22.0, &[wall], None, 0.15);
+    grid.reveal_polygon(&poly_prev);
+    let poly_now = compute_visibility_polygon_2d([52.0, 58.0], 48.0, &[wall], None, 0.15);
+    grid.reveal_polygon(&poly_now);
+
+    assert!(poly_now.contains_point_world([62.0, 58.0]));
+    assert!(!poly_now.contains_point_world([96.0, 58.0]));
+    assert!(grid.is_explored_world([22.0, 22.0]));
+    assert!(!grid.is_explored_world([96.0, 58.0]));
+
+    let fow_pass = FogOfWar2dPass {
+        settings: FogOfWar2dSettings::tactical_rpg(),
+        polygons: std::slice::from_ref(&poly_now),
+        explored_grid: Some(&grid),
+    };
+    let (fow_tex, fow_stats) = renderer
+        .render_scene_2d_with_fog_of_war(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&fow_pass),
+        )
+        .unwrap();
+    assert!(fow_stats.fog_of_war_active);
+    let rgba_fow = gpu.readback_rgba8(fow_tex).unwrap();
+
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * W + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // Zone 1: Live visible pixel right in front of observer (56, 58) -> full bright red carpet!
+    let live_px = px(&rgba_fow, 56, 58);
+    assert!(
+        live_px[0] >= 220 && live_px[1] <= 80,
+        "live visible zone must stay full color, got {live_px:?}"
+    );
+
+    // Zone 2: Explored-but-not-currently-visible pixel at (22, 22) -> dimmed cool explored memory!
+    let explored_px = px(&rgba_fow, 22, 22);
+    let explored_luma = u16::from(explored_px[0]) + u16::from(explored_px[1]) + u16::from(explored_px[2]);
+    assert!(
+        (22..=120).contains(&explored_px[0]) && (65..=260).contains(&explored_luma),
+        "explored memory must be distinctly dimmer than live view yet brighter than shroud: {explored_px:?}"
+    );
+
+    // Zone 3: Directly behind wall at (96, 58) (only 44 px from observer < 48 radius!) -> dark shroud!
+    let behind_wall_px = px(&rgba_fow, 96, 58);
+    assert!(
+        behind_wall_px[0] <= 18 && behind_wall_px[1] <= 20 && behind_wall_px[2] <= 30,
+        "wall occluder must block live visibility completely (got {behind_wall_px:?})"
+    );
+
+    // Zone 4: Layer2d::UI badge over unexplored shroud at (144, 10) -> stays crisp pure white!
+    let ui_px = px(&rgba_fow, 144, 10);
+    assert_eq!(
+        ui_px,
+        [250, 250, 250, 255],
+        "Layer2d::UI must composite un-fogged on top of Fog-of-War"
+    );
+
+    // 2. Cinematic Iris-Wipe transition to pure black (explored_grid = None)
+    let iris_poly = VisibilityPolygon2d::circle([80.0, 45.0], 24.0, 48, 0.04);
+    let iris_pass = FogOfWar2dPass {
+        settings: FogOfWar2dSettings::iris_wipe(),
+        polygons: std::slice::from_ref(&iris_poly),
+        explored_grid: None,
+    };
+    let (iris_tex, _) = renderer
+        .render_scene_2d_with_fog_of_war(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&iris_pass),
+        )
+        .unwrap();
+    let rgba_iris = gpu.readback_rgba8(iris_tex).unwrap();
+    let iris_center = px(&rgba_iris, 80, 45);
+    let iris_corner = px(&rgba_iris, 10, 10);
+    let iris_ui = px(&rgba_iris, 144, 10);
+    assert!(
+        iris_center[0] >= 200 && iris_center[1] >= 150,
+        "iris center must show full-color scene, got {iris_center:?}"
+    );
+    assert_eq!(
+        iris_corner,
+        [0, 0, 0, 255],
+        "outside iris wipe must be pure black"
+    );
+    assert_eq!(iris_ui, [250, 250, 250, 255], "UI stays crisp over iris wipe");
+
+    // 3. Live viewport resize() roundtrip (160x90 -> 200x112 -> 160x90)
+    renderer.resize(&mut gpu, 200, 112).unwrap();
+    let _ = renderer
+        .render_scene_2d_with_fog_of_war(
+            &mut gpu,
+            &Camera2d {
+                center: [80.0, 45.0],
+                viewport_px: [200, 112],
+                snap_to_texels: true,
+            },
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&fow_pass),
+        )
+        .unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (resized_tex, _) = renderer
+        .render_scene_2d_with_fog_of_war(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&fow_pass),
+        )
+        .unwrap();
+    assert_eq!(
+        rgba_fow,
+        gpu.readback_rgba8(resized_tex).unwrap(),
+        "Fog-of-War must roundtrip resize bit-identically"
+    );
+
+    // 4. Live device-loss recovery reproduces bit-identical Fog-of-War & explored grid!
+    gpu.recreate_device_blocking()
+        .expect("device loss recovery for 2D Fog-of-War");
+    let (rec_tex, _) = renderer
+        .render_scene_2d_with_fog_of_war(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&fow_pass),
+        )
+        .unwrap();
+    assert_eq!(
+        rgba_fow,
+        gpu.readback_rgba8(rec_tex).unwrap(),
+        "device-loss recovery must reproduce 2D Fog-of-War bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] fog_of_war_visibility_2d_ok: backend={:?} live={live_px:?} explored={explored_px:?} behind_wall={behind_wall_px:?} ui={ui_px:?} iris_center={iris_center:?} iris_corner={iris_corner:?} resize_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

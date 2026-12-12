@@ -37,6 +37,11 @@ use crate::sdf_font::{
 };
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, SortKey2d};
+use crate::visibility2d::{
+    FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWarGrid2d, GpuFogOfWar2dUniform,
+    MAX_VISIBILITY_INDICES_2D, MAX_VISIBILITY_VERTICES_2D, VISIBILITY_MASK_2D_WGSL,
+    VisibilityVertex2d,
+};
 use crate::water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};
 
 /// Maximum texture slots inside the 2D sprite [`TextureTable`] (slot `0` is reserved error checker).
@@ -336,6 +341,8 @@ pub struct FrameStats2d {
     pub used_compute_lighting: bool,
     /// Whether the 2D post-FX bloom/color-grading pass executed this frame.
     pub postfx_active: bool,
+    /// Whether the lazy 2D visibility & Fog-of-War shroud pass executed this frame.
+    pub fog_of_war_active: bool,
 }
 
 struct CoreSprites2dFeature;
@@ -2367,6 +2374,324 @@ impl Mesh2dResources {
     }
 }
 
+struct FogOfWar2dResources {
+    vis_mask_tex: TextureHandle,
+    snapshot_tex: TextureHandle,
+    explored_tex: TextureHandle,
+    explored_dim: [u32; 2],
+    linear_sampler: SamplerHandle,
+    vtx_buf: BufferHandle,
+    idx_buf: BufferHandle,
+    fog_ubo: BufferHandle,
+    mask_shader: engine_gpu::ShaderHandle,
+    mask_pipe: RenderPipelineHandle,
+    comp_bgl: BindGroupLayoutHandle,
+    comp_bg: BindGroupHandle,
+    comp_shader: engine_gpu::ShaderHandle,
+    comp_pipe: RenderPipelineHandle,
+}
+
+impl FogOfWar2dResources {
+    fn new(
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+        camera_bgl: BindGroupLayoutHandle,
+    ) -> Result<Self, GpuError> {
+        let vis_mask_tex = gpu.create_texture(&TextureDesc {
+            label: "fow2d_visibility_mask".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let snapshot_tex = gpu.create_texture(&TextureDesc {
+            label: "fow2d_world_snapshot".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let explored_tex = gpu.create_texture(&TextureDesc {
+            label: "fow2d_explored_grid".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(explored_tex, &[0, 0, 0, 255])?;
+        let linear_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "fow2d_linear".to_owned(),
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let vtx_cap = u64::from(MAX_VISIBILITY_VERTICES_2D)
+            * u64::try_from(std::mem::size_of::<VisibilityVertex2d>()).unwrap_or(16);
+        let vtx_buf = gpu.create_buffer(&BufferDesc {
+            label: "fow2d_vis_vbo".to_owned(),
+            size_bytes: vtx_cap,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        let idx_cap = u64::from(MAX_VISIBILITY_INDICES_2D) * 4;
+        let idx_buf = gpu.create_buffer(&BufferDesc {
+            label: "fow2d_vis_ibo".to_owned(),
+            size_bytes: idx_cap,
+            usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
+        })?;
+        let fog_ubo = gpu.create_buffer_init(
+            "fow2d_ubo",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&GpuFogOfWar2dUniform::default()),
+        )?;
+        let mask_shader = gpu.create_shader(&ShaderDesc {
+            label: "visibility_mask_2d_wgsl".to_owned(),
+            wgsl: VISIBILITY_MASK_2D_WGSL.to_owned(),
+        })?;
+        let vtx_layout = VertexBufferLayout {
+            array_stride: u64::try_from(std::mem::size_of::<VisibilityVertex2d>()).unwrap_or(16),
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: VertexFormat::Float32x4,
+            }],
+        };
+        let mask_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "visibility_mask_2d_pipe".to_owned(),
+            shader: mask_shader,
+            vertex_entry: "vs_visibility_mask".to_owned(),
+            fragment_entry: Some("fs_visibility_mask".to_owned()),
+            bind_group_layouts: vec![camera_bgl],
+            vertex_buffers: vec![vtx_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Additive,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let comp_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "fow2d_comp_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let comp_bg = Self::build_comp_bg(
+            gpu,
+            comp_bgl,
+            snapshot_tex,
+            vis_mask_tex,
+            explored_tex,
+            linear_sampler,
+            fog_ubo,
+        )?;
+        let comp_shader = gpu.create_shader(&ShaderDesc {
+            label: "fog_of_war_2d_wgsl".to_owned(),
+            wgsl: FOG_OF_WAR_2D_WGSL.to_owned(),
+        })?;
+        let comp_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "fog_of_war_2d_pipe".to_owned(),
+            shader: comp_shader,
+            vertex_entry: "vs_fog_of_war".to_owned(),
+            fragment_entry: Some("fs_fog_of_war".to_owned()),
+            bind_group_layouts: vec![camera_bgl, comp_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        Ok(Self {
+            vis_mask_tex,
+            snapshot_tex,
+            explored_tex,
+            explored_dim: [1, 1],
+            linear_sampler,
+            vtx_buf,
+            idx_buf,
+            fog_ubo,
+            mask_shader,
+            mask_pipe,
+            comp_bgl,
+            comp_bg,
+            comp_shader,
+            comp_pipe,
+        })
+    }
+
+    fn build_comp_bg(
+        gpu: &mut GpuDevice,
+        layout: BindGroupLayoutHandle,
+        snapshot_tex: TextureHandle,
+        vis_mask_tex: TextureHandle,
+        explored_tex: TextureHandle,
+        linear_sampler: SamplerHandle,
+        fog_ubo: BufferHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        gpu.create_bind_group(&BindGroupDesc {
+            label: "fow2d_comp_bg".to_owned(),
+            layout,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(snapshot_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(vis_mask_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(explored_tex),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Buffer {
+                        buffer: fog_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+    }
+
+    fn sync_explored_grid(
+        &mut self,
+        gpu: &mut GpuDevice,
+        grid: Option<&FogOfWarGrid2d>,
+    ) -> Result<(), GpuError> {
+        let Some(g) = grid else {
+            return Ok(());
+        };
+        let dim = g.dimensions();
+        if dim != self.explored_dim {
+            let new_tex = gpu.create_texture(&TextureDesc {
+                label: "fow2d_explored_grid".to_owned(),
+                width: dim[0],
+                height: dim[1],
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_bg = Self::build_comp_bg(
+                gpu,
+                self.comp_bgl,
+                self.snapshot_tex,
+                self.vis_mask_tex,
+                new_tex,
+                self.linear_sampler,
+                self.fog_ubo,
+            )?;
+            let old_bg = std::mem::replace(&mut self.comp_bg, new_bg);
+            let old_tex = std::mem::replace(&mut self.explored_tex, new_tex);
+            self.explored_dim = dim;
+            gpu.destroy_bind_group(old_bg)?;
+            gpu.destroy_texture(old_tex)?;
+        }
+        let rgba = g.to_rgba8();
+        gpu.write_texture_2d(self.explored_tex, &rgba)
+    }
+
+    fn resize(&mut self, gpu: &mut GpuDevice, new_w: u32, new_h: u32) -> Result<(), GpuError> {
+        let new_vis = gpu.create_texture(&TextureDesc {
+            label: "fow2d_visibility_mask".to_owned(),
+            width: new_w,
+            height: new_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let new_snap = gpu.create_texture(&TextureDesc {
+            label: "fow2d_world_snapshot".to_owned(),
+            width: new_w,
+            height: new_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let new_bg = Self::build_comp_bg(
+            gpu,
+            self.comp_bgl,
+            new_snap,
+            new_vis,
+            self.explored_tex,
+            self.linear_sampler,
+            self.fog_ubo,
+        )?;
+        let old_bg = std::mem::replace(&mut self.comp_bg, new_bg);
+        let old_snap = std::mem::replace(&mut self.snapshot_tex, new_snap);
+        let old_vis = std::mem::replace(&mut self.vis_mask_tex, new_vis);
+        gpu.destroy_bind_group(old_bg)?;
+        gpu.destroy_texture(old_snap)?;
+        gpu.destroy_texture(old_vis)?;
+        Ok(())
+    }
+
+    fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        gpu.destroy_render_pipeline(self.comp_pipe)?;
+        gpu.destroy_shader(self.comp_shader)?;
+        gpu.destroy_bind_group(self.comp_bg)?;
+        gpu.destroy_bind_group_layout(self.comp_bgl)?;
+        gpu.destroy_render_pipeline(self.mask_pipe)?;
+        gpu.destroy_shader(self.mask_shader)?;
+        gpu.destroy_buffer(self.fog_ubo)?;
+        gpu.destroy_buffer(self.idx_buf)?;
+        gpu.destroy_buffer(self.vtx_buf)?;
+        gpu.destroy_sampler(self.linear_sampler)?;
+        gpu.destroy_texture(self.explored_tex)?;
+        gpu.destroy_texture(self.snapshot_tex)?;
+        gpu.destroy_texture(self.vis_mask_tex)?;
+        Ok(())
+    }
+}
+
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
 pub struct Renderer2d {
     config: Renderer2dConfig,
@@ -2404,6 +2729,7 @@ pub struct Renderer2d {
     water: Option<Water2dResources>,
     distortion: Option<Distortion2dResources>,
     mesh2d: Option<Mesh2dResources>,
+    fog_of_war: Option<FogOfWar2dResources>,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
 }
@@ -2837,6 +3163,7 @@ impl Renderer2d {
             water: None,
             distortion: None,
             mesh2d: None,
+            fog_of_war: None,
             present_bgl,
             present_shader,
         })
@@ -3235,6 +3562,9 @@ impl Renderer2d {
         if let Some(distortion) = self.distortion.as_mut() {
             distortion.resize(gpu, new_w, new_h)?;
         }
+        if let Some(fow) = self.fog_of_war.as_mut() {
+            fow.resize(gpu, new_w, new_h)?;
+        }
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
         let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
         let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
@@ -3341,6 +3671,7 @@ impl Renderer2d {
             &[],
             lighting_settings,
             post_fx,
+            None,
         )
     }
 
@@ -3369,6 +3700,7 @@ impl Renderer2d {
             &[],
             lighting_settings,
             post_fx,
+            None,
         )
     }
 
@@ -3398,6 +3730,7 @@ impl Renderer2d {
             &[],
             lighting_settings,
             post_fx,
+            None,
         )
     }
 
@@ -3428,6 +3761,7 @@ impl Renderer2d {
             distortions,
             lighting_settings,
             post_fx,
+            None,
         )
     }
 
@@ -3460,6 +3794,40 @@ impl Renderer2d {
             distortions,
             lighting_settings,
             post_fx,
+            None,
+        )
+    }
+
+    /// Renders a complete 2D scene plus wall-occluded 2D visibility polygons, persistent
+    /// Fog-of-War exploration shroud, or iris-wipe reveal transitions ([`FogOfWar2dPass`]),
+    /// keeping `Layer2d::UI` overlays crisp and un-fogged on top.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_2d_with_fog_of_war(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        meshes: &[Mesh2d],
+        water_regions: &[Water2dRegion],
+        distortions: &[Distortion2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+        fog_of_war: Option<&FogOfWar2dPass<'_>>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            camera.to_uniform(),
+            sprites,
+            shapes,
+            sdf_glyphs,
+            meshes,
+            water_regions,
+            distortions,
+            lighting_settings,
+            post_fx,
+            fog_of_war,
         )
     }
 
@@ -3485,6 +3853,7 @@ impl Renderer2d {
             &[],
             lighting_settings,
             post_fx,
+            None,
         )
     }
 
@@ -3501,6 +3870,7 @@ impl Renderer2d {
         distortions: &[Distortion2d],
         lighting_settings: Option<&Lighting2dSettings>,
         post_fx: Option<&PostFx2dSettings>,
+        fog_of_war: Option<&FogOfWar2dPass<'_>>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
@@ -3592,9 +3962,11 @@ impl Renderer2d {
                 .any(|p| p == "lighting_2d_compute_prep");
 
         let postfx_active = post_fx.is_some_and(|p| !p.is_identity());
+        let fog_of_war_active = fog_of_war.is_some_and(|f| f.settings.enabled);
         let defer_ui_overlay = lighting_active
             || !water_regions.is_empty()
             || !distortions.is_empty()
+            || fog_of_war_active
             || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
 
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
@@ -3997,6 +4369,34 @@ impl Renderer2d {
             }
         }
 
+        // Lazily initialize and upload 2D visibility polygons & Fog-of-War grid only when enabled.
+        let mut fow_vis_index_count = 0u32;
+        if fog_of_war_active && let Some(fow_pass) = fog_of_war {
+            if self.fog_of_war.is_none() {
+                self.fog_of_war = Some(FogOfWar2dResources::new(
+                    gpu,
+                    self.config.width,
+                    self.config.height,
+                    self.camera_bgl,
+                )?);
+            }
+            if let Some(fow_res) = self.fog_of_war.as_mut() {
+                fow_res.sync_explored_grid(gpu, fow_pass.explored_grid)?;
+                let mut vis_verts = Vec::new();
+                let mut vis_indices = Vec::new();
+                for poly in fow_pass.polygons {
+                    poly.append_mask_geometry(&mut vis_verts, &mut vis_indices);
+                }
+                if !vis_verts.is_empty() && !vis_indices.is_empty() {
+                    gpu.write_buffer(fow_res.vtx_buf, 0, bytemuck::cast_slice(&vis_verts))?;
+                    gpu.write_buffer(fow_res.idx_buf, 0, bytemuck::cast_slice(&vis_indices))?;
+                    fow_vis_index_count = u32::try_from(vis_indices.len()).unwrap_or(0);
+                }
+                let fog_u = fow_pass.settings.to_uniform(fow_pass.explored_grid);
+                gpu.write_buffer(fow_res.fog_ubo, 0, bytemuck::bytes_of(&fog_u))?;
+            }
+        }
+
         // Upload lighting parameters if the removable lighting feature is active.
         if lighting_active && let Some(settings) = lighting_settings {
             let light_z = if normal_slice.is_some() {
@@ -4357,6 +4757,66 @@ impl Renderer2d {
             )?;
         }
 
+        // Optional 2D wall-occluded visibility mask + persistent Fog-of-War shroud pass (before PostFX & UI).
+        if fog_of_war_active && let Some(fow) = self.fog_of_war.as_ref() {
+            let mask_pipe = fow.mask_pipe;
+            let vtx_buf = fow.vtx_buf;
+            let idx_buf = fow.idx_buf;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "visibility_mask_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        fow.vis_mask_tex,
+                        ClearColor::TRANSPARENT,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    if fow_vis_index_count > 0 {
+                        pass.set_pipeline(mask_pipe)?;
+                        pass.set_bind_group(0, camera_bg)?;
+                        pass.set_vertex_buffer(0, vtx_buf)?;
+                        pass.set_index_buffer(idx_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..fow_vis_index_count, 0, 0..1);
+                    }
+                    Ok(())
+                },
+            )?;
+
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                output_tex,
+                0,
+                fow.snapshot_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            let comp_pipe = fow.comp_pipe;
+            let comp_bg = fow.comp_bg;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "fog_of_war_composite_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        output_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(comp_pipe)?;
+                    pass.set_bind_group(0, camera_bg)?;
+                    pass.set_bind_group(1, comp_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+        }
+
         // Run optional 2D Post-FX bloom + color grading + vignette + screen flash/fade!
         if postfx_active && let Some(pfx) = post_fx {
             let from_lit = output_tex == self.lit_color;
@@ -4497,6 +4957,7 @@ impl Renderer2d {
                 lighting_active,
                 used_compute_lighting,
                 postfx_active,
+                fog_of_war_active,
             },
         ))
     }
@@ -4577,6 +5038,9 @@ impl Renderer2d {
         }
         if let Some(mesh2d) = self.mesh2d.take() {
             mesh2d.destroy(gpu)?;
+        }
+        if let Some(fow) = self.fog_of_war.take() {
+            fow.destroy(gpu)?;
         }
         self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
@@ -4933,6 +5397,59 @@ mod shader_tests {
                     "origin_inv_size",
                     offset_of!(Camera2dUniform, origin_inv_size),
                 )],
+            )
+            .unwrap();
+
+        let vis_val = validate_contract(&ShaderContract {
+            name: "visibility_mask_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: VISIBILITY_MASK_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_visibility_mask"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_visibility_mask"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        vis_val
+            .assert_struct_layout::<Camera2dUniform>(
+                "Camera2d",
+                &[(
+                    "origin_inv_size",
+                    offset_of!(Camera2dUniform, origin_inv_size),
+                )],
+            )
+            .unwrap();
+
+        let fow_val = validate_contract(&ShaderContract {
+            name: "fog_of_war_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: FOG_OF_WAR_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fog_of_war"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_fog_of_war"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        fow_val
+            .assert_struct_layout::<GpuFogOfWar2dUniform>(
+                "GpuFogOfWar2dUniform",
+                &[
+                    (
+                        "unexplored_rgba",
+                        offset_of!(GpuFogOfWar2dUniform, unexplored_rgba),
+                    ),
+                    (
+                        "explored_tint_strength",
+                        offset_of!(GpuFogOfWar2dUniform, explored_tint_strength),
+                    ),
+                    (
+                        "grid_origin_inv_size",
+                        offset_of!(GpuFogOfWar2dUniform, grid_origin_inv_size),
+                    ),
+                    ("flags_pad", offset_of!(GpuFogOfWar2dUniform, flags_pad)),
+                ],
             )
             .unwrap();
     }

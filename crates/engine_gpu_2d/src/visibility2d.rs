@@ -1,0 +1,852 @@
+//! Deterministic 2D Wall-Occluded Visibility Polygons, Persistent Fog-of-War Exploration Grid,
+//! and Lazy GPU Fog-of-War / Iris-Wipe Masking Pass for [`crate::Renderer2d`].
+//!
+//! - **Exact Wall-Occluded Line-of-Sight (`compute_visibility_polygon_2d`):** casts deterministic
+//!   `f64` rays against [`crate::ShadowSegment2d`] wall occluders (such as walls extracted by
+//!   [`crate::TilemapChunk2d::extract_wall_occluders`] or [`crate::Spline2d::extract_shadow_segments`])
+//!   for both 360° vision radii and directional flashlight/stealth sight cones, with matching CPU
+//!   [`VisibilityPolygon2d::contains_point_world`] queries for gameplay/AI parity.
+//! - **Persistent Exploration Memory (`FogOfWarGrid2d`):** tracks explored vs unexplored world
+//!   cells (`MAX_FOW_GRID_DIM = 256`) updated deterministically from visibility polygons or circles
+//!   and uploaded with smooth bilinear filtering.
+//! - **Lazy Zero-Overhead GPU Shroud & Iris-Wipe (`VISIBILITY_MASK_2D_WGSL`, `FOG_OF_WAR_2D_WGSL`):**
+//!   zero GPU allocations or passes when unused; composites cleanly before `Layer2d::UI` so HUD,
+//!   minimap, and dialogue stay crisp and un-fogged on top across Vulkan, WebGPU, GL, and WebGL2.
+
+use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
+
+use crate::lighting::ShadowSegment2d;
+
+/// Maximum width or height (in cells) of a [`FogOfWarGrid2d`] exploration map (`256×256`).
+pub const MAX_FOW_GRID_DIM: u32 = 256;
+/// Maximum vertex count uploaded per frame to the lazy 2D visibility-mask pass (`8,192`).
+pub const MAX_VISIBILITY_VERTICES_2D: u32 = 8_192;
+/// Maximum index count uploaded per frame to the lazy 2D visibility-mask pass (`16,384`).
+pub const MAX_VISIBILITY_INDICES_2D: u32 = 16_384;
+
+/// Per-vertex record for [`VISIBILITY_MASK_2D_WGSL`] (`16` bytes, `Pod`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct VisibilityVertex2d {
+    /// World-space 2D position in logical pixels.
+    pub pos_world: [f32; 2],
+    /// Normalized radial distance from observer (`0.0` at center, `1.0` at outer sight perimeter).
+    pub radial_t: f32,
+    /// Edge feather width fraction (`0.01..=1.0`; small values yield crisp iris-wipe borders).
+    pub feather: f32,
+}
+
+/// Uniform block for [`FOG_OF_WAR_2D_WGSL`] (`64` bytes, `Pod`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct GpuFogOfWar2dUniform {
+    /// Unexplored shroud RGB + shroud opacity (`0.0..=1.0`).
+    pub unexplored_rgba: [f32; 4],
+    /// Explored-but-not-currently-visible tint RGB + brightness multiplier (`0.0..=1.0`).
+    pub explored_tint_strength: [f32; 4],
+    /// `[grid_origin_x, grid_origin_y, inv_grid_world_w, inv_grid_world_h]`.
+    pub grid_origin_inv_size: [f32; 4],
+    /// `[has_explored_grid (0/1), explored_desaturation (0..1), 0.0, 0.0]`.
+    pub flags_pad: [f32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VisibilityVertex2d>() == 16);
+    assert!(std::mem::size_of::<GpuFogOfWar2dUniform>() == 64);
+};
+
+/// Result of [`compute_visibility_polygon_2d`] or [`VisibilityPolygon2d::circle`]: a triangle-fan
+/// sight polygon centered at `origin_world` that respects wall occluders and radial reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisibilityPolygon2d {
+    /// Observer origin in 2D world pixels.
+    pub origin_world: [f32; 2],
+    /// Maximum sight radius in world pixels.
+    pub radius_px: f32,
+    /// Outer radial softness fraction (`0.02` = crisp iris edge, `0.25` = soft torch falloff).
+    pub feather: f32,
+    /// Perimeter vertices in counter-clockwise / ascending angular order around `origin_world`.
+    pub perimeter_world: Vec<[f32; 2]>,
+    /// Whether the fan wraps seamlessly from the last perimeter vertex back to vertex `0`
+    /// (`true` for 360° vision, `false` for a bounded directional cone).
+    pub closed_ring: bool,
+}
+
+impl VisibilityPolygon2d {
+    /// Builds an unobstructed circular reveal / iris-wipe polygon centered at `origin_world`.
+    #[must_use]
+    pub fn circle(origin_world: [f32; 2], radius_px: f32, segments: u32, feather: f32) -> Self {
+        let r = radius_px.max(0.0);
+        let segs = segments.clamp(12, 128);
+        let mut perimeter_world = Vec::with_capacity(usize::try_from(segs).unwrap_or(32));
+        for i in 0..segs {
+            let angle = (f64::from(i) / f64::from(segs)) * std::f64::consts::TAU;
+            #[allow(clippy::cast_possible_truncation)]
+            let x = origin_world[0] + (f64::from(r) * angle.cos()) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let y = origin_world[1] + (f64::from(r) * angle.sin()) as f32;
+            perimeter_world.push([x, y]);
+        }
+        Self {
+            origin_world,
+            radius_px: r,
+            feather: feather.clamp(0.01, 1.0),
+            perimeter_world,
+            closed_ring: true,
+        }
+    }
+
+    /// Tests whether `point_world` lies inside this visibility polygon (CPU gameplay/stealth sync).
+    #[must_use]
+    pub fn contains_point_world(&self, point_world: [f32; 2]) -> bool {
+        let n = self.perimeter_world.len();
+        if n < 2 || self.radius_px <= 0.0 {
+            return false;
+        }
+        let tri_count = if self.closed_ring { n } else { n - 1 };
+        let o = [f64::from(self.origin_world[0]), f64::from(self.origin_world[1])];
+        let p = [f64::from(point_world[0]), f64::from(point_world[1])];
+        for i in 0..tri_count {
+            let a_f = self.perimeter_world[i];
+            let b_f = self.perimeter_world[(i + 1) % n];
+            let a = [f64::from(a_f[0]), f64::from(a_f[1])];
+            let b = [f64::from(b_f[0]), f64::from(b_f[1])];
+            if point_in_triangle_f64(p, o, a, b) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Appends triangle-fan vertices & indices for GPU rendering into `VISIBILITY_MASK_2D_WGSL`.
+    pub fn append_mask_geometry(
+        &self,
+        out_verts: &mut Vec<VisibilityVertex2d>,
+        out_indices: &mut Vec<u32>,
+    ) {
+        let n = self.perimeter_world.len();
+        if n < 2 || self.radius_px <= 0.0 {
+            return;
+        }
+        let max_v = usize::try_from(MAX_VISIBILITY_VERTICES_2D).unwrap_or(8_192);
+        let max_i = usize::try_from(MAX_VISIBILITY_INDICES_2D).unwrap_or(16_384);
+        let tri_count = if self.closed_ring { n } else { n - 1 };
+        if out_verts.len().saturating_add(n + 1) > max_v
+            || out_indices.len().saturating_add(tri_count.saturating_mul(3)) > max_i
+        {
+            return;
+        }
+        let Ok(center_idx) = u32::try_from(out_verts.len()) else {
+            return;
+        };
+        let feather = self.feather.clamp(0.01, 1.0);
+        out_verts.push(VisibilityVertex2d {
+            pos_world: self.origin_world,
+            radial_t: 0.0,
+            feather,
+        });
+        let inv_r = 1.0 / self.radius_px.max(1e-4);
+        for &pt in &self.perimeter_world {
+            let dx = pt[0] - self.origin_world[0];
+            let dy = pt[1] - self.origin_world[1];
+            let dist = (dx * dx + dy * dy).sqrt();
+            out_verts.push(VisibilityVertex2d {
+                pos_world: pt,
+                radial_t: (dist * inv_r).clamp(0.0, 1.0),
+                feather,
+            });
+        }
+        for i in 0..tri_count {
+            let Ok(i0) = u32::try_from(i) else {
+                break;
+            };
+            let Ok(i1) = u32::try_from((i + 1) % n) else {
+                break;
+            };
+            out_indices.push(center_idx);
+            out_indices.push(center_idx + 1 + i0);
+            out_indices.push(center_idx + 1 + i1);
+        }
+    }
+
+    /// Deterministic cross-width `u64` FNV-1a digest over quantized perimeter vertices.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |state: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let len_u64 = u64::try_from(self.perimeter_world.len()).unwrap_or(0);
+        mix(&mut h, &len_u64.to_le_bytes());
+        mix(&mut h, &[u8::from(self.closed_ring)]);
+        for v in [self.origin_world[0], self.origin_world[1], self.radius_px, self.feather] {
+            let q = quantize_f32_i32(v);
+            mix(&mut h, &q.to_le_bytes());
+        }
+        for pt in &self.perimeter_world {
+            mix(&mut h, &quantize_f32_i32(pt[0]).to_le_bytes());
+            mix(&mut h, &quantize_f32_i32(pt[1]).to_le_bytes());
+        }
+        h
+    }
+}
+
+/// Computes a deterministic wall-occluded 2D visibility polygon from `origin_world` with maximum
+/// range `radius_px` against `occluders` (`ShadowSegment2d`).
+///
+/// Pass `cone = None` for full 360° line-of-sight, or `cone = Some((center_angle_rad, half_angle_rad))`
+/// for a directional flashlight / guard vision cone.
+#[must_use]
+pub fn compute_visibility_polygon_2d(
+    origin_world: [f32; 2],
+    radius_px: f32,
+    occluders: &[ShadowSegment2d],
+    cone: Option<(f32, f32)>,
+    feather: f32,
+) -> VisibilityPolygon2d {
+    let r = radius_px.max(0.0);
+    if r <= 1e-4 {
+        return VisibilityPolygon2d {
+            origin_world,
+            radius_px: 0.0,
+            feather: feather.clamp(0.01, 1.0),
+            perimeter_world: Vec::new(),
+            closed_ring: cone.is_none(),
+        };
+    }
+
+    let ox = f64::from(origin_world[0]);
+    let oy = f64::from(origin_world[1]);
+    let r64 = f64::from(r);
+
+    // Collect ray angles: uniform arc samples + ±eps jittered rays toward every wall endpoint.
+    let mut angles: Vec<f64> = Vec::with_capacity(64 + occluders.len().saturating_mul(6));
+    let closed_ring = match cone {
+        None => {
+            const RING_RAYS: u32 = 48;
+            for i in 0..RING_RAYS {
+                let a = (f64::from(i) / f64::from(RING_RAYS)) * std::f64::consts::TAU
+                    - std::f64::consts::PI;
+                angles.push(a);
+            }
+            for seg in occluders {
+                for ep in [seg.a_px, seg.b_px] {
+                    let dx = f64::from(ep[0]) - ox;
+                    let dy = f64::from(ep[1]) - oy;
+                    if dx * dx + dy * dy <= 1e-8 {
+                        continue;
+                    }
+                    let base = dy.atan2(dx);
+                    angles.push(wrap_angle_pi(base - 1.5e-4));
+                    angles.push(wrap_angle_pi(base));
+                    angles.push(wrap_angle_pi(base + 1.5e-4));
+                }
+            }
+            angles.sort_by(f64::total_cmp);
+            true
+        }
+        Some((dir_rad, half_rad)) => {
+            let half = f64::from(half_rad.clamp(0.02, std::f32::consts::PI));
+            let center = f64::from(dir_rad);
+            const CONE_RAYS: u32 = 24;
+            // Store relative offsets in `[-half, +half]` so sorting never wraps across ±PI!
+            for i in 0..=CONE_RAYS {
+                let t = f64::from(i) / f64::from(CONE_RAYS);
+                angles.push(-half + t * (2.0 * half));
+            }
+            for seg in occluders {
+                for ep in [seg.a_px, seg.b_px] {
+                    let dx = f64::from(ep[0]) - ox;
+                    let dy = f64::from(ep[1]) - oy;
+                    if dx * dx + dy * dy <= 1e-8 {
+                        continue;
+                    }
+                    let rel = wrap_angle_pi(dy.atan2(dx) - center);
+                    for delta in [-1.5e-4, 0.0, 1.5e-4] {
+                        let a_rel = rel + delta;
+                        if a_rel >= -half && a_rel <= half {
+                            angles.push(a_rel);
+                        }
+                    }
+                }
+            }
+            angles.sort_by(f64::total_cmp);
+            for a in &mut angles {
+                *a += center;
+            }
+            false
+        }
+    };
+
+    // Deduplicate near-identical ray angles to keep triangle fan compact and deterministic.
+    let mut dedup: Vec<f64> = Vec::with_capacity(angles.len());
+    for a in angles {
+        if dedup.last().is_none_or(|prev| (a - *prev).abs() > 1e-5) {
+            dedup.push(a);
+        }
+    }
+
+    let mut perimeter_world = Vec::with_capacity(dedup.len());
+    for a in dedup {
+        let dir_x = a.cos();
+        let dir_y = a.sin();
+        let mut best_t = r64;
+        for seg in occluders {
+            if let Some(t) = ray_segment_hit_distance_f64(
+                ox,
+                oy,
+                dir_x,
+                dir_y,
+                f64::from(seg.a_px[0]),
+                f64::from(seg.a_px[1]),
+                f64::from(seg.b_px[0]),
+                f64::from(seg.b_px[1]),
+            ) && t < best_t
+            {
+                best_t = t;
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let hx = (ox + dir_x * best_t) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let hy = (oy + dir_y * best_t) as f32;
+        perimeter_world.push([hx, hy]);
+    }
+
+    VisibilityPolygon2d {
+        origin_world,
+        radius_px: r,
+        feather: feather.clamp(0.01, 1.0),
+        perimeter_world,
+        closed_ring,
+    }
+}
+
+/// Persistent 2D Fog-of-War exploration memory grid (`0` = unexplored, `255` = explored).
+///
+/// Bounded by [`MAX_FOW_GRID_DIM`] (`256×256`) and uploaded as a bilinearly filtered `Rgba8Unorm`
+/// mask texture so explored frontiers render smoothly without blocky grid stairs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FogOfWarGrid2d {
+    /// Grid width in cells (`1..=MAX_FOW_GRID_DIM`).
+    width: u32,
+    /// Grid height in cells (`1..=MAX_FOW_GRID_DIM`).
+    height: u32,
+    /// World-space top-left origin `(x, y)` of cell `(0, 0)`.
+    origin_world: [f32; 2],
+    /// Size of one exploration cell in world pixels (`> 0.0`).
+    cell_size_px: f32,
+    /// Exploration values (`0` = unexplored, `255` = explored), length `width * height`.
+    cells: Vec<u8>,
+}
+
+impl FogOfWarGrid2d {
+    /// Creates an empty (fully unexplored) exploration grid covering `[origin_world .. origin + dim * cell_size]`.
+    #[must_use]
+    pub fn new(width: u32, height: u32, origin_world: [f32; 2], cell_size_px: f32) -> Self {
+        let w = width.clamp(1, MAX_FOW_GRID_DIM);
+        let h = height.clamp(1, MAX_FOW_GRID_DIM);
+        let len = usize::try_from(w)
+            .unwrap_or(1)
+            .saturating_mul(usize::try_from(h).unwrap_or(1));
+        Self {
+            width: w,
+            height: h,
+            origin_world,
+            cell_size_px: cell_size_px.max(1.0),
+            cells: vec![0u8; len],
+        }
+    }
+
+    /// Grid dimensions `[width, height]` in cells.
+    #[must_use]
+    pub const fn dimensions(&self) -> [u32; 2] {
+        [self.width, self.height]
+    }
+
+    /// Top-left world origin of cell `(0, 0)`.
+    #[must_use]
+    pub const fn origin_world(&self) -> [f32; 2] {
+        self.origin_world
+    }
+
+    /// World size `[width_px, height_px]` covered by this grid.
+    #[must_use]
+    pub fn world_size_px(&self) -> [f32; 2] {
+        let wf = f32::from(u16::try_from(self.width).unwrap_or(1));
+        let hf = f32::from(u16::try_from(self.height).unwrap_or(1));
+        [wf * self.cell_size_px, hf * self.cell_size_px]
+    }
+
+    /// Resets every cell back to `0` (unexplored).
+    pub fn clear(&mut self) {
+        self.cells.fill(0);
+    }
+
+    /// Marks every cell whose center lies inside `polygon` as persistently explored (`255`).
+    pub fn reveal_polygon(&mut self, polygon: &VisibilityPolygon2d) {
+        if polygon.radius_px <= 0.0 || polygon.perimeter_world.len() < 2 {
+            return;
+        }
+        let min_x_world = polygon.origin_world[0] - polygon.radius_px;
+        let max_x_world = polygon.origin_world[0] + polygon.radius_px;
+        let min_y_world = polygon.origin_world[1] - polygon.radius_px;
+        let max_y_world = polygon.origin_world[1] + polygon.radius_px;
+
+        let gx0 = self.world_x_to_cell_clamped(min_x_world);
+        let gx1 = self.world_x_to_cell_clamped(max_x_world);
+        let gy0 = self.world_y_to_cell_clamped(min_y_world);
+        let gy1 = self.world_y_to_cell_clamped(max_y_world);
+
+        let w_usize = usize::try_from(self.width).unwrap_or(1);
+        for cy in gy0..=gy1 {
+            let wy = self.origin_world[1]
+                + (f32::from(u16::try_from(cy).unwrap_or(0)) + 0.5) * self.cell_size_px;
+            let row_off = usize::try_from(cy).unwrap_or(0).saturating_mul(w_usize);
+            for cx in gx0..=gx1 {
+                let idx = row_off.saturating_add(usize::try_from(cx).unwrap_or(0));
+                if self.cells.get(idx).copied().unwrap_or(255) == 255 {
+                    continue;
+                }
+                let wx = self.origin_world[0]
+                    + (f32::from(u16::try_from(cx).unwrap_or(0)) + 0.5) * self.cell_size_px;
+                if polygon.contains_point_world([wx, wy])
+                    && let Some(cell) = self.cells.get_mut(idx)
+                {
+                    *cell = 255;
+                }
+            }
+        }
+    }
+
+    /// Marks every cell within `radius_px` of `center_world` as explored (`255`).
+    pub fn reveal_circle(&mut self, center_world: [f32; 2], radius_px: f32) {
+        let r = radius_px.max(0.0);
+        if r <= 0.0 {
+            return;
+        }
+        let r_sq = r * r;
+        let gx0 = self.world_x_to_cell_clamped(center_world[0] - r);
+        let gx1 = self.world_x_to_cell_clamped(center_world[0] + r);
+        let gy0 = self.world_y_to_cell_clamped(center_world[1] - r);
+        let gy1 = self.world_y_to_cell_clamped(center_world[1] + r);
+        let w_usize = usize::try_from(self.width).unwrap_or(1);
+        for cy in gy0..=gy1 {
+            let wy = self.origin_world[1]
+                + (f32::from(u16::try_from(cy).unwrap_or(0)) + 0.5) * self.cell_size_px;
+            let dy = wy - center_world[1];
+            let row_off = usize::try_from(cy).unwrap_or(0).saturating_mul(w_usize);
+            for cx in gx0..=gx1 {
+                let wx = self.origin_world[0]
+                    + (f32::from(u16::try_from(cx).unwrap_or(0)) + 0.5) * self.cell_size_px;
+                let dx = wx - center_world[0];
+                if dx * dx + dy * dy <= r_sq
+                    && let Some(cell) = self
+                        .cells
+                        .get_mut(row_off.saturating_add(usize::try_from(cx).unwrap_or(0)))
+                {
+                    *cell = 255;
+                }
+            }
+        }
+    }
+
+    /// Queries whether `world_pt` falls inside an explored cell (`true` when value >= 128).
+    #[must_use]
+    pub fn is_explored_world(&self, world_pt: [f32; 2]) -> bool {
+        let fx = (world_pt[0] - self.origin_world[0]) / self.cell_size_px;
+        let fy = (world_pt[1] - self.origin_world[1]) / self.cell_size_px;
+        if fx < 0.0 || fy < 0.0 {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cx = fx.floor() as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cy = fy.floor() as u32;
+        if cx >= self.width || cy >= self.height {
+            return false;
+        }
+        let idx = usize::try_from(cy)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(self.width).unwrap_or(1))
+            .saturating_add(usize::try_from(cx).unwrap_or(0));
+        self.cells.get(idx).copied().unwrap_or(0) >= 128
+    }
+
+    /// Packs the exploration grid into an `Rgba8Unorm` byte buffer (`width * height * 4`).
+    #[must_use]
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.cells.len().saturating_mul(4));
+        for &v in &self.cells {
+            out.extend_from_slice(&[v, v, v, 255]);
+        }
+        out
+    }
+
+    /// Deterministic cross-width `u64` FNV-1a digest of the grid state.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |state: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&mut h, &self.width.to_le_bytes());
+        mix(&mut h, &self.height.to_le_bytes());
+        mix(&mut h, &quantize_f32_i32(self.origin_world[0]).to_le_bytes());
+        mix(&mut h, &quantize_f32_i32(self.origin_world[1]).to_le_bytes());
+        mix(&mut h, &quantize_f32_i32(self.cell_size_px).to_le_bytes());
+        mix(&mut h, &self.cells);
+        h
+    }
+
+    fn world_x_to_cell_clamped(&self, wx: f32) -> u32 {
+        let fx = ((wx - self.origin_world[0]) / self.cell_size_px).floor();
+        let max_c = f32::from(u16::try_from(self.width.saturating_sub(1)).unwrap_or(0));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let clamped = fx.clamp(0.0, max_c) as u32;
+        clamped
+    }
+
+    fn world_y_to_cell_clamped(&self, wy: f32) -> u32 {
+        let fy = ((wy - self.origin_world[1]) / self.cell_size_px).floor();
+        let max_c = f32::from(u16::try_from(self.height.saturating_sub(1)).unwrap_or(0));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let clamped = fy.clamp(0.0, max_c) as u32;
+        clamped
+    }
+}
+
+/// Authoring parameters for the lazy 2D Fog-of-War & Visibility Mask pass.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FogOfWar2dSettings {
+    /// Master enable switch (`false` by default -> zero GPU allocations or passes).
+    pub enabled: bool,
+    /// Shroud color for unexplored regions (default deep midnight `[0.03, 0.04, 0.08]`).
+    pub unexplored_color: [f32; 3],
+    /// Opacity of the unexplored shroud (`1.0` = opaque darkness, `0.85` = translucent veil).
+    pub unexplored_opacity: f32,
+    /// Cool tint applied to explored-but-currently-unseen regions (default `[0.55, 0.65, 0.85]`).
+    pub explored_tint: [f32; 3],
+    /// Brightness multiplier for explored memory (`0.0..=1.0`, default `0.34`).
+    pub explored_brightness: f32,
+    /// Desaturation applied to explored memory (`0.0` = full color, `1.0` = monochrome, default `0.60`).
+    pub explored_desaturation: f32,
+}
+
+impl Default for FogOfWar2dSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            unexplored_color: [0.03, 0.04, 0.08],
+            unexplored_opacity: 1.0,
+            explored_tint: [0.55, 0.65, 0.85],
+            explored_brightness: 0.34,
+            explored_desaturation: 0.60,
+        }
+    }
+}
+
+impl FogOfWar2dSettings {
+    /// Preset for classic tactical RPG / RTS fog-of-war (dark unexplored shroud, cool dimmed memory).
+    #[must_use]
+    pub fn tactical_rpg() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+
+    /// Preset for crisp cinematic iris-wipe / spotlight reveal transitions to pure black.
+    #[must_use]
+    pub fn iris_wipe() -> Self {
+        Self {
+            enabled: true,
+            unexplored_color: [0.0, 0.0, 0.0],
+            unexplored_opacity: 1.0,
+            explored_tint: [0.0, 0.0, 0.0],
+            explored_brightness: 0.0,
+            explored_desaturation: 1.0,
+        }
+    }
+
+    /// Packs uniform parameters for [`FOG_OF_WAR_2D_WGSL`].
+    #[must_use]
+    pub fn to_uniform(&self, grid: Option<&FogOfWarGrid2d>) -> GpuFogOfWar2dUniform {
+        let (grid_origin_inv_size, has_grid) = if let Some(g) = grid {
+            let ws = g.world_size_px();
+            (
+                [
+                    g.origin_world[0],
+                    g.origin_world[1],
+                    1.0 / ws[0].max(1e-4),
+                    1.0 / ws[1].max(1e-4),
+                ],
+                1.0,
+            )
+        } else {
+            ([0.0, 0.0, 1.0, 1.0], 0.0)
+        };
+        GpuFogOfWar2dUniform {
+            unexplored_rgba: [
+                self.unexplored_color[0].clamp(0.0, 1.0),
+                self.unexplored_color[1].clamp(0.0, 1.0),
+                self.unexplored_color[2].clamp(0.0, 1.0),
+                self.unexplored_opacity.clamp(0.0, 1.0),
+            ],
+            explored_tint_strength: [
+                self.explored_tint[0].clamp(0.0, 1.0),
+                self.explored_tint[1].clamp(0.0, 1.0),
+                self.explored_tint[2].clamp(0.0, 1.0),
+                self.explored_brightness.clamp(0.0, 1.0),
+            ],
+            grid_origin_inv_size,
+            flags_pad: [has_grid, self.explored_desaturation.clamp(0.0, 1.0), 0.0, 0.0],
+        }
+    }
+}
+
+/// Borrowed inputs for one frame's 2D Fog-of-War & Visibility Mask pass passed to
+/// [`crate::Renderer2d::render_scene_2d_with_fog_of_war`].
+#[derive(Debug, Clone, Copy)]
+pub struct FogOfWar2dPass<'a> {
+    /// Visual shroud & explored-memory settings (`enabled: false` skips the pass cleanly).
+    pub settings: FogOfWar2dSettings,
+    /// Zero or more active real-time visibility polygons (wall-occluded observers, cones, or iris circles).
+    pub polygons: &'a [VisibilityPolygon2d],
+    /// Optional persistent exploration memory grid (`None` = pure real-time visibility / iris wipe).
+    pub explored_grid: Option<&'a FogOfWarGrid2d>,
+}
+
+/// Triangle-fan visibility polygon rasterizer shader (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean).
+pub const VISIBILITY_MASK_2D_WGSL: &str = r#"
+struct Camera2d {
+    origin_inv_size: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> cam: Camera2d;
+
+struct VisVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) radial_feather: vec2<f32>,
+};
+
+@vertex
+fn vs_visibility_mask(
+    @location(0) pos_radial_feather: vec4<f32>,
+) -> VisVsOut {
+    let nx = (pos_radial_feather.x - cam.origin_inv_size.x) * cam.origin_inv_size.z * 2.0 - 1.0;
+    let ny = 1.0 - (pos_radial_feather.y - cam.origin_inv_size.y) * cam.origin_inv_size.w * 2.0;
+    var out: VisVsOut;
+    out.pos = vec4<f32>(nx, ny, 0.0, 1.0);
+    out.radial_feather = pos_radial_feather.zw;
+    return out;
+}
+
+@fragment
+fn fs_visibility_mask(in: VisVsOut) -> @location(0) vec4<f32> {
+    let edge = clamp(in.radial_feather.y, 0.01, 1.0);
+    let r = clamp(in.radial_feather.x, 0.0, 1.0);
+    let vis = 1.0 - smoothstep(max(1.0 - edge, 0.0), 1.0, r);
+    return vec4<f32>(vis, vis, vis, vis);
+}
+"#;
+
+/// Fullscreen 2D Fog-of-War & Iris-Wipe composite shader (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean).
+pub const FOG_OF_WAR_2D_WGSL: &str = r#"
+struct Camera2d {
+    origin_inv_size: vec4<f32>,
+};
+
+struct GpuFogOfWar2dUniform {
+    unexplored_rgba: vec4<f32>,
+    explored_tint_strength: vec4<f32>,
+    grid_origin_inv_size: vec4<f32>,
+    flags_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> cam: Camera2d;
+@group(1) @binding(0) var scene_tex: texture_2d<f32>;
+@group(1) @binding(1) var vis_mask_tex: texture_2d<f32>;
+@group(1) @binding(2) var explored_tex: texture_2d<f32>;
+@group(1) @binding(3) var linear_samp: sampler;
+@group(1) @binding(4) var<uniform> fog_u: GpuFogOfWar2dUniform;
+
+struct FogVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) world_px: vec2<f32>,
+};
+
+@vertex
+fn vs_fog_of_war(@builtin(vertex_index) vid: u32) -> FogVsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+    );
+    let uv = uvs[vid];
+    var out: FogVsOut;
+    out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
+    out.uv = uv;
+    out.world_px = vec2<f32>(
+        cam.origin_inv_size.x + uv.x / max(cam.origin_inv_size.z, 1e-6),
+        cam.origin_inv_size.y + uv.y / max(cam.origin_inv_size.w, 1e-6),
+    );
+    return out;
+}
+
+@fragment
+fn fs_fog_of_war(in: FogVsOut) -> @location(0) vec4<f32> {
+    let scene_px = textureSampleLevel(scene_tex, linear_samp, in.uv, 0.0);
+    let vis = clamp(textureSampleLevel(vis_mask_tex, linear_samp, in.uv, 0.0).r, 0.0, 1.0);
+
+    var explored: f32 = 0.0;
+    if (fog_u.flags_pad.x > 0.5) {
+        let grid_uv = (in.world_px - fog_u.grid_origin_inv_size.xy) * fog_u.grid_origin_inv_size.zw;
+        let in_bounds = grid_uv.x >= 0.0 && grid_uv.x <= 1.0 && grid_uv.y >= 0.0 && grid_uv.y <= 1.0;
+        let sampled = textureSampleLevel(
+            explored_tex,
+            linear_samp,
+            clamp(grid_uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+            0.0,
+        ).r;
+        explored = select(0.0, sampled, in_bounds);
+    }
+
+    // Unexplored shroud base
+    let shroud_rgb = mix(scene_px.rgb, fog_u.unexplored_rgba.rgb, fog_u.unexplored_rgba.a);
+
+    // Explored-but-unseen cool desaturated memory color
+    let luma = dot(scene_px.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let desat_rgb = mix(scene_px.rgb, vec3<f32>(luma, luma, luma), fog_u.flags_pad.y);
+    let explored_rgb = desat_rgb * fog_u.explored_tint_strength.rgb * fog_u.explored_tint_strength.w;
+
+    // Layer order: unexplored shroud -> explored memory -> full-color real-time visibility!
+    let base_fog = mix(shroud_rgb, explored_rgb, explored);
+    let final_rgb = mix(base_fog, scene_px.rgb, vis);
+    return vec4<f32>(final_rgb, scene_px.a);
+}
+"#;
+
+fn wrap_angle_pi(a: f64) -> f64 {
+    let mut x = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    if x < -std::f64::consts::PI {
+        x += std::f64::consts::TAU;
+    }
+    x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ray_segment_hit_distance_f64(
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> Option<f64> {
+    let sx = bx - ax;
+    let sy = by - ay;
+    let denom = dx * sy - dy * sx;
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let qx = ax - ox;
+    let qy = ay - oy;
+    let t = (qx * sy - qy * sx) / denom;
+    let u = (qx * dy - qy * dx) / denom;
+    if t >= 0.0 && (-1e-7..=1.0 + 1e-7).contains(&u) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn point_in_triangle_f64(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let cross = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| -> f64 {
+        (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
+    };
+    let d1 = cross(p, a, b);
+    let d2 = cross(p, b, c);
+    let d3 = cross(p, c, a);
+    let has_neg = (d1 < -1e-7) || (d2 < -1e-7) || (d3 < -1e-7);
+    let has_pos = (d1 > 1e-7) || (d2 > 1e-7) || (d3 > 1e-7);
+    !(has_neg && has_pos)
+}
+
+fn quantize_f32_i32(v: f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let scaled = (f64::from(v) * 1024.0).round();
+    #[allow(clippy::cast_possible_truncation)]
+    let q = scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    q
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_polygon_blocks_behind_wall_and_updates_fog_grid_deterministically() {
+        // Vertical wall at x = 60 spanning y in [10, 90]
+        let wall = ShadowSegment2d::new([60.0, 10.0], [60.0, 90.0]);
+        let poly = compute_visibility_polygon_2d([30.0, 50.0], 80.0, &[wall], None, 0.15);
+
+        assert!(poly.contains_point_world([45.0, 50.0]), "in front of wall must be visible");
+        assert!(
+            !poly.contains_point_world([80.0, 50.0]),
+            "directly behind wall must be occluded"
+        );
+        assert!(
+            poly.contains_point_world([30.0, 10.0]),
+            "unobstructed upward path within radius must be visible"
+        );
+        assert!(
+            !poly.contains_point_world([30.0, 145.0]),
+            "beyond sight radius must be outside polygon"
+        );
+
+        let mut grid = FogOfWarGrid2d::new(32, 32, [0.0, 0.0], 4.0);
+        assert!(!grid.is_explored_world([45.0, 50.0]));
+        grid.reveal_polygon(&poly);
+        assert!(grid.is_explored_world([45.0, 50.0]));
+        assert!(
+            !grid.is_explored_world([80.0, 50.0]),
+            "occluded area behind wall must remain unexplored"
+        );
+        assert_eq!(grid.to_rgba8().len(), 32 * 32 * 4);
+        assert_ne!(grid.state_digest_u64(), 0);
+        assert_ne!(poly.state_digest_u64(), 0);
+
+        // Directional sight cone facing +X (angle 0, half-angle 30 deg)
+        let cone = compute_visibility_polygon_2d(
+            [30.0, 50.0],
+            80.0,
+            &[],
+            Some((0.0, 30.0_f32.to_radians())),
+            0.1,
+        );
+        assert!(!cone.closed_ring);
+        assert!(cone.contains_point_world([70.0, 50.0]), "ahead inside cone must be visible");
+        assert!(
+            !cone.contains_point_world([10.0, 50.0]),
+            "behind observer must be outside directional cone"
+        );
+    }
+}
