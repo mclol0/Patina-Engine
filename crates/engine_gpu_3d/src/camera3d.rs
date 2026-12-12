@@ -8,7 +8,7 @@
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
-fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+pub(crate) fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
     let f = (center - eye).normalize_or(Vec3::NEG_Z);
     let s = f.cross(up).normalize_or(Vec3::X);
     let u = s.cross(f);
@@ -20,7 +20,7 @@ fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
     )
 }
 
-fn perspective_rh_zo(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+pub(crate) fn perspective_rh_zo(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let f = 1.0 / (fov_y * 0.5).tan();
     let inv_nf = 1.0 / (near - far);
     Mat4::from_cols(
@@ -368,6 +368,26 @@ pub struct SpotLight3d {
     pub inner_angle_rad: f32,
     /// Outer zero-falloff cone half-angle in radians (`inner_angle_rad..=1.55`).
     pub outer_angle_rad: f32,
+    /// Enable real perspective shadow mapping for this spotlight (`false` by default; up to 4 active per frame).
+    pub casts_shadow: bool,
+    /// Perspective shadow-map depth bias preventing surface acne (default `0.0025`).
+    pub shadow_bias: f32,
+}
+
+impl Default for SpotLight3d {
+    fn default() -> Self {
+        Self {
+            position_world: [0.0, 4.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 0.95, 0.85],
+            intensity: 8.0,
+            range: 16.0,
+            inner_angle_rad: 0.30,
+            outer_angle_rad: 0.52,
+            casts_shadow: false,
+            shadow_bias: 0.0025,
+        }
+    }
 }
 
 /// Exponential distance + height atmospheric fog with Mie sun in-scattering (`f64` height base).

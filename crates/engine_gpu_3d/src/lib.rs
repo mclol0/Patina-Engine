@@ -50,6 +50,7 @@ pub mod picking;
 pub mod renderer3d;
 pub mod skinning;
 pub mod sky3d;
+pub mod spot_shadows;
 pub mod ssao;
 pub mod ssr;
 pub mod terrain;
@@ -138,6 +139,10 @@ pub use skinning::{
     solve_two_bone_ik,
 };
 pub use sky3d::SkyAtmosphere3d;
+pub use spot_shadows::{
+    MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
+    SpotShadowSlotUniform3d, SpotShadowTable3d, spot_light_view_proj_camera_relative,
+};
 pub use ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
     SsaoUniform3d,

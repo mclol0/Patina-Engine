@@ -64,6 +64,10 @@ use crate::particles3d::{
 };
 use crate::skinning::SkinPalette3d;
 use crate::sky3d::SkyAtmosphere3d;
+use crate::spot_shadows::{
+    MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
+    SpotShadowSlotUniform3d, SpotShadowTable3d, spot_light_view_proj_camera_relative,
+};
 use crate::ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
     SsaoUniform3d,
@@ -873,6 +877,10 @@ pub struct Frame3dStats {
     pub active_point_lights: u32,
     /// Shadow-caster draw calls issued.
     pub shadow_draws: u32,
+    /// Active perspective shadow-casting spotlights rendered into the `2×2` spotlight shadow atlas (`0..=4`).
+    pub spot_shadow_lights_active: u32,
+    /// Total draw calls issued during the perspective spotlight shadow-atlas pass.
+    pub spot_shadow_draws: u32,
     /// Forward+ opaque/masked draw calls issued.
     pub forward_draws: u32,
     /// Back-to-front depth-sorted transparent draw calls issued.
@@ -1504,6 +1512,11 @@ struct ClusterMasks3d {
     packed: array<vec4<u32>, 64>,
 };
 
+struct SpotShadowTable3d {
+    view_projs: array<mat4x4<f32>, 4>,
+    params: array<vec4<f32>, 4>,
+};
+
 struct ObjectUniform3d {
     model: mat4x4<f32>,
     normal_c0_metallic: vec4<f32>,
@@ -1536,6 +1549,8 @@ struct SkinPalette3d {
 @group(0) @binding(6) var brdf_lut_tex: texture_2d<f32>;
 @group(0) @binding(7) var ibl_sampler: sampler;
 @group(0) @binding(8) var ssao_tex: texture_2d<f32>;
+@group(0) @binding(9) var<uniform> spot_shadows: SpotShadowTable3d;
+@group(0) @binding(10) var spot_shadow_map: texture_depth_2d;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
 @group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
 "#,
@@ -1806,6 +1821,60 @@ fn sample_csm_shadow_pcf(
     return vec2<f32>(shadow, cascade_t);
 }
 
+fn sample_spot_shadow_tile(
+    light_clip: vec4<f32>,
+    tile_offset: vec2<f32>,
+    params: vec4<f32>,
+) -> f32 {
+    let enabled = params.x > 0.5;
+    let bias = params.y;
+    let texel_half = params.z;
+    let in_front = light_clip.w > 0.001;
+    let inv_w = 1.0 / max(light_clip.w, 1e-4);
+    let proj = light_clip.xyz * inv_w;
+    let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
+    let depth = proj.z;
+    let in_bounds = enabled && in_front
+        && uv.x >= 0.004 && uv.x <= 0.996
+        && uv.y >= 0.004 && uv.y <= 0.996
+        && depth >= 0.0 && depth <= 1.0;
+    let pad = 2.0 * texel_half;
+    let au = clamp(tile_offset.x + uv.x * 0.5, tile_offset.x + pad, tile_offset.x + 0.5 - pad);
+    let av = clamp(tile_offset.y + uv.y * 0.5, tile_offset.y + pad, tile_offset.y + 0.5 - pad);
+    let base_uv = vec2<f32>(au, av);
+    let ref_d = clamp(depth - bias, 0.0, 1.0);
+
+    // Executed unconditionally in uniform control flow for WebGPU + GLSL ES 3.00 compliance.
+    let s0 = textureSampleCompare(spot_shadow_map, shadow_sampler, base_uv + vec2<f32>(-texel_half, -texel_half), ref_d);
+    let s1 = textureSampleCompare(spot_shadow_map, shadow_sampler, base_uv + vec2<f32>( texel_half, -texel_half), ref_d);
+    let s2 = textureSampleCompare(spot_shadow_map, shadow_sampler, base_uv + vec2<f32>(-texel_half,  texel_half), ref_d);
+    let s3 = textureSampleCompare(spot_shadow_map, shadow_sampler, base_uv + vec2<f32>( texel_half,  texel_half), ref_d);
+    let pcf = (s0 + s1 + s2 + s3) * 0.25;
+    return select(1.0, pcf, in_bounds);
+}
+
+fn sample_spot_shadows_pcf(rel_world_pos: vec3<f32>) -> vec4<f32> {
+    let p4 = vec4<f32>(rel_world_pos, 1.0);
+    let v0 = sample_spot_shadow_tile(spot_shadows.view_projs[0] * p4, vec2<f32>(0.0, 0.0), spot_shadows.params[0]);
+    let v1 = sample_spot_shadow_tile(spot_shadows.view_projs[1] * p4, vec2<f32>(0.5, 0.0), spot_shadows.params[1]);
+    let v2 = sample_spot_shadow_tile(spot_shadows.view_projs[2] * p4, vec2<f32>(0.0, 0.5), spot_shadows.params[2]);
+    let v3 = sample_spot_shadow_tile(spot_shadows.view_projs[3] * p4, vec2<f32>(0.5, 0.5), spot_shadows.params[3]);
+    return vec4<f32>(v0, v1, v2, v3);
+}
+
+fn eval_spot_shadow_slot(slot_encoded: f32, spot_vis: vec4<f32>) -> f32 {
+    if (slot_encoded > 3.5) {
+        return spot_vis.w;
+    } else if (slot_encoded > 2.5) {
+        return spot_vis.z;
+    } else if (slot_encoded > 1.5) {
+        return spot_vis.y;
+    } else if (slot_encoded > 0.5) {
+        return spot_vis.x;
+    }
+    return 1.0;
+}
+
 fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
     let grid_x = frame.counts.y;
     let grid_y = frame.counts.z;
@@ -1903,6 +1972,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
     let csm_eval = sample_csm_shadow_pcf(in.rel_world_pos, in.view_pos);
     let shadow = csm_eval.x;
     let cascade_t = csm_eval.y;
+    let spot_vis = sample_spot_shadows_pcf(in.rel_world_pos);
     let cluster_mask = fetch_cluster_mask(in.clip_pos.xy, in.view_pos);
 
     let sun_l = normalize(frame.sun_dir_intensity.xyz);
@@ -1952,7 +2022,8 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                     let t_cone = clamp((cos_theta - lp.spot_dir_cos_outer.w) * lp.spot_params.x, 0.0, 1.0);
                     cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
                 }
-                let atten = ((window * window) / (dist * dist + 0.25)) * cone;
+                let spot_vis_i = eval_spot_shadow_slot(lp.spot_params.z, spot_vis);
+                let atten = ((window * window) / (dist * dist + 0.25)) * cone * spot_vis_i;
                 if (atten > 1e-5) {
                     let rad = lp.color_intensity.xyz * (lp.color_intensity.w * atten);
                     color = color + eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
@@ -1998,7 +2069,8 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                     let t_cone = clamp((cos_theta - lp.spot_dir_cos_outer.w) * lp.spot_params.x, 0.0, 1.0);
                     cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
                 }
-                let atten = ((window * window) / (dist * dist + 0.25)) * cone;
+                let spot_vis_i = eval_spot_shadow_slot(lp.spot_params.z, spot_vis);
+                let atten = ((window * window) / (dist * dist + 0.25)) * cone * spot_vis_i;
                 let local_ndotl = max(dot(n, l_dir), 0.0);
                 let local_step = smoothstep(0.14, 0.20, local_ndotl) * 0.6 + smoothstep(0.55, 0.62, local_ndotl) * 0.4;
                 color = color + albedo * lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_step * 0.45);
@@ -2876,6 +2948,8 @@ pub struct Renderer3d {
     // Targets
     shadow_tile_dim: u32,
     shadow_depth_tex: TextureHandle,
+    spot_shadow_tile_dim: u32,
+    spot_shadow_depth_tex: TextureHandle,
     hdr_msaa_tex: Option<TextureHandle>,
     hdr_color_tex: TextureHandle,
     scene_depth_tex: TextureHandle,
@@ -2897,6 +2971,8 @@ pub struct Renderer3d {
     // Buffers + DynamicBufferRing for per-draw instance object indices
     frame_uniform_buf: BufferHandle,
     shadow_cascade_bufs: [BufferHandle; 4],
+    spot_shadow_table_buf: BufferHandle,
+    spot_shadow_slot_bufs: [BufferHandle; 4],
     light_table_buf: BufferHandle,
     cluster_masks_buf: BufferHandle,
     object_table_buf: BufferHandle,
@@ -2915,6 +2991,10 @@ pub struct Renderer3d {
     shadow_shader: ShaderHandle,
     shadow_pipeline: RenderPipelineHandle,
     shadow_double_sided_pipeline: RenderPipelineHandle,
+    spot_shadow_bgs: [BindGroupHandle; 4],
+    spot_shadow_shader: ShaderHandle,
+    spot_shadow_pipeline: RenderPipelineHandle,
+    spot_shadow_double_sided_pipeline: RenderPipelineHandle,
 
     sky_bgl: engine_gpu::BindGroupLayoutHandle,
     sky_bg: BindGroupHandle,
@@ -3040,6 +3120,15 @@ impl Renderer3d {
             label: "shadow_map_3d".to_owned(),
             width: shadow_tile_dim.saturating_mul(2),
             height: shadow_tile_dim.saturating_mul(2),
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let spot_shadow_tile_dim = SPOT_SHADOW_TILE_DIM_3D.min((max_dim / 2).max(64));
+        let spot_shadow_depth_tex = gpu.create_texture(&TextureDesc {
+            label: "spot_shadow_depth_atlas_3d".to_owned(),
+            width: spot_shadow_tile_dim.saturating_mul(2),
+            height: spot_shadow_tile_dim.saturating_mul(2),
             format: TextureFormat::Depth24Plus,
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
             ..TextureDesc::default()
@@ -3329,6 +3418,45 @@ impl Renderer3d {
                 }),
             )?,
         ];
+        let spot_shadow_table_buf = gpu.create_buffer_init(
+            "spot_shadow_table_3d",
+            BufferUsage::UNIFORM,
+            bytemuck::bytes_of(&SpotShadowTable3d::default()),
+        )?;
+        let spot_shadow_slot_bufs = [
+            gpu.create_buffer_init(
+                "spot_shadow_slot0_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SpotShadowSlotUniform3d {
+                    slot_index: 0.0,
+                    ..SpotShadowSlotUniform3d::default()
+                }),
+            )?,
+            gpu.create_buffer_init(
+                "spot_shadow_slot1_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SpotShadowSlotUniform3d {
+                    slot_index: 1.0,
+                    ..SpotShadowSlotUniform3d::default()
+                }),
+            )?,
+            gpu.create_buffer_init(
+                "spot_shadow_slot2_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SpotShadowSlotUniform3d {
+                    slot_index: 2.0,
+                    ..SpotShadowSlotUniform3d::default()
+                }),
+            )?,
+            gpu.create_buffer_init(
+                "spot_shadow_slot3_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SpotShadowSlotUniform3d {
+                    slot_index: 3.0,
+                    ..SpotShadowSlotUniform3d::default()
+                }),
+            )?,
+        ];
         let light_table_buf = gpu.create_buffer_init(
             "light_table_3d",
             BufferUsage::UNIFORM,
@@ -3565,6 +3693,76 @@ impl Renderer3d {
             shader: shadow_shader,
             vertex_entry: "vs_shadow".to_owned(),
             fragment_entry: Some("fs_shadow".to_owned()),
+            bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
+            vertex_buffers: vec![shadow_pos_layout.clone(), instance_idx_layout.clone()],
+            color_targets: Vec::new(),
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::shadow_default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let mut make_spot_shadow_bg = |label: &str, sbuf: BufferHandle| {
+            gpu.create_bind_group(&BindGroupDesc {
+                label: label.to_owned(),
+                layout: shadow_bgl_frame,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: spot_shadow_table_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: sbuf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+        };
+        let spot_shadow_bgs = [
+            make_spot_shadow_bg("spot_shadow_slot0_bg_3d", spot_shadow_slot_bufs[0])?,
+            make_spot_shadow_bg("spot_shadow_slot1_bg_3d", spot_shadow_slot_bufs[1])?,
+            make_spot_shadow_bg("spot_shadow_slot2_bg_3d", spot_shadow_slot_bufs[2])?,
+            make_spot_shadow_bg("spot_shadow_slot3_bg_3d", spot_shadow_slot_bufs[3])?,
+        ];
+        let spot_shadow_shader = gpu.create_shader(&ShaderDesc {
+            label: "spot_shadow_depth_3d".to_owned(),
+            wgsl: SPOT_SHADOW_DEPTH_WGSL.to_owned(),
+        })?;
+        let spot_shadow_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "spot_shadow_depth_pipeline_3d".to_owned(),
+            shader: spot_shadow_shader,
+            vertex_entry: "vs_spot_shadow".to_owned(),
+            fragment_entry: Some("fs_spot_shadow".to_owned()),
+            bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
+            vertex_buffers: vec![shadow_pos_layout.clone(), instance_idx_layout.clone()],
+            color_targets: Vec::new(),
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::shadow_default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let spot_shadow_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "spot_shadow_depth_double_sided_pipeline_3d".to_owned(),
+            shader: spot_shadow_shader,
+            vertex_entry: "vs_spot_shadow".to_owned(),
+            fragment_entry: Some("fs_spot_shadow".to_owned()),
             bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
             vertex_buffers: vec![shadow_pos_layout, instance_idx_layout.clone()],
             color_targets: Vec::new(),
@@ -4009,6 +4207,18 @@ impl Renderer3d {
                     kind: BindingKind::Texture2d,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::DepthTexture2d,
+                    array_count: None,
+                },
             ],
         })?;
         let forward_bg_scene = gpu.create_bind_group(&BindGroupDesc {
@@ -4062,6 +4272,18 @@ impl Renderer3d {
                 BindGroupEntry {
                     binding: 8,
                     resource: BindingResource::Texture(ssao_bound_tex),
+                },
+                BindGroupEntry {
+                    binding: 9,
+                    resource: BindingResource::Buffer {
+                        buffer: spot_shadow_table_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 10,
+                    resource: BindingResource::Texture(spot_shadow_depth_tex),
                 },
             ],
         })?;
@@ -5698,6 +5920,8 @@ impl Renderer3d {
             hdr_decode_scale,
             shadow_tile_dim,
             shadow_depth_tex,
+            spot_shadow_tile_dim,
+            spot_shadow_depth_tex,
             hdr_msaa_tex,
             hdr_color_tex,
             scene_depth_tex,
@@ -5715,6 +5939,8 @@ impl Renderer3d {
             owned_textures,
             frame_uniform_buf,
             shadow_cascade_bufs,
+            spot_shadow_table_buf,
+            spot_shadow_slot_bufs,
             light_table_buf,
             cluster_masks_buf,
             object_table_buf,
@@ -5731,6 +5957,10 @@ impl Renderer3d {
             shadow_shader,
             shadow_pipeline,
             shadow_double_sided_pipeline,
+            spot_shadow_bgs,
+            spot_shadow_shader,
+            spot_shadow_pipeline,
+            spot_shadow_double_sided_pipeline,
             sky_bgl,
             sky_bg,
             sky_shader,
@@ -6334,6 +6564,18 @@ impl Renderer3d {
                     BindGroupEntry {
                         binding: 8,
                         resource: BindingResource::Texture(new_ping),
+                    },
+                    BindGroupEntry {
+                        binding: 9,
+                        resource: BindingResource::Buffer {
+                            buffer: self.spot_shadow_table_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 10,
+                        resource: BindingResource::Texture(self.spot_shadow_depth_tex),
                     },
                 ],
             })?;
@@ -9049,12 +9291,17 @@ impl Renderer3d {
                 PointLightGpu3d::point([rel.x, rel.y, rel.z], pl.radius, pl.color, pl.intensity);
             light_cursor += 1;
         }
+        let mut spot_shadow_table = SpotShadowTable3d::default();
+        let mut spot_shadow_slots_used = 0usize;
+        let spot_texel_half =
+            0.5 / f32::from(u16::try_from(self.spot_shadow_tile_dim).unwrap_or(256));
+        let max_spot_shadows = usize::try_from(MAX_SHADOW_SPOT_LIGHTS_3D).unwrap_or(4);
         for sl in &scene.spot_lights {
             if light_cursor >= max_lights {
                 break;
             }
             let rel = scene.camera.relative_position(sl.position_world);
-            light_table.items[light_cursor] = PointLightGpu3d::spot(
+            let mut packed = PointLightGpu3d::spot(
                 [rel.x, rel.y, rel.z],
                 sl.direction,
                 sl.range,
@@ -9063,8 +9310,29 @@ impl Renderer3d {
                 sl.inner_angle_rad,
                 sl.outer_angle_rad,
             );
+            if sl.casts_shadow && spot_shadow_slots_used < max_spot_shadows {
+                let slot = spot_shadow_slots_used;
+                let vp = spot_light_view_proj_camera_relative(sl, &scene.camera);
+                spot_shadow_table.view_projs[slot] = vp.to_cols_array_2d();
+                spot_shadow_table.params[slot] = [
+                    1.0,
+                    sl.shadow_bias.clamp(0.0002, 0.05),
+                    spot_texel_half,
+                    0.0,
+                ];
+                let slot_encoded = f32::from(u8::try_from(slot + 1).unwrap_or(1));
+                packed.spot_params[2] = slot_encoded;
+                spot_shadow_slots_used += 1;
+            }
+            light_table.items[light_cursor] = packed;
             light_cursor += 1;
         }
+        let spot_shadow_lights_active = u32::try_from(spot_shadow_slots_used).unwrap_or(0);
+        gpu.write_buffer(
+            self.spot_shadow_table_buf,
+            0,
+            bytemuck::bytes_of(&spot_shadow_table),
+        )?;
         let active_light_usize = light_cursor;
         let active_point_lights = u32::try_from(active_light_usize).unwrap_or(0);
         gpu.write_buffer(self.light_table_buf, 0, bytemuck::bytes_of(&light_table))?;
@@ -9825,6 +10093,7 @@ impl Renderer3d {
         // 5. Record GPU passes
         let mut enc = gpu.create_encoder("renderer3d_frame");
         let mut shadow_draws = 0u32;
+        let mut spot_shadow_draws = 0u32;
         let mut forward_draws = 0u32;
         let mut transparent_draws = 0u32;
         let mut outline_draws = 0u32;
@@ -9933,6 +10202,105 @@ impl Renderer3d {
                             pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                             pass.draw_indexed(0..mesh.index_count, 0, 0..batch.shadow_count);
                             shadow_draws += 1;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        // Pass A2: Perspective spotlight 2x2 shadow-atlas depth pass (runs ONLY when 1..=4 spotlights set casts_shadow=true)
+        if spot_shadow_lights_active > 0 {
+            let stile_u = self.spot_shadow_tile_dim;
+            let stile_f = f32::from(u16::try_from(stile_u).unwrap_or(256));
+            let active_slots = usize::try_from(spot_shadow_lights_active).unwrap_or(0);
+            let spot_shadow_desc = RenderPassDesc {
+                label: "spot_shadow_depth_3d".to_owned(),
+                color_attachments: Vec::new(),
+                depth_attachment: Some(DepthAttachment::clear(self.spot_shadow_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &spot_shadow_desc, |pass| {
+                let mut sp_is_ds = false;
+                pass.set_pipeline(self.spot_shadow_pipeline)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                for (slot_idx, &slot_bg) in self.spot_shadow_bgs[..active_slots].iter().enumerate() {
+                    let col_u = u32::try_from(slot_idx & 1).unwrap_or(0);
+                    let row_u = u32::try_from(slot_idx >> 1).unwrap_or(0);
+                    let x_u = col_u.saturating_mul(stile_u);
+                    let y_u = row_u.saturating_mul(stile_u);
+                    let x_f = if col_u == 0 { 0.0 } else { stile_f };
+                    let y_f = if row_u == 0 { 0.0 } else { stile_f };
+                    pass.set_viewport(x_f, y_f, stile_f, stile_f, 0.0, 1.0);
+                    pass.set_scissor_rect(x_u, y_u, stile_u, stile_u);
+                    pass.set_bind_group(0, slot_bg)?;
+                    if let Some(ring_slice) = instance_slice {
+                        for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                            if !item.casts_shadow
+                                || matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                            {
+                                continue;
+                            }
+                            if item.material.double_sided != sp_is_ds {
+                                sp_is_ds = item.material.double_sided;
+                                pass.set_pipeline(if sp_is_ds {
+                                    self.spot_shadow_double_sided_pipeline
+                                } else {
+                                    self.spot_shadow_pipeline
+                                })?;
+                            }
+                            let mesh = self
+                                .meshes
+                                .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                                .ok_or_else(|| GpuError::InvalidDescriptor {
+                                    field: "DrawItem3d.mesh",
+                                    detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                                })?;
+                            let i_u32 = u32::try_from(i).unwrap_or(0);
+                            let inst_off = ring_slice
+                                .offset
+                                .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "spot_shadow_pass::instance_offset",
+                                })?;
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                ring_slice.buffer,
+                                inst_off,
+                                Some(INSTANCE_GPU_3D_STRIDE),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                            spot_shadow_draws += 1;
+                        }
+                    }
+                    for batch in &prepared_batches {
+                        if !batch.casts_shadow
+                            || batch.shadow_count == 0
+                            || matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                        {
+                            continue;
+                        }
+                        if let Some(slice) = batch.shadow_slice {
+                            if batch.material.double_sided != sp_is_ds {
+                                sp_is_ds = batch.material.double_sided;
+                                pass.set_pipeline(if sp_is_ds {
+                                    self.spot_shadow_double_sided_pipeline
+                                } else {
+                                    self.spot_shadow_pipeline
+                                })?;
+                            }
+                            let mesh = &self.meshes[batch.mesh_index];
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                slice.buffer,
+                                slice.offset,
+                                Some(slice.size_bytes),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.shadow_count);
+                            spot_shadow_draws += 1;
                         }
                     }
                 }
@@ -11461,6 +11829,8 @@ impl Renderer3d {
                 cluster_count: CLUSTER_COUNT,
                 active_point_lights,
                 shadow_draws,
+                spot_shadow_lights_active,
+                spot_shadow_draws,
                 forward_draws,
                 transparent_draws,
                 outline_draws,
@@ -11764,6 +12134,12 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.sky_bg)?;
         gpu.destroy_bind_group_layout(self.sky_bgl)?;
 
+        gpu.destroy_render_pipeline(self.spot_shadow_double_sided_pipeline)?;
+        gpu.destroy_render_pipeline(self.spot_shadow_pipeline)?;
+        gpu.destroy_shader(self.spot_shadow_shader)?;
+        for bg in self.spot_shadow_bgs.into_iter().rev() {
+            gpu.destroy_bind_group(bg)?;
+        }
         gpu.destroy_render_pipeline(self.shadow_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.shadow_pipeline)?;
         gpu.destroy_shader(self.shadow_shader)?;
@@ -11784,6 +12160,10 @@ impl Renderer3d {
         gpu.destroy_buffer(self.object_table_buf)?;
         gpu.destroy_buffer(self.cluster_masks_buf)?;
         gpu.destroy_buffer(self.light_table_buf)?;
+        for buf in self.spot_shadow_slot_bufs.into_iter().rev() {
+            gpu.destroy_buffer(buf)?;
+        }
+        gpu.destroy_buffer(self.spot_shadow_table_buf)?;
         for buf in self.shadow_cascade_bufs.into_iter().rev() {
             gpu.destroy_buffer(buf)?;
         }
@@ -11816,6 +12196,7 @@ impl Renderer3d {
         if let Some(msaa_tex) = self.hdr_msaa_tex.take() {
             gpu.destroy_texture(msaa_tex)?;
         }
+        gpu.destroy_texture(self.spot_shadow_depth_tex)?;
         gpu.destroy_texture(self.shadow_depth_tex)?;
         Ok(())
     }
@@ -12619,6 +13000,33 @@ mod shader_contract_tests {
                     ("tip_color_pad", offset_of!(FoliageUniform3d, tip_color_pad)),
                     ("dist_fade_pad", offset_of!(FoliageUniform3d, dist_fade_pad)),
                 ],
+            )
+            .unwrap();
+
+        let spot_shadow_val = validate_contract(&ShaderContract {
+            name: "spot_shadow_depth_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SPOT_SHADOW_DEPTH_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_spot_shadow"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_spot_shadow"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("spot_shadow_depth_3d must validate for GLSL ES 3.00");
+        spot_shadow_val
+            .assert_struct_layout::<SpotShadowTable3d>(
+                "SpotShadowTable3d",
+                &[
+                    ("view_projs", offset_of!(SpotShadowTable3d, view_projs)),
+                    ("params", offset_of!(SpotShadowTable3d, params)),
+                ],
+            )
+            .unwrap();
+        spot_shadow_val
+            .assert_struct_layout::<SpotShadowSlotUniform3d>(
+                "SpotShadowSlotUniform3d",
+                &[("slot_index", offset_of!(SpotShadowSlotUniform3d, slot_index))],
             )
             .unwrap();
 

@@ -609,6 +609,8 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         range: 6.5,
         inner_angle_rad: 12.0_f32.to_radians(),
         outer_angle_rad: 22.0_f32.to_radians(),
+        casts_shadow: false,
+        shadow_bias: 0.0025,
     });
     let (spot_stats, _) = renderer.render_frame(&mut gpu, &spot_aimed, None).unwrap();
     assert_eq!(spot_stats.active_point_lights, 5);
@@ -5769,6 +5771,314 @@ fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
         stats_t0.msaa_samples,
         stats_t0.foliage_instances_drawn,
         stats_t0.foliage_instances_culled,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_perspective_shadow_casting_spotlights_pbr_cel_skinned_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 320u32;
+    let h = 180u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create 3D renderer for spotlight shadow proof");
+
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "spot_floor", &generate_ground_plane(10.0, 10.0))
+        .unwrap();
+    let wall_mesh = renderer
+        .upload_mesh(&mut gpu, "spot_cel_wall", &generate_box([5.2, 2.4, 0.22]))
+        .unwrap();
+    let pillar_mesh = renderer
+        .upload_mesh(&mut gpu, "spot_pillar", &generate_box([0.46, 1.35, 0.46]))
+        .unwrap();
+    let (raw_skinned, skeleton, clip) = generate_articulated_pillar(2.15, 0.28, 18, 12);
+    let skinned_mesh = renderer
+        .upload_mesh(&mut gpu, "spot_skinned_caster", &raw_skinned)
+        .unwrap();
+
+    let build_scene = |offset: [f64; 3], casts_shadow: bool, anim_time: f32| -> Scene3d {
+        let p = |v: [f64; 3]| [v[0] + offset[0], v[1] + offset[1], v[2] + offset[2]];
+        let mut skin_palette = SkinPalette3d::default();
+        let pose = clip.sample_pose(&skeleton, anim_time, true);
+        skeleton.compute_skin_palette(&pose, &mut skin_palette, 0);
+
+        let gold_dir = [0.2 - (-2.9), 0.55 - 3.1, -1.9 - 2.5];
+        let cyan_dir = [-0.2 - 2.9, 0.55 - 3.1, -1.9 - 2.5];
+
+        Scene3d {
+            camera: Camera3d {
+                position_world: p([0.0, 4.3, 5.4]),
+                target_world: p([0.0, 0.85, -1.2]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 46.0_f32.to_radians(),
+                near: 0.2,
+                far: 45.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.2, 0.9, 0.3],
+                color: [1.0, 1.0, 1.0],
+                intensity: 0.0,
+                stabilize_texels: false,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.02, 0.02, 0.03],
+            sky_zenith: [0.01, 0.01, 0.02],
+            ground_ambient: [0.02, 0.02, 0.03],
+            exposure: 1.0,
+            tonemap_mode: TonemapMode::AcesFitted,
+            skin_palette,
+            spot_lights: vec![
+                // Slot 0: Warm gold perspective spotlight from front-left hitting skinned + center pillars.
+                SpotLight3d {
+                    position_world: p([-2.9, 3.1, 2.5]),
+                    direction: gold_dir,
+                    color: [1.0, 0.78, 0.22],
+                    intensity: 42.0,
+                    range: 14.0,
+                    inner_angle_rad: 18.0_f32.to_radians(),
+                    outer_angle_rad: 36.0_f32.to_radians(),
+                    casts_shadow,
+                    shadow_bias: 0.0025,
+                },
+                // Slot 1: Cool cyan perspective spotlight from front-right hitting center pillar.
+                SpotLight3d {
+                    position_world: p([2.9, 3.1, 2.5]),
+                    direction: cyan_dir,
+                    color: [0.18, 0.84, 1.0],
+                    intensity: 42.0,
+                    range: 14.0,
+                    inner_angle_rad: 18.0_f32.to_radians(),
+                    outer_angle_rad: 36.0_f32.to_radians(),
+                    casts_shadow,
+                    shadow_bias: 0.0025,
+                },
+            ],
+            items: vec![
+                // Neutral matte PBR floor
+                DrawItem3d {
+                    mesh: floor_mesh,
+                    position_world: p([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.78, 0.78, 0.80], 0.0, 0.88),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Neutral Cel back wall (receives both spotlight cones + cast shadows in Cel mode!)
+                DrawItem3d {
+                    mesh: wall_mesh,
+                    position_world: p([0.0, 2.2, -3.1]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::cel([0.76, 0.76, 0.82], [0.0, 0.0, 0.0], 0.0),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Central rigid pillar casting BOTH a rightward gold shadow AND a leftward cyan shadow!
+                DrawItem3d {
+                    mesh: pillar_mesh,
+                    position_world: p([0.0, 1.35, 0.15]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.32, 0.34, 0.38], 0.1, 0.72),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                // Left articulated skinned pillar directly in Slot 0's beam so bending moves its cast shadow!
+                DrawItem3d {
+                    mesh: skinned_mesh,
+                    position_world: p([-1.45, 0.0, 0.45]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.36, 0.30, 0.42], 0.1, 0.68),
+                    casts_shadow: true,
+                    skin_joint_base: Some(0),
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * w + x) * 4).unwrap();
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // 1. Unshadowed baseline: Pass A2 must be skipped completely (0 active lights, 0 draws).
+    let scene_unshadowed_t0 = build_scene([0.0, 0.0, 0.0], false, 0.0);
+    let (stats_unshadowed, _) = renderer
+        .render_frame(&mut gpu, &scene_unshadowed_t0, None)
+        .expect("render unshadowed spotlights");
+    assert_eq!(stats_unshadowed.spot_shadow_lights_active, 0);
+    assert_eq!(stats_unshadowed.spot_shadow_draws, 0);
+    let rgba_unshadowed_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 2. Shadowed frame (2 simultaneous shadow-casting spotlights in 2x2 atlas, rest pose t=0.0).
+    let scene_shadowed_t0 = build_scene([0.0, 0.0, 0.0], true, 0.0);
+    let (stats_shadowed, _) = renderer
+        .render_frame(&mut gpu, &scene_shadowed_t0, None)
+        .expect("render shadowed spotlights");
+    assert_eq!(stats_shadowed.spot_shadow_lights_active, 2);
+    assert!(
+        stats_shadowed.spot_shadow_draws >= 4,
+        "2 casters across 2 shadow-casting spotlights must record >= 4 shadow draws, got {}",
+        stats_shadowed.spot_shadow_draws
+    );
+    let rgba_shadowed_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut gold_shadow_px = 0u32;
+    let mut cyan_shadow_px = 0u32;
+    let mut pbr_floor_shadow_px = 0u32;
+    let mut cel_wall_shadow_px = 0u32;
+    let mut still_lit_px = 0u32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let pu = pixel_at(&rgba_unshadowed_t0, x, y);
+            let ps = pixel_at(&rgba_shadowed_t0, x, y);
+            let r_drop = pu[0].saturating_sub(ps[0]);
+            let b_drop = pu[2].saturating_sub(ps[2]);
+            let max_drop = r_drop.max(pu[1].saturating_sub(ps[1])).max(b_drop);
+
+            if r_drop >= 24 && r_drop > b_drop.saturating_add(8) {
+                gold_shadow_px = gold_shadow_px.saturating_add(1);
+            }
+            if b_drop >= 24 && b_drop > r_drop.saturating_add(8) {
+                cyan_shadow_px = cyan_shadow_px.saturating_add(1);
+            }
+            if max_drop >= 24 {
+                if y >= h / 2 {
+                    pbr_floor_shadow_px = pbr_floor_shadow_px.saturating_add(1);
+                } else {
+                    cel_wall_shadow_px = cel_wall_shadow_px.saturating_add(1);
+                }
+            } else if ps[0].max(ps[1]).max(ps[2]) >= 85 {
+                still_lit_px = still_lit_px.saturating_add(1);
+            }
+        }
+    }
+
+    assert!(
+        gold_shadow_px >= 400,
+        "Slot 0 warm gold spotlight must cast a clear perspective shadow (gold_shadow_px={gold_shadow_px})"
+    );
+    assert!(
+        cyan_shadow_px >= 400,
+        "Slot 1 cool cyan spotlight must independently cast a perspective shadow (cyan_shadow_px={cyan_shadow_px})"
+    );
+    assert!(
+        pbr_floor_shadow_px >= 400,
+        "spotlight shadows must darken the PBR floor (pbr_floor_shadow_px={pbr_floor_shadow_px})"
+    );
+    assert!(
+        cel_wall_shadow_px >= 150,
+        "spotlight shadows must darken the Cel-shaded back wall (cel_wall_shadow_px={cel_wall_shadow_px})"
+    );
+    assert!(
+        still_lit_px >= 3000,
+        "unoccluded floor & wall regions inside spotlight cones must remain brightly lit (still_lit_px={still_lit_px})"
+    );
+
+    // 3. GPU-skinned caster shadow deformation: compare shadow mask (unshadowed - shadowed)
+    //    between rest pose (t=0.0) and bent pose (t=0.75) to isolate pure cast-shadow motion!
+    let scene_unshadowed_bent = build_scene([0.0, 0.0, 0.0], false, 0.75);
+    renderer
+        .render_frame(&mut gpu, &scene_unshadowed_bent, None)
+        .expect("render unshadowed bent");
+    let rgba_unshadowed_bent = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let scene_shadowed_bent = build_scene([0.0, 0.0, 0.0], true, 0.75);
+    renderer
+        .render_frame(&mut gpu, &scene_shadowed_bent, None)
+        .expect("render shadowed bent");
+    let rgba_shadowed_bent = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut skinned_shadow_shift_px = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let u0 = pixel_at(&rgba_unshadowed_t0, x, y);
+            let s0 = pixel_at(&rgba_shadowed_t0, x, y);
+            let u1 = pixel_at(&rgba_unshadowed_bent, x, y);
+            let s1 = pixel_at(&rgba_shadowed_bent, x, y);
+            let sh0 = u0[0].saturating_sub(s0[0]) >= 22;
+            let sh1 = u1[0].saturating_sub(s1[0]) >= 22;
+            if sh0 != sh1 {
+                skinned_shadow_shift_px = skinned_shadow_shift_px.saturating_add(1);
+            }
+        }
+    }
+    assert!(
+        skinned_shadow_shift_px >= 120,
+        "bending the GPU-skinned pillar must visibly deform its spotlight shadow (skinned_shadow_shift_px={skinned_shadow_shift_px})"
+    );
+
+    // 4. +100 km camera-relative bit-identity (both shadowed spotlights + skinned shadow + PBR/Cel)!
+    let scene_far = build_scene([100_000.0, -5_000.0, 100_000.0], true, 0.75);
+    renderer
+        .render_frame(&mut gpu, &scene_far, None)
+        .expect("render +100km shadowed spotlights");
+    let rgba_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = rgba_shadowed_bent
+        .iter()
+        .zip(rgba_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "perspective spotlight shadows must be 100% bit-identical at +100 km (max_diff={max_100km_diff})"
+    );
+
+    // 5. Live device-loss recovery reproduces bit-identical spotlight shadows without rebuilding Renderer3d!
+    gpu.recreate_device_blocking()
+        .expect("device loss recovery for spotlight shadows");
+    renderer
+        .render_frame(&mut gpu, &scene_shadowed_bent, None)
+        .expect("render shadowed spotlights after device recovery");
+    let rgba_recovered = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_recovery_diff = rgba_shadowed_bent
+        .iter()
+        .zip(rgba_recovered.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_recovery_diff, 0,
+        "device-loss recovery must reproduce spotlight shadows bit-identically (max_diff={max_recovery_diff})"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_spot_shadows_ok: backend={:?} active={} draws={} gold_sh_px={gold_shadow_px} cyan_sh_px={cyan_shadow_px} pbr_sh_px={pbr_floor_shadow_px} cel_sh_px={cel_wall_shadow_px} lit_px={still_lit_px} skin_shift_px={skinned_shadow_shift_px} 100km_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
+        stats_shadowed.spot_shadow_lights_active,
+        stats_shadowed.spot_shadow_draws,
     );
 
     renderer.destroy(&mut gpu).unwrap();
