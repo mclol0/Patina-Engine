@@ -15,14 +15,36 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The web player's shell, besides its script and module (`<player>.js`, `<player>_bg.wasm`).
 const WEB_SHELL: &[&str] = &[
     "index.html",
-    "authored_scene.js",
-    "authored_scene_bg.wasm",
     "icon-192.png",
     "icon-512.png",
     "manifest.webmanifest",
 ];
+/// The player for scenes without destructibles.
+const PLAYER: &str = "authored_scene";
+/// The player built with 2D destruction, used only for scenes with `engine.destructible`, so
+/// every other export carries no destruction code.
+const DESTRUCTION_PLAYER: &str = "authored_scene_destruction";
+const DESTRUCTIBLE: &str = "engine.destructible";
+
+/// The player a scene with `destructibles` exports with.
+const fn player_name(destructibles: u32) -> &'static str {
+    if destructibles > 0 {
+        DESTRUCTION_PLAYER
+    } else {
+        PLAYER
+    }
+}
+
+/// The web player's files for `player`.
+fn web_shell(player: &str) -> Vec<String> {
+    let mut names: Vec<String> = WEB_SHELL.iter().map(|&n| n.to_owned()).collect();
+    names.insert(1, format!("{player}.js"));
+    names.insert(2, format!("{player}_bg.wasm"));
+    names
+}
 const MAX_EXPORT_BYTES: u64 = 768 << 20;
 const MAX_NATIVE_PLAYER_BYTES: u64 = 512 << 20;
 const MAX_ASSET_FILE_BYTES: u64 = 64 << 20;
@@ -120,33 +142,69 @@ pub fn available_targets() -> [ExportTargetInfo; 4] {
 
 /// Locate the bundled Web player template directory (`authored_scene_bg.wasm` and shell).
 pub fn player_template() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("PATINA_WEB_PLAYER") {
+    web_player(false)
+}
+
+/// Locate the Web player for `destruction` scenes or the plain one. `PATINA_WEB_PLAYER` (or
+/// `PATINA_WEB_PLAYER_DESTRUCTION`) overrides the search.
+fn web_player(destruction: bool) -> Result<PathBuf, String> {
+    let (name, env, installed) = if destruction {
+        (
+            DESTRUCTION_PLAYER,
+            "PATINA_WEB_PLAYER_DESTRUCTION",
+            "player-destruction",
+        )
+    } else {
+        (PLAYER, "PATINA_WEB_PLAYER", "player")
+    };
+    if let Some(p) = std::env::var_os(env) {
         return Ok(PathBuf::from(p));
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let built = format!("web-dist/{name}");
     for dir in exe.ancestors().skip(1).take(5) {
-        for sub in ["player", "web-dist/authored_scene"] {
+        for sub in [installed, built.as_str()] {
             let candidate = dir.join(sub);
-            if candidate.join("authored_scene_bg.wasm").is_file() {
+            if candidate.join(format!("{name}_bg.wasm")).is_file() {
                 return Ok(candidate);
             }
         }
     }
-    Err(
-        "Install the Patina SDK web player or build it with patina-build web-build --example authored_scene."
-            .into(),
-    )
+    Err(format!(
+        "Install the Patina SDK web player or build it with patina-build web-build --example {name}."
+    ))
 }
 
 /// Locate the bundled native player executable for the current host OS.
 pub fn native_player_template() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("PATINA_NATIVE_PLAYER") {
+    native_player(false)
+}
+
+/// Locate the native player for `destruction` scenes or the plain one. `PATINA_NATIVE_PLAYER`
+/// (or `PATINA_NATIVE_PLAYER_DESTRUCTION`) overrides the search.
+fn native_player(destruction: bool) -> Result<PathBuf, String> {
+    let (name, env, installed, features) = if destruction {
+        (
+            DESTRUCTION_PLAYER,
+            "PATINA_NATIVE_PLAYER_DESTRUCTION",
+            "patina-player-destruction",
+            "scene aseprite-native sprite-import input tilemap animator script text materials destruction-2d",
+        )
+    } else {
+        (
+            PLAYER,
+            "PATINA_NATIVE_PLAYER",
+            "patina-player",
+            "scene aseprite-native sprite-import input tilemap animator script text materials",
+        )
+    };
+    if let Some(p) = std::env::var_os(env) {
         let path = PathBuf::from(p);
         if path.is_file() {
             return Ok(path);
         }
         return Err(format!(
-            "PATINA_NATIVE_PLAYER does not point to an executable: {}",
+            "{env} does not point to an executable: {}",
             path.display()
         ));
     }
@@ -155,10 +213,10 @@ pub fn native_player_template() -> Result<PathBuf, String> {
     } else {
         ""
     };
-    let installed = format!("player/patina-player{suffix}");
-    let example = format!("examples/authored_scene{suffix}");
-    let release_example = format!("release/examples/authored_scene{suffix}");
-    let debug_example = format!("debug/examples/authored_scene{suffix}");
+    let installed = format!("player/{installed}{suffix}");
+    let example = format!("examples/{name}{suffix}");
+    let release_example = format!("release/examples/{name}{suffix}");
+    let debug_example = format!("debug/examples/{name}{suffix}");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     for dir in exe.ancestors().skip(1).take(5) {
         for sub in [
@@ -173,22 +231,133 @@ pub fn native_player_template() -> Result<PathBuf, String> {
             }
         }
     }
-    Err(
-        "Install the Patina SDK native player or build it with: cargo build -p engine --example authored_scene --features \"scene aseprite-native sprite-import input tilemap animator script text materials\" --release"
-            .into(),
-    )
+    Err(format!(
+        "Install the Patina SDK native player or build it with: cargo build -p engine --example {name} --features \"{features}\" --release"
+    ))
 }
 
 /// Resolve the player template path for `target` after verifying host-OS support.
 pub fn template_for(target: ExportTarget) -> Result<PathBuf, String> {
+    player_for(target, false)
+}
+
+fn player_for(target: ExportTarget, destruction: bool) -> Result<PathBuf, String> {
     if let Some(reason) = target.unavailable_reason() {
         return Err(reason.into());
     }
     match target {
-        ExportTarget::Web => player_template(),
+        ExportTarget::Web => web_player(destruction),
         ExportTarget::Linux | ExportTarget::Windows | ExportTarget::MacOs => {
-            native_player_template()
+            native_player(destruction)
         }
+    }
+}
+
+/// Resolve the player for exporting `doc` to `target`: the player with 2D destruction when
+/// any entity, prefabs resolved, has `engine.destructible`, and the plain player otherwise.
+pub fn template_for_scene(
+    target: ExportTarget,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Result<PathBuf, String> {
+    player_for(target, uses_destruction(doc, registry, prefabs))
+}
+
+/// The player [`template_for_scene`] picks for `doc`: `authored_scene_destruction` when any
+/// entity, prefabs resolved, is destructible, `authored_scene` otherwise.
+#[must_use]
+pub fn player_for_scene(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> &'static str {
+    if uses_destruction(doc, registry, prefabs) {
+        DESTRUCTION_PLAYER
+    } else {
+        PLAYER
+    }
+}
+
+/// Whether any entity of `doc`, prefabs resolved, is destructible.
+fn uses_destruction(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> bool {
+    doc.entities.values().any(|r| {
+        r.resolve_components(registry, prefabs)
+            .is_ok_and(|c| c.contains_key(DESTRUCTIBLE))
+    })
+}
+
+/// Refuse a destructible the exported game could not stand, with the first error Studio's
+/// inspector, Play and MCP's `debug_session` report for it (`engine_scene::destruction::cooked`,
+/// which the game runs too), so a scene never exports with a destructible that stays unrun.
+#[cfg(feature = "destruction")]
+fn check_destructible(
+    id: u64,
+    value: &serde_json::Value,
+    components: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    use engine_scene::destruction::{Destructible, cooked};
+    if !components.contains_key("engine.transform") {
+        return Err(format!(
+            "Scene entity {id} is destructible but has no engine.transform, so it has nowhere to stand. Give it a position."
+        ));
+    }
+    let d: Destructible = serde_json::from_value(value.clone()).map_err(|e| {
+        format!("Scene entity {id} has an engine.destructible that does not read: {e}")
+    })?;
+    match cooked(None, id, &d) {
+        Ok(_) => Ok(()),
+        Err(findings) => Err(findings.first().map_or_else(
+            || format!("Scene entity {id} is destructible but does not stand."),
+            |f| {
+                format!(
+                    "Scene entity {id} is destructible but would not stand in the game: {} at {} (expected {}, got {}). {}",
+                    f.code, f.path, f.expected, f.got, f.hint
+                )
+            },
+        )),
+    }
+}
+
+/// Without destruction built in, export cannot check a destructible, so it refuses it.
+#[cfg(not(feature = "destruction"))]
+fn check_destructible(
+    id: u64,
+    _: &serde_json::Value,
+    _: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    Err(format!(
+        "Scene entity {id} uses engine.destructible, which this build of export cannot check. Export from Patina Studio or patina-mcp."
+    ))
+}
+
+/// Check that `template` is the player `prepared` needs: the destruction player for a scene
+/// with destructibles (so they are never exported unrun), the plain one otherwise (so no
+/// other export carries destruction code).
+fn check_player(target: ExportTarget, template: &Path, destructibles: u32) -> Result<(), String> {
+    let destruction = destructibles > 0;
+    let is_destruction = if target == ExportTarget::Web {
+        template
+            .join(format!("{DESTRUCTION_PLAYER}_bg.wasm"))
+            .is_file()
+    } else {
+        template
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("destruction"))
+    };
+    match (destruction, is_destruction) {
+        (true, false) => Err(format!(
+            "This scene has {destructibles} destructible(s), which only the player built with destruction runs; export it with {DESTRUCTION_PLAYER}."
+        )),
+        (false, true) => Err(format!(
+            "This scene has no destructibles; export it with the {PLAYER} player, which carries no destruction code."
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -323,6 +492,8 @@ struct Prepared {
     starter_art: bool,
     artwork: u64,
     payload: Vec<u8>,
+    /// Destructible entities: the export needs the destruction player when there are any.
+    destructibles: u32,
 }
 
 /// Validate `doc` for export and collect its files: every check [`export_scene`] makes before
@@ -357,6 +528,7 @@ fn prepare(
     let mut checked = BTreeSet::new();
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
     let mut materials = BTreeSet::new();
+    let mut destructibles: u32 = 0;
     for record in flattened.entities.values_mut() {
         record.components = record
             .resolve_components(registry, prefabs)
@@ -388,6 +560,7 @@ fn prepare(
                     | "engine.point_light2d"
                     | "engine.material2d"
                     | "engine.tile_surface_filter"
+                    | DESTRUCTIBLE
             ) {
                 if name == "engine.spot_light2d" {
                     return Err(format!(
@@ -399,6 +572,24 @@ fn prepare(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
                     record.id.0
                 ));
+            }
+            if name == DESTRUCTIBLE {
+                // A cooked structure file would need reading through the game's assets, which
+                // the player does not do yet; recipes cook in the game itself.
+                if value
+                    .get("structure")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(format!(
+                        "Scene entity {} is destructible from a cooked structure file, which export does not carry yet. Give it a recipe instead.",
+                        record.id.0
+                    ));
+                }
+                check_destructible(record.id.0, value, &record.components)?;
+                destructibles = destructibles
+                    .checked_add(1)
+                    .ok_or("too many destructibles to export")?;
             }
             if name == "engine.material2d" {
                 let material = value
@@ -645,6 +836,7 @@ fn prepare(
         starter_art: uses_starter_art,
         artwork,
         payload,
+        destructibles,
     })
 }
 
@@ -710,17 +902,21 @@ pub fn preflight_export(
     let mut warnings = Vec::new();
     match template {
         Ok(template) => {
-            let player = if target == ExportTarget::Web {
-                WEB_SHELL
-                    .iter()
-                    .map(|name| file_len(&template.join(name)))
-                    .try_fold(0u64, |sum, len| sum.checked_add(len?).ok_or_else(too_big))
+            if let Err(e) = check_player(target, template, prepared.destructibles) {
+                warnings.push(e);
             } else {
-                file_len(template)
-            };
-            match player {
-                Ok(len) => bytes = bytes.checked_add(len).ok_or_else(too_big)?,
-                Err(e) => warnings.push(format!("The game player is incomplete: {e}")),
+                let player = if target == ExportTarget::Web {
+                    web_shell(player_name(prepared.destructibles))
+                        .iter()
+                        .map(|name| file_len(&template.join(name)))
+                        .try_fold(0u64, |sum, len| sum.checked_add(len?).ok_or_else(too_big))
+                } else {
+                    file_len(template)
+                };
+                match player {
+                    Ok(len) => bytes = bytes.checked_add(len).ok_or_else(too_big)?,
+                    Err(e) => warnings.push(format!("The game player is incomplete: {e}")),
+                }
             }
         }
         Err(reason) => warnings.push(reason.to_owned()),
@@ -774,8 +970,10 @@ pub fn export_scene(
         starter_art,
         artwork,
         payload,
+        destructibles,
         ..
     } = prepare(&root, doc, registry, prefabs)?;
+    check_player(target, &template, destructibles)?;
     let path = root.join("exports");
     if path.try_exists().map_err(|e| e.to_string())? {
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
@@ -813,12 +1011,12 @@ pub fn export_scene(
     let slug = game_slug(&title);
     let (entry_rel, assets_prefix) = match target {
         ExportTarget::Web => {
-            for &name in WEB_SHELL {
-                let raw = read_capped(&template, name, MAX_ASSET_FILE_BYTES)?;
+            for name in web_shell(player_name(destructibles)) {
+                let raw = read_capped(&template, &name, MAX_ASSET_FILE_BYTES)?;
                 if name.ends_with(".wasm") {
                     verify_native_binary(ExportTarget::Web, &raw)?;
                 }
-                write(name, &raw, false)?;
+                write(&name, &raw, false)?;
             }
             ("index.html".to_owned(), "assets".to_owned())
         }

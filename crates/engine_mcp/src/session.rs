@@ -396,7 +396,12 @@ impl Session {
                 ));
             }
             if dry_run {
-                let player = engine_sprite::project::export::template_for(target);
+                let player = engine_sprite::project::export::template_for_scene(
+                    target,
+                    &self.doc,
+                    &self.registry,
+                    &self.prefabs,
+                );
                 let plan = engine_sprite::project::export::preflight_export(
                     &self.root,
                     &self.doc,
@@ -411,12 +416,18 @@ impl Session {
                 plan["dry_run"] = json!(true);
                 return Ok(plan);
             }
-            let player = engine_sprite::project::export::template_for(target).map_err(|e| {
+            let player = engine_sprite::project::export::template_for_scene(
+                target,
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+            )
+            .map_err(|e| {
                 failure(
                     "player_unavailable",
                     e,
                     "player",
-                    "Install a complete Patina SDK or build the authored_scene player.",
+                    "Install a complete Patina SDK or build the player the message names.",
                 )
             })?;
             let receipt = engine_sprite::project::export::export_scene(

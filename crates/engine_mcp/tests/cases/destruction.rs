@@ -282,19 +282,8 @@ fn destructible_component_and_checks_discover_edit_validate_undo_over_stdio_and_
     c.call("scene_save", revision(7), true);
     let committed = SceneDocument::load_from_path(&path).unwrap();
     let mcp_report = c.call("destruction", json!({"operation":"report",}), true);
-    // Exported games do not run destruction yet, so export says so instead of dropping it.
-    let export = c.call(
-        "scene_export",
-        json!({"target":"web","expected_revision":"7","dry_run":true}),
-        false,
-    );
-    assert!(
-        export["message"]
-            .as_str()
-            .unwrap()
-            .contains("engine.destructible"),
-        "{export}"
-    );
+    // Exporting it is covered by
+    // `a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_alike`.
 
     // Studio makes the same edits through its inspector path and sees the same report.
     let mut studio = StudioState::new_with_sample();
@@ -1218,4 +1207,341 @@ fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
         );
     }
     studio.stop_play();
+}
+
+/// Stub players in `dir`: the plain web player and native player, and the ones built with
+/// destruction. Returns the environment that points export at them.
+fn stub_players(dir: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
+    let web = |name: &str, bytes: &[u8]| {
+        let d = dir.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("index.html"),
+            format!("<script src={name}.js></script>"),
+        )
+        .unwrap();
+        fs::write(d.join(format!("{name}.js")), "export default function(){};").unwrap();
+        fs::write(
+            d.join(format!("{name}_bg.wasm")),
+            [b"\0asm\x01\0\0\0", bytes].concat(),
+        )
+        .unwrap();
+        for icon in ["icon-192.png", "icon-512.png"] {
+            fs::write(d.join(icon), b"png").unwrap();
+        }
+        fs::write(d.join("manifest.webmanifest"), "{}").unwrap();
+        d
+    };
+    let native = |name: &str| {
+        let p = dir.join(name);
+        let magic: &[u8] = if cfg!(target_os = "windows") {
+            b"MZ\x90\0"
+        } else if cfg!(target_os = "macos") {
+            b"\xCF\xFA\xED\xFE"
+        } else {
+            b"\x7fELF"
+        };
+        fs::write(&p, [magic, name.as_bytes()].concat()).unwrap();
+        p
+    };
+    vec![
+        ("PATINA_WEB_PLAYER", web("authored_scene", b"plain")),
+        (
+            "PATINA_WEB_PLAYER_DESTRUCTION",
+            web("authored_scene_destruction", b"with destruction, larger"),
+        ),
+        ("PATINA_NATIVE_PLAYER", native("patina-player")),
+        (
+            "PATINA_NATIVE_PLAYER_DESTRUCTION",
+            native("patina-player-destruction"),
+        ),
+    ]
+}
+
+/// Every file under `dir`, relative, for checking that a refusal wrote nothing.
+fn tree(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p.clone());
+            }
+            out.push(p.strip_prefix(dir).unwrap().display().to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_alike() {
+    use engine_sprite::project::export::{
+        ExportTarget, export_scene, player_for_scene, preflight_export,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let players = tempfile::tempdir().unwrap();
+    let env = stub_players(players.path());
+    let player = |name: &str| env.iter().find(|(k, _)| *k == name).unwrap().1.clone();
+    let (doc, _, _) = walled_project(root.path());
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let mut c = Client::launch(cmd);
+
+    // The dry run counts the destruction player's bytes and is ready.
+    let plan = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0","dry_run":true}),
+        true,
+    );
+    assert_eq!(
+        (plan["ready"].as_bool(), &plan["warnings"]),
+        (Some(true), &json!([])),
+        "{plan}"
+    );
+    let with = player("PATINA_WEB_PLAYER_DESTRUCTION");
+    let shell: u64 = fs::read_dir(&with)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(plan["estimated_bytes"].as_u64().unwrap() > shell, "{plan}");
+
+    // MCP's export carries the destruction player and not the plain one.
+    let mcp = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        true,
+    );
+    let files = mcp["files"].as_object().unwrap();
+    assert!(
+        files.contains_key("authored_scene_destruction_bg.wasm"),
+        "{mcp}"
+    );
+    assert!(files.contains_key("authored_scene_destruction.js"));
+    assert!(!files.contains_key("authored_scene_bg.wasm"));
+    assert!(files.contains_key("assets/art/wall.png"));
+
+    // Studio's Export window picks the player with Studio's own registry and prefabs (its
+    // Check and Export call `template_for_scene`, which locates the player this names), then
+    // calls the same export with it: the same game.
+    let studio = StudioState::new_with_sample();
+    assert_eq!(
+        player_for_scene(&doc, &studio.registry, &studio.prefabs),
+        "authored_scene_destruction"
+    );
+    let receipt = export_scene(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        &with,
+    )
+    .unwrap();
+    assert_eq!(receipt, mcp, "Studio and MCP export the same game");
+    let studio_plan = preflight_export(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        Ok(&with),
+    )
+    .unwrap();
+    let mut mcp_plan = plan.clone();
+    mcp_plan.as_object_mut().unwrap().remove("dry_run");
+    assert_eq!(serde_json::to_value(studio_plan).unwrap(), mcp_plan);
+
+    // Refusals change nothing.
+    fs::write(
+        root.path().join("dollhouse.structure.json"),
+        include_str!("../../../../testdata/destruction/dollhouse.structure.json"),
+    )
+    .unwrap();
+    let before = tree(root.path());
+    // A destructible scene in the plain player would stand unrun.
+    let e = export_scene(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        &player("PATINA_WEB_PLAYER"),
+    )
+    .unwrap_err();
+    assert!(e.contains("authored_scene_destruction"), "{e}");
+    // A scene without destructibles never carries the destruction player.
+    let mut plain = doc.clone();
+    for record in plain.entities.values_mut() {
+        record.components.remove("engine.destructible");
+    }
+    let e = export_scene(
+        root.path(),
+        &plain,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        &with,
+    )
+    .unwrap_err();
+    assert!(e.contains("no destructibles"), "{e}");
+    assert_eq!(
+        player_for_scene(&plain, &studio.registry, &studio.prefabs),
+        "authored_scene"
+    );
+    // A destructible the game could not stand would export unrun: refused with the check
+    // Studio's inspector and Play use. Uncooked (the component's defaults), a recipe that does
+    // not cook, and one with nowhere to stand.
+    let first = *doc.entities.keys().next().unwrap();
+    let unstandable = |edit: &dyn Fn(&mut std::collections::BTreeMap<String, Value>)| {
+        let mut d = doc.clone();
+        edit(&mut d.entities.get_mut(&first).unwrap().components);
+        d
+    };
+    for (scene, want) in [
+        (
+            unstandable(&|c| {
+                c.insert(
+                    "engine.destructible".into(),
+                    json!({"preset":"structural","material":"concrete","structure":"","recipe":null}),
+                );
+            }),
+            "destruction.not_cooked",
+        ),
+        (
+            unstandable(&|c| {
+                c.insert(
+                    "engine.destructible".into(),
+                    json!({"preset":"structural","material":"brick","structure":"",
+                        "recipe":{"shape":"grid","size_m":[4.0,2.0,0.2],"cells":[0,1,1]}}),
+                );
+            }),
+            "recipe.cells",
+        ),
+        (
+            unstandable(&|c| {
+                c.remove("engine.transform");
+            }),
+            "no engine.transform",
+        ),
+    ] {
+        for e in [
+            export_scene(
+                root.path(),
+                &scene,
+                &studio.registry,
+                &studio.prefabs,
+                ExportTarget::Web,
+                &with,
+            )
+            .unwrap_err(),
+            preflight_export(
+                root.path(),
+                &scene,
+                &studio.registry,
+                &studio.prefabs,
+                ExportTarget::Web,
+                Ok(&with),
+            )
+            .unwrap_err(),
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+    if let Some(desktop) = ExportTarget::host_desktop() {
+        let e = export_scene(
+            root.path(),
+            &doc,
+            &studio.registry,
+            &studio.prefabs,
+            desktop,
+            &player("PATINA_NATIVE_PLAYER"),
+        )
+        .unwrap_err();
+        assert!(e.contains("authored_scene_destruction"), "{e}");
+    }
+    // A cooked structure file is not carried yet: refused, over MCP and in Studio alike.
+    let mut cooked = doc.clone();
+    let first = *cooked.entities.keys().next().unwrap();
+    cooked.entities.get_mut(&first).unwrap().components.insert(
+        "engine.destructible".to_owned(),
+        json!({"preset":"structural","material":"concrete",
+            "structure":"dollhouse.structure.json","recipe":null}),
+    );
+    let e = preflight_export(
+        root.path(),
+        &cooked,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        Ok(&with),
+    )
+    .unwrap_err();
+    assert!(e.contains("cooked structure file"), "{e}");
+    cooked
+        .save_to_path(&root.path().join("cooked.scene.json"))
+        .unwrap();
+    let mut cmd = command(root.path(), "cooked.scene.json", true);
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    drop(c);
+    let mut c = Client::launch(cmd);
+    let refused = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        false,
+    );
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("cooked structure file"),
+        "{refused}"
+    );
+    fs::remove_file(root.path().join("cooked.scene.json")).unwrap();
+    // Over MCP too, the uncooked destructible is refused before anything is written.
+    let mut uncooked = doc.clone();
+    uncooked
+        .entities
+        .get_mut(&first)
+        .unwrap()
+        .components
+        .insert(
+            "engine.destructible".to_owned(),
+            json!({"preset":"structural","material":"concrete","structure":"","recipe":null}),
+        );
+    uncooked
+        .save_to_path(&root.path().join("uncooked.scene.json"))
+        .unwrap();
+    let mut cmd = command(root.path(), "uncooked.scene.json", true);
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    drop(c);
+    let mut c = Client::launch(cmd);
+    for dry_run in [true, false] {
+        let refused = c.call(
+            "scene_export",
+            json!({"target":"web","expected_revision":"0","dry_run":dry_run}),
+            false,
+        );
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("destruction.not_cooked"),
+            "{refused}"
+        );
+    }
+    drop(c);
+    fs::remove_file(root.path().join("uncooked.scene.json")).unwrap();
+    let mut after = tree(root.path());
+    after.retain(|p| !p.ends_with(".lock"));
+    let mut expected = before.clone();
+    expected.retain(|p| !p.ends_with(".lock"));
+    assert_eq!(after, expected, "refusals wrote nothing");
 }

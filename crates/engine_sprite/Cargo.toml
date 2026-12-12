@@ -15,6 +15,9 @@ import-authoring = ["dep:engine_tilemap","dep:tempfile","aseprite-native","scene
 sprite-import = ["dep:engine_sprite_import", "engine_scene?/sprite-source"]
 aseprite-native = ["dep:engine_aseprite","engine_scene?/sprite-source"]
 scene = ["dep:engine_scene"]
+# Export checks destructibles with the runtime's own check; only authoring tools enable it,
+# so no player links destruction through engine_sprite.
+destruction = ["import-authoring", "engine_scene/destruction"]
 
 [dependencies]
 engine_sprite_import = { workspace = true, optional = true }

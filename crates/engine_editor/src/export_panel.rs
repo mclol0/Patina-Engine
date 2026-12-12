@@ -7,7 +7,7 @@
 //! so hashing and copying a large player never freezes Studio.
 use crate::StudioState;
 use engine_sprite::project::export::{
-    ExportTarget, available_targets, export_scene, preflight_export, template_for,
+    ExportTarget, available_targets, export_scene, preflight_export, template_for_scene,
 };
 use serde_json::Value;
 use std::{
@@ -115,7 +115,8 @@ impl Panel {
             self.plan = Some(Err(reason.to_owned()));
             return;
         }
-        if let Err(e) = self.spawn(studio, Kind::Check, target, template_for(target)) {
+        let template = template_for_scene(target, &studio.doc, &studio.registry, &studio.prefabs);
+        if let Err(e) = self.spawn(studio, Kind::Check, target, template) {
             self.plan = Some(Err(e));
         }
     }
@@ -126,7 +127,11 @@ impl Panel {
         studio: &StudioState,
         target: ExportTarget,
     ) -> Result<(), String> {
-        self.start_export_with(studio, target, template_for(target))
+        self.start_export_with(
+            studio,
+            target,
+            template_for_scene(target, &studio.doc, &studio.registry, &studio.prefabs),
+        )
     }
 
     /// Export for `target` in the background with the player `template`.
