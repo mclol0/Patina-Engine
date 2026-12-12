@@ -84,13 +84,16 @@ class ReleaseTests(unittest.TestCase):
                 file = binaries / (source + suffix)
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(source)
-            native_player = binaries / ("examples/authored_scene" + suffix)
-            native_player.parent.mkdir(parents=True, exist_ok=True)
-            native_player.write_text("authored_scene")
-            player = binaries.parent / "web-dist" / "authored_scene"
-            player.mkdir(parents=True)
-            for name in bundle.PLAYER_FILES:
-                (player / name).write_bytes(name.encode())
+            for example in ("authored_scene", "authored_scene_destruction"):
+                native_player = binaries / ("examples/" + example + suffix)
+                native_player.parent.mkdir(parents=True, exist_ok=True)
+                native_player.write_text(example)
+            for example, files in (("authored_scene", bundle.PLAYER_FILES),
+                                   ("authored_scene_destruction", bundle.DESTRUCTION_PLAYER_FILES)):
+                player = binaries.parent / "web-dist" / example
+                player.mkdir(parents=True)
+                for name in files:
+                    (player / name).write_bytes(name.encode())
             # The matrix smoke runs the actual binaries and Cargo sources; this fixture
             # checks that a missing tool cannot replace a previously complete archive.
             with patch.object(bundle, "copy_sdk", lambda sdk: sdk.mkdir()), \
@@ -113,6 +116,8 @@ class ReleaseTests(unittest.TestCase):
                     *(name + suffix for name in bundle.TOOLS.values()),
                     *("player/" + name for name in bundle.PLAYER_FILES),
                     "player/patina-player" + suffix,
+                    *("player-destruction/" + name for name in bundle.DESTRUCTION_PLAYER_FILES),
+                    "player/patina-player-destruction" + suffix,
                 }
                 self.assertTrue({f"{bundle.package_name(tag)}/{name}" for name in required} <= members)
                 (binaries / ("xtask" + suffix)).unlink()

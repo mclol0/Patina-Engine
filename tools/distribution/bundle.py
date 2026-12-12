@@ -16,7 +16,7 @@ import tempfile
 import tomllib
 import zipfile
 
-from authored_smoke import author, verify_desktop_export
+from authored_smoke import HOST_DESKTOP_TARGETS, author, verify_desktop_export
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -36,8 +36,12 @@ TOOLS = {
     "examples/overworld": "overworld",
 }
 PLAYER_FILES = ("index.html", "authored_scene.js", "authored_scene_bg.wasm", "icon-192.png", "icon-512.png", "manifest.webmanifest")
+# Scenes with destructibles export with the player built with destruction; every other scene
+# keeps the plain player, which carries no destruction code.
+DESTRUCTION_PLAYER_FILES = ("index.html", "authored_scene_destruction.js", "authored_scene_destruction_bg.wasm",
+                            "icon-192.png", "icon-512.png", "manifest.webmanifest")
 SDK_FILES = {
-    "docs/frame-budgets.md", "docs/material-authoring.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
+    "docs/frame-budgets.md", "docs/material-authoring.md", "docs/destruction.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
     "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
     "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "STATUS.md", "TODO.md",
@@ -175,14 +179,17 @@ def build(tag, binary_dir, out):
         suffix = ".exe" if os.name == "nt" else ""
         for source, dest in TOOLS.items():
             shutil.copy2(binary_dir / (source + suffix), stage / (dest + suffix))
-        player = binary_dir.parent / "web-dist" / "authored_scene"
-        (stage / "player").mkdir()
-        for name in PLAYER_FILES:
-            shutil.copy2(player / name, stage / "player" / name)
-        shutil.copy2(
-            binary_dir / ("examples/authored_scene" + suffix),
-            stage / "player" / ("patina-player" + suffix),
-        )
+        for web, files in (("player", PLAYER_FILES), ("player-destruction", DESTRUCTION_PLAYER_FILES)):
+            built = binary_dir.parent / "web-dist" / files[1].removesuffix(".js")
+            (stage / web).mkdir()
+            for name in files:
+                shutil.copy2(built / name, stage / web / name)
+        for example, installed in (("authored_scene", "patina-player"),
+                                   ("authored_scene_destruction", "patina-player-destruction")):
+            shutil.copy2(
+                binary_dir / ("examples/" + example + suffix),
+                stage / "player" / (installed + suffix),
+            )
         if platform.system() == "Darwin":
             assemble_macos_app(stage, tag)
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
@@ -228,6 +235,40 @@ def verify_mcp(executable, project, cwd):
         raise ValueError("the MCP server did not inspect the bundled scene")
 
 
+# The wall proof's settled state 600 ticks after its smoke hit (tools/export_verify/README.md).
+WALL_SETTLED = "destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70"
+
+
+def verify_destruction_export(bundle, where, suffix):
+    """Export the destructible wall through the installed patina-mcp, which must find the
+    bundled destruction players on its own, and break it in the exported desktop game."""
+    mcp = bundle / ("patina-mcp" + suffix)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"))}
+    build = HERE.parent / "export_verify" / "build_scenes.py"
+
+    def export(target):
+        out = subprocess.check_output([sys.executable, build, mcp, where / ("wall-" + target), "wall", target],
+                                      cwd=where, env=env, text=True, timeout=300)
+        return Path(out.strip())
+
+    web = export("web")
+    wasm = "authored_scene_destruction_bg.wasm"
+    if checksum(web / wasm) != checksum(bundle / "player-destruction" / wasm):
+        raise ValueError("installed authoring tool used a different destruction web player")
+    if (web / "authored_scene_bg.wasm").exists():
+        raise ValueError("a destructible scene exported with the plain web player")
+    desktop = export(HOST_DESKTOP_TARGETS[platform.system()])
+    player = checksum(bundle / "player" / ("patina-player-destruction" + suffix))
+    binaries = [p for p in desktop.rglob("*") if p.is_file() and checksum(p) == player]
+    if len(binaries) != 1:
+        raise ValueError(f"the desktop wall export does not carry the bundled destruction player: {binaries}")
+    smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600", "--smoke-hit", "1,100,90,explosive,60000"],
+                                    cwd=where, text=True, timeout=120)
+    if WALL_SETTLED not in smoke:
+        raise ValueError(f"the exported wall did not break and settle as pinned: {smoke}")
+    print(f"Exported and broke the destructible wall at {desktop}: {smoke.strip()}")
+
+
 def verify(tag, archives, scratch, render):
     archive = archives / archive_name(tag)
     check_archive(archive)
@@ -265,6 +306,7 @@ def verify(tag, archives, scratch, render):
         if "PATINA_AUTHORED_SCENE_READY actors=1 hitboxes=1 tilemaps=1" not in smoke:
             raise ValueError(f"standalone exported desktop game failed smoke check: {smoke}")
         print(f"Packaged and reloaded authored scenes at {game} and {desktop}: {smoke.strip()}")
+        verify_destruction_export(bundle, where, suffix)
         report = subprocess.check_output([studio, "--project", project, "--verify-replay",
                                           bundle / "examples" / "starter-replay"], cwd=where, text=True)
         if "Verified 1 checkpoints across 60 fixed ticks." not in report:
