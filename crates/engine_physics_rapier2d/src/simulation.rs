@@ -217,6 +217,26 @@ impl DynamicsWorld {
         .active_collision_types(ActiveCollisionTypes::all());
         Ok(collider)
     }
+    /// Whether body `id` reports contacts with fixed bodies while it is fixed itself. On by
+    /// default. Engine-made static pieces, such as the intact bricks of a destructible wall,
+    /// turn it off: touching fixed pieces then cost no narrow-phase work and send no
+    /// contact events. Moving bodies still touch them. Returns whether `id` exists.
+    pub fn set_fixed_pair_contacts(&mut self, id: &str, on: bool) -> bool {
+        let Some(e) = self.entries.get(id) else {
+            return false;
+        };
+        let types = if on {
+            ActiveCollisionTypes::all()
+        } else {
+            ActiveCollisionTypes::all() - ActiveCollisionTypes::FIXED_FIXED
+        };
+        for c in &e.colliders {
+            if let Some(collider) = self.world.colliders.get_mut(*c) {
+                collider.set_active_collision_types(types);
+            }
+        }
+        true
+    }
     pub fn remove(&mut self, id: &str) -> bool {
         let Some(e) = self.entries.remove(id) else {
             return false;

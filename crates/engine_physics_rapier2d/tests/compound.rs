@@ -168,3 +168,47 @@ fn falling_chunks_replay_to_the_same_digest_on_every_target() {
 }
 /// Pinned from native x86_64; `wasm32-wasip1` must give the same.
 const CHUNK_DIGEST: u64 = 0x034ef9ad4562b907;
+
+#[test]
+fn engine_made_static_pieces_can_skip_contacts_with_each_other_but_not_with_moving_bodies() {
+    let brick = |id: &str| RigidBody2d {
+        id: id.into(),
+        kind: BodyKind::Fixed,
+        collider: Collider2d {
+            shape: Shape::Box { half: [8., 4.] },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let touching = |off: bool| {
+        let mut w = DynamicsWorld::new(Settings::default()).unwrap();
+        w.spawn(&brick("a"), [0., 0.], 0.).unwrap();
+        w.spawn(&brick("b"), [16., 0.], 0.).unwrap();
+        if off {
+            assert!(w.set_fixed_pair_contacts("a", false));
+            assert!(w.set_fixed_pair_contacts("b", false));
+        }
+        let mut falling = ell();
+        falling.id = "falling".into();
+        w.spawn_compound(&falling, [0., -16.], 0.).unwrap();
+        for _ in 0..30 {
+            w.step();
+        }
+        let pairs: Vec<(String, String)> = w
+            .contacts()
+            .iter()
+            .map(|p| (p.first.clone(), p.second.clone()))
+            .collect();
+        pairs
+    };
+    let on = touching(false);
+    assert!(on.contains(&("a".into(), "b".into())), "{on:?}");
+    let off = touching(true);
+    assert!(!off.contains(&("a".into(), "b".into())), "{off:?}");
+    assert!(
+        off.iter().any(|(x, y)| x == "falling" || y == "falling"),
+        "a moving body still lands on them: {off:?}"
+    );
+    let mut w = DynamicsWorld::new(Settings::default()).unwrap();
+    assert!(!w.set_fixed_pair_contacts("nobody", false));
+}

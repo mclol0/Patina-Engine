@@ -38,6 +38,8 @@ Mutation checks: removing the convexity loop, or the winding fix, fails tests. O
 
 `tests/compound.rs` covers mass, falling and resting as one piece, whole removal, fixed compounds holding still and holding things up, the refusals, and a pinned digest of 12 falling chunks, identical on native and `wasm32-wasip1`. The existing `stack` digests are unchanged.
 
+`DynamicsWorld::set_fixed_pair_contacts(id, false)` stops a fixed body reporting contacts with other fixed bodies; moving bodies still touch it. Authored bodies keep the default (on). Destruction turns it off for intact pieces and rubble, so a standing wall of touching fixed bricks costs no narrow-phase work and sends no contact events.
+
 ## Local measurements
 
 The fixture adds 48 seeded loads to 19 authored bodies, drives the forklift for 200 ticks and applies periodic impulses to a crate. The golden records six IEEE-754 values per body and all active contact/sensor pairs every 17 ticks over 6,000 ticks. Both targets produced SHA-256 `79af7d4e95f6f93e5ca3add91b270561d6cd1462c1496768e58f0f07d30d0eca`. Peak simultaneous pairs numbered 116. CI runs this same assertion on both targets.
