@@ -2647,6 +2647,97 @@ impl FrameEncoder {
         );
         Ok(())
     }
+
+    /// Copies a `width × height` top-left region from `src` (`src_mip`, `COPY_SRC`) into `dst`
+    /// (`dst_mip`, `COPY_DST`), validating matching formats and checked mip extents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_texture_to_texture_mip(
+        &mut self,
+        gpu: &GpuDevice,
+        src: TextureHandle,
+        src_mip: u32,
+        dst: TextureHandle,
+        dst_mip: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GpuError> {
+        let src_entry = gpu.textures.get(src.index(), src.generation())?;
+        let dst_entry = gpu.textures.get(dst.index(), dst.generation())?;
+        if !src_entry.desc.usage.contains(TextureUsage::COPY_SRC) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "src.usage",
+                detail: format!("texture `{}` lacks COPY_SRC", src_entry.desc.label),
+            });
+        }
+        if !dst_entry.desc.usage.contains(TextureUsage::COPY_DST) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "dst.usage",
+                detail: format!("texture `{}` lacks COPY_DST", dst_entry.desc.label),
+            });
+        }
+        if src_entry.desc.format != dst_entry.desc.format {
+            return Err(GpuError::InvalidDescriptor {
+                field: "dst.format",
+                detail: format!(
+                    "texture format mismatch: `{}` ({:?}) vs `{}` ({:?})",
+                    src_entry.desc.label,
+                    src_entry.desc.format,
+                    dst_entry.desc.label,
+                    dst_entry.desc.format
+                ),
+            });
+        }
+        if src_mip >= src_entry.desc.mip_levels.max(1) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "src_mip",
+                detail: format!(
+                    "texture `{}` src_mip {src_mip} >= mip_levels {}",
+                    src_entry.desc.label,
+                    src_entry.desc.mip_levels.max(1)
+                ),
+            });
+        }
+        if dst_mip >= dst_entry.desc.mip_levels.max(1) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "dst_mip",
+                detail: format!(
+                    "texture `{}` dst_mip {dst_mip} >= mip_levels {}",
+                    dst_entry.desc.label,
+                    dst_entry.desc.mip_levels.max(1)
+                ),
+            });
+        }
+        let (src_w, src_h) = mip_extent_2d(src_entry.desc.width, src_entry.desc.height, src_mip);
+        let (dst_w, dst_h) = mip_extent_2d(dst_entry.desc.width, dst_entry.desc.height, dst_mip);
+        if width == 0 || height == 0 || width > src_w || height > src_h || width > dst_w || height > dst_h {
+            return Err(GpuError::InvalidDescriptor {
+                field: "copy_extent",
+                detail: format!(
+                    "copy extent {width}x{height} out of bounds for src({src_w}x{src_h}) -> dst({dst_w}x{dst_h})"
+                ),
+            });
+        }
+        self.encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src_entry.raw,
+                mip_level: src_mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &dst_entry.raw,
+                mip_level: dst_mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
 }
 
 /// Scoped graphics render pass recorder operating purely on generational handles.

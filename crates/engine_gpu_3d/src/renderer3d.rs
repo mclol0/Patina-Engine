@@ -40,8 +40,10 @@ use crate::debug_lines::{
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,
-    PREFILTER_ENV_MIP_LEVELS, PREFILTER_ENV_ROW_STRIDE_TEXELS, PrefilterIblReport3d,
-    PrefilterIblUniform3d, PrefilteredEnvMap3d, ShIrradianceL2,
+    PREFILTER_ENV_FRAG_WGSL, PREFILTER_ENV_MIP_LEVELS, PREFILTER_ENV_ROW_STRIDE_TEXELS,
+    PROBE_FACE_TO_OCT_WGSL, PrefilterIblReport3d, PrefilterIblUniform3d, PrefilteredEnvMap3d,
+    ProbeCapture3dConfig, ProbeCaptureReport3d, ProbeStitchUniform3d, ShIrradianceL2,
+    cube_face_cameras_3d,
 };
 use crate::particles3d::{
     BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
@@ -2402,14 +2404,33 @@ struct ComputeFrustumCullResources {
 }
 
 #[derive(Debug)]
-struct ComputeIblPrefilterResources {
-    env_source_tex: TextureHandle,
-    staging_buf: BufferHandle,
+enum ProbePrefilterBackend {
+    Compute {
+        staging_buf: BufferHandle,
+        bgl: engine_gpu::BindGroupLayoutHandle,
+        mip_bgs: [BindGroupHandle; 4],
+        shader: ShaderHandle,
+        pipeline: ComputePipelineHandle,
+    },
+    Fragment {
+        scratch_tex: TextureHandle,
+        bgl: engine_gpu::BindGroupLayoutHandle,
+        mip_bgs: [BindGroupHandle; 4],
+        shader: ShaderHandle,
+        pipeline: RenderPipelineHandle,
+    },
+}
+
+#[derive(Debug)]
+struct ProbeCaptureResources {
+    oct_capture_tex: TextureHandle,
+    stitch_ubo: BufferHandle,
+    stitch_bgl: engine_gpu::BindGroupLayoutHandle,
+    stitch_bg: BindGroupHandle,
+    stitch_shader: ShaderHandle,
+    stitch_pipeline: RenderPipelineHandle,
     mip_ubos: [BufferHandle; 4],
-    bgl: engine_gpu::BindGroupLayoutHandle,
-    mip_bgs: [BindGroupHandle; 4],
-    shader: ShaderHandle,
-    pipeline: ComputePipelineHandle,
+    prefilter: ProbePrefilterBackend,
 }
 
 #[derive(Debug)]
@@ -2577,7 +2598,7 @@ pub struct Renderer3d {
 
     compute_clusters: Option<ComputeClusterResources>,
     compute_frustum_cull: Option<ComputeFrustumCullResources>,
-    compute_ibl_prefilter: Option<ComputeIblPrefilterResources>,
+    probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
 
@@ -4739,139 +4760,308 @@ impl Renderer3d {
             None
         };
 
-        let compute_ibl_prefilter =
-            if gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers {
-            let env_source_tex = gpu.create_texture(&TextureDesc {
-                label: "ibl_prefilter_src_3d".to_owned(),
-                width: PREFILTER_ENV_BASE_DIM,
-                height: PREFILTER_ENV_BASE_DIM,
-                mip_levels: 1,
+        let oct_capture_tex = gpu.create_texture(&TextureDesc {
+            label: "ibl_probe_oct_3d".to_owned(),
+            width: PREFILTER_ENV_BASE_DIM,
+            height: PREFILTER_ENV_BASE_DIM,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_SRC
+                | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(oct_capture_tex, &default_env_map.mips[0])?;
+
+        let stitch_ubo = gpu.create_buffer_init(
+            "ibl_probe_stitch_ubo_3d",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&ProbeStitchUniform3d::default()),
+        )?;
+        let stitch_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "ibl_probe_stitch_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let stitch_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "ibl_probe_stitch_bg_3d".to_owned(),
+            layout: stitch_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: stitch_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(hdr_color_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })?;
+        let stitch_shader = gpu.create_shader(&ShaderDesc {
+            label: "ibl_probe_stitch_shader_3d".to_owned(),
+            wgsl: PROBE_FACE_TO_OCT_WGSL.to_owned(),
+        })?;
+        let stitch_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "ibl_probe_stitch_pipe_3d".to_owned(),
+            shader: stitch_shader,
+            vertex_entry: "vs_stitch".to_owned(),
+            fragment_entry: Some("fs_stitch".to_owned()),
+            bind_group_layouts: vec![stitch_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
                 format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-                ..TextureDesc::default()
-            })?;
-            gpu.write_texture_2d(env_source_tex, &default_env_map.mips[0])?;
-            let staging_bytes = u64::from(PREFILTER_ENV_ROW_STRIDE_TEXELS)
-                * u64::from(PREFILTER_ENV_BASE_DIM)
-                * 4;
-            let staging_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
-                label: "ibl_prefilter_staging_3d".to_owned(),
-                size_bytes: staging_bytes,
-                usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
-            })?;
-            let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-                label: "ibl_prefilter_bgl_3d".to_owned(),
-                entries: vec![
-                    BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: ShaderStages::COMPUTE,
-                        kind: BindingKind::UniformBuffer,
-                        array_count: None,
-                    },
-                    BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: ShaderStages::COMPUTE,
-                        kind: BindingKind::Texture2d,
-                        array_count: None,
-                    },
-                    BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: ShaderStages::COMPUTE,
-                        kind: BindingKind::Sampler,
-                        array_count: None,
-                    },
-                    BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: ShaderStages::COMPUTE,
-                        kind: BindingKind::StorageBufferReadWrite,
-                        array_count: None,
-                    },
-                ],
-            })?;
-            let mut mip_ubos_vec = Vec::with_capacity(4);
-            let mut mip_bgs_vec = Vec::with_capacity(4);
-            for mip in 1..PREFILTER_ENV_MIP_LEVELS {
-                let dst_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
-                let sample_count: u32 = match mip {
-                    1 => 32,
-                    2 => 48,
-                    _ => 64,
-                };
-                let roughness = f32::from(u8::try_from(mip).unwrap_or(1))
-                    / f32::from(u8::try_from(PREFILTER_ENV_MIP_LEVELS - 1).unwrap_or(4));
-                let u = PrefilterIblUniform3d {
-                    dst_dim,
-                    row_stride_texels: PREFILTER_ENV_ROW_STRIDE_TEXELS,
-                    sample_count,
-                    mip_level: mip,
-                    roughness,
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                    _pad2: 0.0,
-                };
-                let ubo = gpu.create_buffer_init(
-                    format!("ibl_prefilter_mip{mip}_ubo"),
-                    BufferUsage::UNIFORM,
-                    bytemuck::bytes_of(&u),
-                )?;
-                let bg = gpu.create_bind_group(&BindGroupDesc {
-                    label: format!("ibl_prefilter_mip{mip}_bg"),
-                    layout: bgl,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        let mut mip_ubos_vec = Vec::with_capacity(4);
+        for mip in 1..PREFILTER_ENV_MIP_LEVELS {
+            let dst_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
+            let sample_count: u32 = match mip {
+                1 => 32,
+                2 => 48,
+                _ => 64,
+            };
+            let roughness = f32::from(u8::try_from(mip).unwrap_or(1))
+                / f32::from(u8::try_from(PREFILTER_ENV_MIP_LEVELS - 1).unwrap_or(4));
+            let u = PrefilterIblUniform3d {
+                dst_dim,
+                row_stride_texels: PREFILTER_ENV_ROW_STRIDE_TEXELS,
+                sample_count,
+                mip_level: mip,
+                roughness,
+                _pad0: 0.0,
+                _pad1: 0.0,
+                _pad2: 0.0,
+            };
+            mip_ubos_vec.push(gpu.create_buffer_init(
+                format!("ibl_prefilter_mip{mip}_ubo"),
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&u),
+            )?);
+        }
+        let mip_ubos: [BufferHandle; 4] = mip_ubos_vec.try_into().expect("4 prefilter mip UBOs");
+
+        let prefilter =
+            if gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers {
+                let staging_bytes = u64::from(PREFILTER_ENV_ROW_STRIDE_TEXELS)
+                    * u64::from(PREFILTER_ENV_BASE_DIM)
+                    * 4;
+                let staging_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
+                    label: "ibl_prefilter_staging_3d".to_owned(),
+                    size_bytes: staging_bytes,
+                    usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+                })?;
+                let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                    label: "ibl_prefilter_bgl_3d".to_owned(),
                     entries: vec![
-                        BindGroupEntry {
+                        BindGroupLayoutEntry {
                             binding: 0,
-                            resource: BindingResource::Buffer {
-                                buffer: ubo,
-                                offset: 0,
-                                size: None,
-                            },
+                            visibility: ShaderStages::COMPUTE,
+                            kind: BindingKind::UniformBuffer,
+                            array_count: None,
                         },
-                        BindGroupEntry {
+                        BindGroupLayoutEntry {
                             binding: 1,
-                            resource: BindingResource::Texture(env_source_tex),
+                            visibility: ShaderStages::COMPUTE,
+                            kind: BindingKind::Texture2d,
+                            array_count: None,
                         },
-                        BindGroupEntry {
+                        BindGroupLayoutEntry {
                             binding: 2,
-                            resource: BindingResource::Sampler(linear_sampler),
+                            visibility: ShaderStages::COMPUTE,
+                            kind: BindingKind::Sampler,
+                            array_count: None,
                         },
-                        BindGroupEntry {
+                        BindGroupLayoutEntry {
                             binding: 3,
-                            resource: BindingResource::Buffer {
-                                buffer: staging_buf,
-                                offset: 0,
-                                size: None,
-                            },
+                            visibility: ShaderStages::COMPUTE,
+                            kind: BindingKind::StorageBufferReadWrite,
+                            array_count: None,
                         },
                     ],
                 })?;
-                mip_ubos_vec.push(ubo);
-                mip_bgs_vec.push(bg);
-            }
-            let mip_ubos: [BufferHandle; 4] =
-                mip_ubos_vec.try_into().expect("4 prefilter mip UBOs");
-            let mip_bgs: [BindGroupHandle; 4] =
-                mip_bgs_vec.try_into().expect("4 prefilter mip bind groups");
-            let shader = gpu.create_shader(&ShaderDesc {
-                label: "ibl_prefilter_compute_3d".to_owned(),
-                wgsl: PREFILTER_ENV_COMPUTE_WGSL.to_owned(),
-            })?;
-            let pipeline = gpu.create_compute_pipeline(&ComputePipelineDesc {
-                label: "ibl_prefilter_pipeline_3d".to_owned(),
-                shader,
-                entry_point: "cs_prefilter_env".to_owned(),
-                bind_group_layouts: vec![bgl],
-            })?;
-            Some(ComputeIblPrefilterResources {
-                env_source_tex,
-                staging_buf,
-                mip_ubos,
-                bgl,
-                mip_bgs,
-                shader,
-                pipeline,
-            })
-        } else {
-            None
+                let mut mip_bgs_vec = Vec::with_capacity(4);
+                for (i, &ubo) in mip_ubos.iter().enumerate() {
+                    mip_bgs_vec.push(gpu.create_bind_group(&BindGroupDesc {
+                        label: format!("ibl_prefilter_mip{}_bg", i + 1),
+                        layout: bgl,
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Buffer {
+                                    buffer: ubo,
+                                    offset: 0,
+                                    size: None,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Texture(oct_capture_tex),
+                            },
+                            BindGroupEntry {
+                                binding: 2,
+                                resource: BindingResource::Sampler(linear_sampler),
+                            },
+                            BindGroupEntry {
+                                binding: 3,
+                                resource: BindingResource::Buffer {
+                                    buffer: staging_buf,
+                                    offset: 0,
+                                    size: None,
+                                },
+                            },
+                        ],
+                    })?);
+                }
+                let mip_bgs: [BindGroupHandle; 4] =
+                    mip_bgs_vec.try_into().expect("4 compute prefilter BGs");
+                let shader = gpu.create_shader(&ShaderDesc {
+                    label: "ibl_prefilter_compute_3d".to_owned(),
+                    wgsl: PREFILTER_ENV_COMPUTE_WGSL.to_owned(),
+                })?;
+                let pipeline = gpu.create_compute_pipeline(&ComputePipelineDesc {
+                    label: "ibl_prefilter_pipeline_3d".to_owned(),
+                    shader,
+                    entry_point: "cs_prefilter_env".to_owned(),
+                    bind_group_layouts: vec![bgl],
+                })?;
+                ProbePrefilterBackend::Compute {
+                    staging_buf,
+                    bgl,
+                    mip_bgs,
+                    shader,
+                    pipeline,
+                }
+            } else {
+                let scratch_dim = (PREFILTER_ENV_BASE_DIM >> 1).max(16);
+                let scratch_tex = gpu.create_texture(&TextureDesc {
+                    label: "ibl_prefilter_frag_scratch_3d".to_owned(),
+                    width: scratch_dim,
+                    height: scratch_dim,
+                    mip_levels: 1,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                    ..TextureDesc::default()
+                })?;
+                let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                    label: "ibl_prefilter_frag_bgl_3d".to_owned(),
+                    entries: vec![
+                        BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: ShaderStages::FRAGMENT,
+                            kind: BindingKind::UniformBuffer,
+                            array_count: None,
+                        },
+                        BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: ShaderStages::FRAGMENT,
+                            kind: BindingKind::Texture2d,
+                            array_count: None,
+                        },
+                        BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: ShaderStages::FRAGMENT,
+                            kind: BindingKind::Sampler,
+                            array_count: None,
+                        },
+                    ],
+                })?;
+                let mut mip_bgs_vec = Vec::with_capacity(4);
+                for (i, &ubo) in mip_ubos.iter().enumerate() {
+                    mip_bgs_vec.push(gpu.create_bind_group(&BindGroupDesc {
+                        label: format!("ibl_prefilter_frag_mip{}_bg", i + 1),
+                        layout: bgl,
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Buffer {
+                                    buffer: ubo,
+                                    offset: 0,
+                                    size: None,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Texture(oct_capture_tex),
+                            },
+                            BindGroupEntry {
+                                binding: 2,
+                                resource: BindingResource::Sampler(linear_sampler),
+                            },
+                        ],
+                    })?);
+                }
+                let mip_bgs: [BindGroupHandle; 4] =
+                    mip_bgs_vec.try_into().expect("4 fragment prefilter BGs");
+                let shader = gpu.create_shader(&ShaderDesc {
+                    label: "ibl_prefilter_frag_3d".to_owned(),
+                    wgsl: PREFILTER_ENV_FRAG_WGSL.to_owned(),
+                })?;
+                let pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                    label: "ibl_prefilter_frag_pipe_3d".to_owned(),
+                    shader,
+                    vertex_entry: "vs_prefilter".to_owned(),
+                    fragment_entry: Some("fs_prefilter".to_owned()),
+                    bind_group_layouts: vec![bgl],
+                    vertex_buffers: Vec::new(),
+                    color_targets: vec![ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: BlendMode::Opaque,
+                    }],
+                    depth: None,
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::None,
+                    sample_count: 1,
+                })?;
+                ProbePrefilterBackend::Fragment {
+                    scratch_tex,
+                    bgl,
+                    mip_bgs,
+                    shader,
+                    pipeline,
+                }
+            };
+        let probe_capture = ProbeCaptureResources {
+            oct_capture_tex,
+            stitch_ubo,
+            stitch_bgl,
+            stitch_bg,
+            stitch_shader,
+            stitch_pipeline,
+            mip_ubos,
+            prefilter,
         };
 
         Ok(Self {
@@ -4949,7 +5139,7 @@ impl Renderer3d {
             tonemap_present_pipeline,
             compute_clusters,
             compute_frustum_cull,
-            compute_ibl_prefilter,
+            probe_capture,
             meshes: Vec::new(),
         })
     }
@@ -5631,7 +5821,29 @@ impl Renderer3d {
             self.black_fallback_tex
         };
 
-        // 3. Rebuild tonemap bind group pointing at new HDR + bloom + SSR textures.
+        // 3. Rebuild tonemap + probe-stitch bind groups pointing at new HDR + bloom + SSR textures.
+        let new_probe_stitch_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "ibl_probe_stitch_bg_3d".to_owned(),
+            layout: self.probe_capture.stitch_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.probe_capture.stitch_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(new_hdr_color),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+            ],
+        })?;
         let new_tonemap_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "tonemap_bg_3d".to_owned(),
             layout: self.tonemap_bgl,
@@ -5663,6 +5875,8 @@ impl Renderer3d {
             ],
         })?;
 
+        let old_probe_stitch_bg =
+            std::mem::replace(&mut self.probe_capture.stitch_bg, new_probe_stitch_bg);
         let old_tonemap_bg = std::mem::replace(&mut self.tonemap_bg, new_tonemap_bg);
         let old_hdr_msaa = std::mem::replace(&mut self.hdr_msaa_tex, new_hdr_msaa);
         let old_hdr_color = std::mem::replace(&mut self.hdr_color_tex, new_hdr_color);
@@ -5671,6 +5885,7 @@ impl Renderer3d {
         self.config.width = new_w;
         self.config.height = new_h;
 
+        gpu.destroy_bind_group(old_probe_stitch_bg)?;
         gpu.destroy_bind_group(old_tonemap_bg)?;
         gpu.destroy_texture(old_ldr_color)?;
         gpu.destroy_texture(old_scene_depth)?;
@@ -5773,8 +5988,14 @@ impl Renderer3d {
                 ),
             });
         }
-        if let Some(comp) = &self.compute_ibl_prefilter {
-            gpu.write_texture_2d(comp.env_source_tex, base_mip0_rgba8)?;
+        if let ProbePrefilterBackend::Compute {
+            staging_buf,
+            mip_bgs,
+            pipeline,
+            ..
+        } = &self.probe_capture.prefilter
+        {
+            gpu.write_texture_2d(self.probe_capture.oct_capture_tex, base_mip0_rgba8)?;
             gpu.write_texture_2d_mip(self.env_prefilter_tex, 0, base_mip0_rgba8)?;
             let mut enc = gpu.create_encoder("ibl_prefilter_3d");
             let bytes_per_row = PREFILTER_ENV_ROW_STRIDE_TEXELS * 4;
@@ -5782,15 +6003,16 @@ impl Renderer3d {
                 let dst_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
                 let wg = dst_dim.div_ceil(8).max(1);
                 let idx = usize::try_from(mip - 1).unwrap_or(0);
-                let bg = comp.mip_bgs[idx];
+                let bg = mip_bgs[idx];
+                let pipe = *pipeline;
                 enc.compute_pass(gpu, "ibl_prefilter_mip", |cpass| {
-                    cpass.set_pipeline(comp.pipeline)?;
+                    cpass.set_pipeline(pipe)?;
                     cpass.set_bind_group(0, bg)?;
                     cpass.dispatch(wg, wg, 1)
                 })?;
                 enc.copy_buffer_to_texture_mip(
                     gpu,
-                    comp.staging_buf,
+                    *staging_buf,
                     0,
                     bytes_per_row,
                     self.env_prefilter_tex,
@@ -5815,6 +6037,202 @@ impl Renderer3d {
                 mips_generated: PREFILTER_ENV_MIP_LEVELS,
             })
         }
+    }
+
+    /// Captures a live 360° 3D environment reflection probe at `config.origin_world` (camera-relative
+    /// `f64` safe at `+100 km`), stitches all 6 rendered HDR cube faces into the `64×64` octahedral
+    /// probe texture, and prefilters all 5 GGX specular roughness mips directly on GPU across EVERY
+    /// backend (zero CPU readback — `@compute` on `Tier1+`, GLSL ES 3.00 fragment pass on `Tier0`).
+    pub fn capture_environment_probe(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        config: &ProbeCapture3dConfig,
+    ) -> Result<ProbeCaptureReport3d, GpuError> {
+        let mut probe_scene = scene.clone();
+        probe_scene.debug_view = DebugView3d::Lit;
+        probe_scene.ssr_intensity = 0.0;
+        probe_scene.post_fx = PostFx3dSettings::default();
+        if !config.skip_item_indices.is_empty() {
+            let mut skip = config.skip_item_indices.clone();
+            skip.sort_unstable();
+            skip.dedup();
+            for idx in skip.into_iter().rev() {
+                if idx < probe_scene.items.len() {
+                    probe_scene.items.remove(idx);
+                }
+            }
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let aspect = (self.config.width.max(1) as f32) / (self.config.height.max(1) as f32);
+        let (face_cams, uv_scale) =
+            cube_face_cameras_3d(config.origin_world, aspect, config.near, config.far);
+
+        for (face_idx, &face_cam) in face_cams.iter().enumerate() {
+            probe_scene.camera = face_cam;
+            self.render_frame(gpu, &probe_scene, None)?;
+
+            let (right, up, forward) = face_cam.basis_vectors();
+            #[allow(clippy::cast_precision_loss)]
+            let face_f = face_idx as f32;
+            let stitch_u = ProbeStitchUniform3d {
+                right_face: [right.x, right.y, right.z, face_f],
+                up_pad: [up.x, up.y, up.z, 0.0],
+                forward_pad: [forward.x, forward.y, forward.z, 0.0],
+                uv_scale_decode: [uv_scale[0], uv_scale[1], self.hdr_decode_scale, 0.0],
+            };
+            gpu.write_buffer(
+                self.probe_capture.stitch_ubo,
+                0,
+                bytemuck::bytes_of(&stitch_u),
+            )?;
+
+            let oct_tex = self.probe_capture.oct_capture_tex;
+            let stitch_pipe = self.probe_capture.stitch_pipeline;
+            let stitch_bg = self.probe_capture.stitch_bg;
+            let color_att = if face_idx == 0 {
+                ColorAttachment::clear_texture(oct_tex, ClearColor::BLACK)
+            } else {
+                ColorAttachment {
+                    target: engine_gpu::ColorTarget::Texture(oct_tex),
+                    resolve_target: None,
+                    load: engine_gpu::LoadOp::Load,
+                    store: engine_gpu::StoreOp::Store,
+                }
+            };
+            let mut enc = gpu.create_encoder("ibl_probe_stitch_face");
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "ibl_probe_stitch_pass".to_owned(),
+                    color_attachments: vec![color_att],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(stitch_pipe)?;
+                    pass.set_bind_group(0, stitch_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+            gpu.try_submit(enc)?;
+        }
+
+        // Prefilter all 5 GGX roughness mips directly on GPU from `oct_capture_tex`!
+        let mut enc = gpu.create_encoder("ibl_probe_prefilter_all");
+        enc.copy_texture_to_texture_mip(
+            gpu,
+            self.probe_capture.oct_capture_tex,
+            0,
+            self.env_prefilter_tex,
+            0,
+            PREFILTER_ENV_BASE_DIM,
+            PREFILTER_ENV_BASE_DIM,
+        )?;
+        let used_gpu_compute_prefilter = match &self.probe_capture.prefilter {
+            ProbePrefilterBackend::Compute {
+                staging_buf,
+                mip_bgs,
+                pipeline,
+                ..
+            } => {
+                let bytes_per_row = PREFILTER_ENV_ROW_STRIDE_TEXELS * 4;
+                for mip in 1..PREFILTER_ENV_MIP_LEVELS {
+                    let dst_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
+                    let wg = dst_dim.div_ceil(8).max(1);
+                    let idx = usize::try_from(mip - 1).unwrap_or(0);
+                    let bg = mip_bgs[idx];
+                    let pipe = *pipeline;
+                    enc.compute_pass(gpu, "ibl_probe_prefilter_mip", |cpass| {
+                        cpass.set_pipeline(pipe)?;
+                        cpass.set_bind_group(0, bg)?;
+                        cpass.dispatch(wg, wg, 1)
+                    })?;
+                    enc.copy_buffer_to_texture_mip(
+                        gpu,
+                        *staging_buf,
+                        0,
+                        bytes_per_row,
+                        self.env_prefilter_tex,
+                        mip,
+                    )?;
+                }
+                true
+            }
+            ProbePrefilterBackend::Fragment {
+                scratch_tex,
+                mip_bgs,
+                pipeline,
+                ..
+            } => {
+                for mip in 1..PREFILTER_ENV_MIP_LEVELS {
+                    let dst_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
+                    #[allow(clippy::cast_precision_loss)]
+                    let dim_f = dst_dim as f32;
+                    let idx = usize::try_from(mip - 1).unwrap_or(0);
+                    let bg = mip_bgs[idx];
+                    let pipe = *pipeline;
+                    enc.render_pass(
+                        gpu,
+                        None,
+                        &RenderPassDesc {
+                            label: "ibl_probe_prefilter_frag_mip".to_owned(),
+                            color_attachments: vec![ColorAttachment::clear_texture(
+                                *scratch_tex,
+                                ClearColor::BLACK,
+                            )],
+                            depth_attachment: None,
+                        },
+                        |pass| {
+                            pass.set_viewport(0.0, 0.0, dim_f, dim_f, 0.0, 1.0);
+                            pass.set_scissor_rect(0, 0, dst_dim, dst_dim);
+                            pass.set_pipeline(pipe)?;
+                            pass.set_bind_group(0, bg)?;
+                            pass.draw(0..3, 0..1);
+                            Ok(())
+                        },
+                    )?;
+                    enc.copy_texture_to_texture_mip(
+                        gpu,
+                        *scratch_tex,
+                        0,
+                        self.env_prefilter_tex,
+                        mip,
+                        dst_dim,
+                        dst_dim,
+                    )?;
+                }
+                false
+            }
+        };
+        gpu.try_submit(enc)?;
+
+        Ok(ProbeCaptureReport3d {
+            faces_rendered: 6,
+            used_gpu_compute_prefilter,
+            mips_generated: PREFILTER_ENV_MIP_LEVELS,
+        })
+    }
+
+    /// Returns the `64×64` octahedral RGBA8 texture populated by [`Self::capture_environment_probe`].
+    #[must_use]
+    pub const fn captured_probe_octahedral_texture(&self) -> TextureHandle {
+        self.probe_capture.oct_capture_tex
+    }
+
+    /// Reads back the `64×64` captured octahedral probe on native targets and projects it into an
+    /// Order-2 Spherical Harmonics [`ShIrradianceL2`] diffuse GI bounce probe.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn readback_captured_probe_sh(&self, gpu: &GpuDevice) -> Result<ShIrradianceL2, GpuError> {
+        let oct_rgba8 = gpu.readback_rgba8(self.probe_capture.oct_capture_tex)?;
+        ShIrradianceL2::from_octahedral_mip0(&oct_rgba8).map_err(|detail| {
+            GpuError::InvalidDescriptor {
+                field: "probe_oct_rgba8",
+                detail: detail.to_owned(),
+            }
+        })
     }
 
     /// Returns the GPU cluster mask buffer handle (readable on native `Tier1+` for bit-exact tests).
@@ -7417,19 +7835,47 @@ impl Renderer3d {
             gpu.destroy_buffer(m.vertex_buf)?;
             gpu.destroy_buffer(m.index_buf)?;
         }
-        if let Some(ip) = self.compute_ibl_prefilter.take() {
-            gpu.destroy_compute_pipeline(ip.pipeline)?;
-            gpu.destroy_shader(ip.shader)?;
-            for bg in ip.mip_bgs {
-                gpu.destroy_bind_group(bg)?;
+        match self.probe_capture.prefilter {
+            ProbePrefilterBackend::Compute {
+                staging_buf,
+                bgl,
+                mip_bgs,
+                shader,
+                pipeline,
+            } => {
+                gpu.destroy_compute_pipeline(pipeline)?;
+                gpu.destroy_shader(shader)?;
+                for bg in mip_bgs {
+                    gpu.destroy_bind_group(bg)?;
+                }
+                gpu.destroy_bind_group_layout(bgl)?;
+                gpu.destroy_buffer(staging_buf)?;
             }
-            gpu.destroy_bind_group_layout(ip.bgl)?;
-            for ubo in ip.mip_ubos {
-                gpu.destroy_buffer(ubo)?;
+            ProbePrefilterBackend::Fragment {
+                scratch_tex,
+                bgl,
+                mip_bgs,
+                shader,
+                pipeline,
+            } => {
+                gpu.destroy_render_pipeline(pipeline)?;
+                gpu.destroy_shader(shader)?;
+                for bg in mip_bgs {
+                    gpu.destroy_bind_group(bg)?;
+                }
+                gpu.destroy_bind_group_layout(bgl)?;
+                gpu.destroy_texture(scratch_tex)?;
             }
-            gpu.destroy_buffer(ip.staging_buf)?;
-            gpu.destroy_texture(ip.env_source_tex)?;
         }
+        for ubo in self.probe_capture.mip_ubos {
+            gpu.destroy_buffer(ubo)?;
+        }
+        gpu.destroy_render_pipeline(self.probe_capture.stitch_pipeline)?;
+        gpu.destroy_shader(self.probe_capture.stitch_shader)?;
+        gpu.destroy_bind_group(self.probe_capture.stitch_bg)?;
+        gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
+        gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
+        gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
         if let Some(fc) = self.compute_frustum_cull.take() {
             gpu.destroy_compute_pipeline(fc.cull_pipeline)?;
             gpu.destroy_shader(fc.cull_shader)?;
@@ -7852,7 +8298,7 @@ mod shader_contract_tests {
                 ShaderStage::Compute,
                 "cs_prefilter_env",
             )],
-            fallback_shader: Some("PrefilteredEnvMap3d::from_octahedral_mip0".to_owned()),
+            fallback_shader: Some("ibl_prefilter_frag_3d".to_owned()),
             ..ShaderContract::default()
         })
         .expect("ibl_prefilter_compute_3d must validate for WebGpuCore");
@@ -7874,6 +8320,65 @@ mod shader_contract_tests {
                     ("_pad0", offset_of!(PrefilterIblUniform3d, _pad0)),
                     ("_pad1", offset_of!(PrefilterIblUniform3d, _pad1)),
                     ("_pad2", offset_of!(PrefilterIblUniform3d, _pad2)),
+                ],
+            )
+            .unwrap();
+
+        let prefilter_frag_val = validate_contract(&ShaderContract {
+            name: "ibl_prefilter_frag_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: PREFILTER_ENV_FRAG_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_prefilter"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_prefilter"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("ibl_prefilter_frag_3d must validate for GLSL ES 3.00");
+        prefilter_frag_val
+            .assert_struct_layout::<PrefilterIblUniform3d>(
+                "PrefilterIblUniform3d",
+                &[
+                    ("dst_dim", offset_of!(PrefilterIblUniform3d, dst_dim)),
+                    (
+                        "row_stride_texels",
+                        offset_of!(PrefilterIblUniform3d, row_stride_texels),
+                    ),
+                    (
+                        "sample_count",
+                        offset_of!(PrefilterIblUniform3d, sample_count),
+                    ),
+                    ("mip_level", offset_of!(PrefilterIblUniform3d, mip_level)),
+                    ("roughness", offset_of!(PrefilterIblUniform3d, roughness)),
+                    ("_pad0", offset_of!(PrefilterIblUniform3d, _pad0)),
+                    ("_pad1", offset_of!(PrefilterIblUniform3d, _pad1)),
+                    ("_pad2", offset_of!(PrefilterIblUniform3d, _pad2)),
+                ],
+            )
+            .unwrap();
+
+        let stitch_val = validate_contract(&ShaderContract {
+            name: "ibl_probe_stitch_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: PROBE_FACE_TO_OCT_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_stitch"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_stitch"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("ibl_probe_stitch_3d must validate for GLSL ES 3.00");
+        stitch_val
+            .assert_struct_layout::<ProbeStitchUniform3d>(
+                "ProbeStitchUniform3d",
+                &[
+                    ("right_face", offset_of!(ProbeStitchUniform3d, right_face)),
+                    ("up_pad", offset_of!(ProbeStitchUniform3d, up_pad)),
+                    ("forward_pad", offset_of!(ProbeStitchUniform3d, forward_pad)),
+                    (
+                        "uv_scale_decode",
+                        offset_of!(ProbeStitchUniform3d, uv_scale_decode),
+                    ),
                 ],
             )
             .unwrap();

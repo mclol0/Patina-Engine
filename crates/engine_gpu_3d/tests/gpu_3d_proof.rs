@@ -30,7 +30,7 @@ use engine_gpu_3d::{
     MaterialTexturesHandle3d, MeshCollider3d, MeshData3d, MeshHandle3d, MeshInstance3d,
     MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d, ParticleEmitter3dConfig,
     ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d, PostFx3dSettings,
-    PrefilteredEnvMap3d, Renderer3d,
+    PrefilteredEnvMap3d, ProbeCapture3dConfig, Renderer3d,
     Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
     SkinPalette3d, SpotLight3d, TerrainChunkConfig3d, TonemapMode, TrailPoint3d, TwoBoneIk3d,
     Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
@@ -3488,6 +3488,205 @@ fn gpu_compute_ibl_prefilter_and_post_fx_grading_work_across_tiers() {
         "[gpu_3d_proof] ibl_compute_and_postfx_ok: backend={:?} compute_ibl={} smooth={smooth_px:?} rough={rough_px:?} max_ibl_diff={max_ibl_diff} max_gray_chroma={max_chroma} corner={neutral_corner:?}->{wv_corner:?} ca_fringe_px={ca_on_fringe}",
         gpu.capabilities().backend,
         report.used_gpu_compute,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_environment_probe_captures_offscreen_walls_specular_and_sh_bounce_at_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 240u32;
+    let h = 160u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let sphere = renderer
+        .upload_mesh(&mut gpu, "probe_sphere", &generate_uv_sphere(1.0, 24, 16))
+        .unwrap();
+    let wall_z = renderer
+        .upload_mesh(&mut gpu, "probe_wall_z", &generate_box([8.0, 8.0, 0.4]))
+        .unwrap();
+    let wall_x = renderer
+        .upload_mesh(&mut gpu, "probe_wall_x", &generate_box([0.4, 8.0, 8.0]))
+        .unwrap();
+
+    let build_room = |offset: [f64; 3], hero_mat: Material3d| -> Scene3d {
+        let p = |d: [f64; 3]| [offset[0] + d[0], offset[1] + d[1], offset[2] + d[2]];
+        Scene3d {
+            camera: Camera3d {
+                position_world: p([0.0, 0.0, 2.8]),
+                target_world: p([0.0, 0.0, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 48.0_f32.to_radians(),
+                near: 0.2,
+                far: 40.0,
+            },
+            sun: DirectionalLight3d {
+                intensity: 0.0,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.02, 0.02, 0.04],
+            sky_zenith: [0.02, 0.02, 0.04],
+            ground_ambient: [0.02, 0.02, 0.04],
+            items: vec![
+                // Item 0: Hero sphere at room center (skipped during probe capture!)
+                DrawItem3d {
+                    mesh: sphere,
+                    position_world: p([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: hero_mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Item 1: Bright glowing CRIMSON wall BEHIND the camera (+Z = +4.2), completely offscreen!
+                DrawItem3d {
+                    mesh: wall_z,
+                    position_world: p([0.0, 0.0, 4.2]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d {
+                        emissive_or_rim: [3.2, 0.08, 0.08],
+                        ..Material3d::pbr([1.0, 0.05, 0.05], 0.0, 0.9)
+                    },
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Item 2: Bright glowing EMERALD wall to the LEFT (-X = -4.2)!
+                DrawItem3d {
+                    mesh: wall_x,
+                    position_world: p([-4.2, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d {
+                        emissive_or_rim: [0.08, 3.2, 0.08],
+                        ..Material3d::pbr([0.05, 1.0, 0.05], 0.0, 0.9)
+                    },
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let chrome_mat = Material3d::pbr([1.0, 1.0, 1.0], 1.0, 0.06);
+    let room_origin = build_room([0.0, 0.0, 0.0], chrome_mat);
+    let cap_report = renderer
+        .capture_environment_probe(
+            &mut gpu,
+            &room_origin,
+            &ProbeCapture3dConfig {
+                origin_world: [0.0, 0.0, 0.0],
+                near: 0.35,
+                far: 40.0,
+                skip_item_indices: vec![0],
+            },
+        )
+        .unwrap();
+    let expect_compute = gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers;
+    assert_eq!(cap_report.faces_rendered, 6);
+    assert_eq!(cap_report.mips_generated, 5);
+    assert_eq!(cap_report.used_gpu_compute_prefilter, expect_compute);
+
+    renderer.render_frame(&mut gpu, &room_origin, None).unwrap();
+    let chrome_origin = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * w + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // Center of chrome sphere (120, 80) has normal +Z -> reflects +Z = offscreen CRIMSON wall behind camera!
+    let center_px = px_at(&chrome_origin, w / 2, h / 2);
+    assert!(
+        center_px[0] > 140 && center_px[0] > center_px[1].saturating_mul(2),
+        "chrome center must reflect offscreen crimson wall behind camera, got {center_px:?}"
+    );
+    // Left flank of chrome sphere (80, 80) has normal tilting toward -X -> reflects EMERALD wall!
+    let left_px = px_at(&chrome_origin, 80, h / 2);
+    assert!(
+        left_px[1] > 110 && left_px[1] > left_px[0].saturating_add(40),
+        "chrome left flank must reflect left emerald wall, got {left_px:?}"
+    );
+
+    // Project captured octahedral probe -> Order-2 SH diffuse GI bounce on a matte white sphere!
+    let sh_bounce = renderer.readback_captured_probe_sh(&gpu).unwrap();
+    let mut matte_room = build_room([0.0, 0.0, 0.0], Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.95));
+    matte_room.custom_sh_irradiance = Some(sh_bounce);
+    renderer.render_frame(&mut gpu, &matte_room, None).unwrap();
+    let matte_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let matte_center = px_at(&matte_rgba, w / 2, h / 2);
+    let matte_left = px_at(&matte_rgba, 76, h / 2);
+    assert!(
+        matte_center[0] > matte_center[2].saturating_add(40),
+        "matte sphere center (+Z) must receive red GI bounce from crimson wall: {matte_center:?}"
+    );
+    assert!(
+        matte_left[1] > matte_left[2].saturating_add(35),
+        "matte sphere left (-X) must receive green GI bounce from emerald wall: {matte_left:?}"
+    );
+
+    // Repeat the ENTIRE live 6-face probe capture + prefilter + chrome render at +100 km
+    // (resetting starting IBL to default first so neither capture has an extra multi-bounce pass)!
+    renderer
+        .set_environment_ibl(&mut gpu, &PrefilteredEnvMap3d::default())
+        .unwrap();
+    let far_offset = [100_000.0, -5_000.0, 100_000.0];
+    let room_far = build_room(far_offset, chrome_mat);
+    renderer
+        .capture_environment_probe(
+            &mut gpu,
+            &room_far,
+            &ProbeCapture3dConfig {
+                origin_world: far_offset,
+                near: 0.35,
+                far: 40.0,
+                skip_item_indices: vec![0],
+            },
+        )
+        .unwrap();
+    renderer.render_frame(&mut gpu, &room_far, None).unwrap();
+    let chrome_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = chrome_origin
+        .iter()
+        .zip(chrome_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "live 3D probe capture + reflection must be 100% bit-identical at +100 km, max_diff={max_100km_diff}"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_probe_ok: backend={:?} compute_prefilter={} chrome_crimson={center_px:?} chrome_emerald={left_px:?} matte_gi_red={matte_center:?} matte_gi_green={matte_left:?} 100km_exact=true",
+        gpu.capabilities().backend,
+        cap_report.used_gpu_compute_prefilter,
     );
 
     renderer.destroy(&mut gpu).unwrap();

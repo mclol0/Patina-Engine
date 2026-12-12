@@ -11,6 +11,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 
+use crate::camera3d::Camera3d;
+
 /// Base width & height of the octahedral prefiltered specular environment map (`64×64`).
 pub const PREFILTER_ENV_BASE_DIM: u32 = 64;
 /// Number of roughness mip levels in [`PrefilteredEnvMap3d`] (`64, 32, 16, 8, 4`).
@@ -55,6 +57,329 @@ pub struct PrefilterIblReport3d {
     /// Total mip levels populated (`PREFILTER_ENV_MIP_LEVELS = 5`).
     pub mips_generated: u32,
 }
+
+/// Configuration for capturing a live 3D environment reflection/GI probe inside a [`crate::Scene3d`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeCapture3dConfig {
+    /// Double-precision world-space probe center (camera-relative `+100 km` safe).
+    pub origin_world: [f64; 3],
+    /// Near clip distance for the 6 probe face cameras (set larger than any host sphere radius to avoid self-reflection).
+    pub near: f32,
+    /// Far clip distance for the 6 probe face cameras.
+    pub far: f32,
+    /// Indices into `Scene3d::items` to hide during capture (e.g. the glossy hero mesh receiving this probe).
+    pub skip_item_indices: Vec<usize>,
+}
+
+impl Default for ProbeCapture3dConfig {
+    fn default() -> Self {
+        Self {
+            origin_world: [0.0, 1.0, 0.0],
+            near: 0.35,
+            far: 60.0,
+            skip_item_indices: Vec::new(),
+        }
+    }
+}
+
+/// Result report returned by [`crate::Renderer3d::capture_environment_probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeCaptureReport3d {
+    /// Number of cube faces rendered (`6`).
+    pub faces_rendered: u32,
+    /// `true` on `Tier1+` (GPU `@compute` prefilter); `false` on `Tier0` (GLSL ES 3.00 fragment GPU prefilter).
+    pub used_gpu_compute_prefilter: bool,
+    /// Total specular IBL mip levels populated (`5`).
+    pub mips_generated: u32,
+}
+
+/// Uniform for stitching one live HDR cube-face view into the `64×64` octahedral environment map (`64` bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct ProbeStitchUniform3d {
+    /// `xyz` = face camera world right axis, `w` = face index (`0..=5`: `+X,-X,+Y,-Y,+Z,-Z`).
+    pub right_face: [f32; 4],
+    /// `xyz` = face camera world up axis, `w` = unused.
+    pub up_pad: [f32; 4],
+    /// `xyz` = face camera world forward axis, `w` = unused.
+    pub forward_pad: [f32; 4],
+    /// `(uv_scale_x, uv_scale_y, hdr_decode_scale, 0.0)`.
+    pub uv_scale_decode: [f32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ProbeStitchUniform3d>() == 64);
+};
+
+/// Builds the 6 orthonormal 90° cube-face [`Camera3d`] views (`+X, -X, +Y, -Y, +Z, -Z`) centered at
+/// `origin_world` in `f64`, plus `(uv_scale_x, uv_scale_y)` mapping `[-1, 1]` face NDC cleanly
+/// inside the central square of any viewport aspect ratio (landscape or portrait).
+#[must_use]
+pub fn cube_face_cameras_3d(
+    origin_world: [f64; 3],
+    viewport_aspect: f32,
+    near: f32,
+    far: f32,
+) -> ([Camera3d; 6], [f32; 2]) {
+    let aspect = viewport_aspect.clamp(0.25, 4.0);
+    let (fov_y_radians, uv_scale) = if aspect >= 1.0 {
+        (std::f32::consts::FRAC_PI_2, [0.5 / aspect, 0.5])
+    } else {
+        let fov = (2.0 * (1.0 / aspect).atan()).min(2.75);
+        (fov, [0.5, 0.5 * aspect])
+    };
+    let dirs_ups: [([f64; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),  // 0: +X
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), // 1: -X
+        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),  // 2: +Y
+        ([0.0, -1.0, 0.0], [0.0, 0.0, -1.0]), // 3: -Y
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),  // 4: +Z
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]), // 5: -Z
+    ];
+    let cameras = dirs_ups.map(|(dir, up)| Camera3d {
+        position_world: origin_world,
+        target_world: [
+            origin_world[0] + dir[0],
+            origin_world[1] + dir[1],
+            origin_world[2] + dir[2],
+        ],
+        up,
+        fov_y_radians,
+        near: near.max(0.05),
+        far: far.max(near.max(0.05) + 1.0),
+    });
+    (cameras, uv_scale)
+}
+
+/// WebGL2 / WebGPU / Vulkan portable shader stitching one rendered HDR cube face into the
+/// `64×64` Reinhard-encoded octahedral environment map (`ShaderTier::WebGl2Compat`).
+pub const PROBE_FACE_TO_OCT_WGSL: &str = r#"
+struct ProbeStitchUniform3d {
+    right_face: vec4<f32>,
+    up_pad: vec4<f32>,
+    forward_pad: vec4<f32>,
+    uv_scale_decode: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> params: ProbeStitchUniform3d;
+@group(0) @binding(1) var hdr_face_tex: texture_2d<f32>;
+@group(0) @binding(2) var hdr_face_samp: sampler;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_stitch(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+    );
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(pos[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+fn oct_decode_dir(uv: vec2<f32>) -> vec3<f32> {
+    let fx = uv.x * 2.0 - 1.0;
+    let fz = uv.y * 2.0 - 1.0;
+    let y = 1.0 - abs(fx) - abs(fz);
+    var x = fx;
+    var z = fz;
+    if (y < 0.0) {
+        let sx = select(-1.0, 1.0, fx >= 0.0);
+        let sz = select(-1.0, 1.0, fz >= 0.0);
+        x = (1.0 - abs(fz)) * sx;
+        z = (1.0 - abs(fx)) * sz;
+    }
+    return normalize(vec3<f32>(x, y, z));
+}
+
+fn dominant_face_index(d: vec3<f32>) -> u32 {
+    let ax = abs(d.x);
+    let ay = abs(d.y);
+    let az = abs(d.z);
+    if (ax >= ay && ax >= az) {
+        return select(1u, 0u, d.x >= 0.0);
+    }
+    if (ay >= az) {
+        return select(3u, 2u, d.y >= 0.0);
+    }
+    return select(5u, 4u, d.z >= 0.0);
+}
+
+@fragment
+fn fs_stitch(in: VsOut) -> @location(0) vec4<f32> {
+    let d = oct_decode_dir(in.uv);
+    let face_id = u32(params.right_face.w + 0.5);
+    let dom = dominant_face_index(d);
+    let fwd_d = max(dot(d, params.forward_pad.xyz), 1e-4);
+    let u_ndc = dot(d, params.right_face.xyz) / fwd_d;
+    let v_ndc = dot(d, params.up_pad.xyz) / fwd_d;
+    let vp_uv = clamp(
+        vec2<f32>(
+            0.5 + u_ndc * params.uv_scale_decode.x,
+            0.5 - v_ndc * params.uv_scale_decode.y,
+        ),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    // Sample unconditionally in uniform control flow before discarding non-matching faces.
+    let hdr = max(
+        textureSample(hdr_face_tex, hdr_face_samp, vp_uv).rgb * params.uv_scale_decode.z,
+        vec3<f32>(0.0),
+    );
+    if (dom != face_id) {
+        discard;
+    }
+    let enc = clamp(hdr / (vec3<f32>(1.0) + hdr), vec3<f32>(0.0), vec3<f32>(0.98));
+    return vec4<f32>(enc, 1.0);
+}
+"#;
+
+/// `Tier0WebGl2Compat` GLSL ES 3.00 fragment fallback mirror of [`PREFILTER_ENV_COMPUTE_WGSL`]
+/// enabling 100% GPU-side GGX roughness mip prefiltering on WebGL2/GL with zero CPU readback.
+pub const PREFILTER_ENV_FRAG_WGSL: &str = r#"
+struct PrefilterIblUniform3d {
+    dst_dim: u32,
+    row_stride_texels: u32,
+    sample_count: u32,
+    mip_level: u32,
+    roughness: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: PrefilterIblUniform3d;
+@group(0) @binding(1) var src_env_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_env_samp: sampler;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_prefilter(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+    );
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(pos[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+fn oct_decode_dir(uv: vec2<f32>) -> vec3<f32> {
+    let fx = uv.x * 2.0 - 1.0;
+    let fz = uv.y * 2.0 - 1.0;
+    let y = 1.0 - abs(fx) - abs(fz);
+    var x = fx;
+    var z = fz;
+    if (y < 0.0) {
+        let sx = select(-1.0, 1.0, fx >= 0.0);
+        let sz = select(-1.0, 1.0, fz >= 0.0);
+        x = (1.0 - abs(fz)) * sx;
+        z = (1.0 - abs(fx)) * sz;
+    }
+    return normalize(vec3<f32>(x, y, z));
+}
+
+fn oct_encode_dir(dir: vec3<f32>) -> vec2<f32> {
+    let n = normalize(dir);
+    let denom = max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    var p = vec2<f32>(n.x / denom, n.z / denom);
+    if (n.y < 0.0) {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sz = select(-1.0, 1.0, p.y >= 0.0);
+        p = vec2<f32>((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sz);
+    }
+    return p * 0.5 + vec2<f32>(0.5, 0.5);
+}
+
+fn decode_hdr_reinhard(enc: vec3<f32>) -> vec3<f32> {
+    let c = clamp(enc, vec3<f32>(0.0), vec3<f32>(0.98));
+    return c / max(vec3<f32>(1.0) - c, vec3<f32>(0.02));
+}
+
+fn radical_inverse_vdc(bits_in: u32) -> f32 {
+    var bits = (bits_in << 16u) | (bits_in >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return f32(bits) * 2.3283064365386963e-10;
+}
+
+fn hammersley_2d(i: u32, n: u32) -> vec2<f32> {
+    return vec2<f32>(f32(i) / f32(max(n, 1u)), radical_inverse_vdc(i));
+}
+
+fn importance_sample_ggx(xi: vec2<f32>, n: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let a = roughness * roughness;
+    let phi = 6.28318530718 * xi.x;
+    let cos_theta = sqrt(max((1.0 - xi.y) / max(1.0 + (a * a - 1.0) * xi.y, 1e-6), 0.0));
+    let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+    let h_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.999);
+    let tangent = normalize(cross(up, n));
+    let bitangent = cross(n, tangent);
+    return normalize(tangent * h_local.x + bitangent * h_local.y + n * h_local.z);
+}
+
+@fragment
+fn fs_prefilter(in: VsOut) -> @location(0) vec4<f32> {
+    let r_dir = oct_decode_dir(in.uv);
+    var rad = vec3<f32>(0.0);
+    if (params.mip_level == 0u || params.sample_count <= 1u) {
+        let enc = textureSampleLevel(src_env_tex, src_env_samp, in.uv, 0.0).rgb;
+        rad = decode_hdr_reinhard(enc);
+    } else {
+        var acc = vec3<f32>(0.0);
+        var total_w = 0.0;
+        let sc = min(params.sample_count, 64u);
+        for (var s = 0u; s < 64u; s = s + 1u) {
+            if (s >= sc) {
+                break;
+            }
+            let xi = hammersley_2d(s, sc);
+            let h = importance_sample_ggx(xi, r_dir, params.roughness);
+            let l = normalize(2.0 * dot(r_dir, h) * h - r_dir);
+            let n_dot_l = max(dot(r_dir, l), 0.0);
+            if (n_dot_l > 0.0) {
+                let sample_uv = oct_encode_dir(l);
+                let enc = textureSampleLevel(src_env_tex, src_env_samp, sample_uv, 0.0).rgb;
+                acc = acc + decode_hdr_reinhard(enc) * n_dot_l;
+                total_w = total_w + n_dot_l;
+            }
+        }
+        if (total_w > 1e-5) {
+            rad = acc / total_w;
+        } else {
+            let enc = textureSampleLevel(src_env_tex, src_env_samp, in.uv, 0.0).rgb;
+            rad = decode_hdr_reinhard(enc);
+        }
+    }
+    let out_enc = clamp(rad / (vec3<f32>(1.0) + rad), vec3<f32>(0.0), vec3<f32>(0.98));
+    return vec4<f32>(out_enc, 1.0);
+}
+"#;
 
 /// `Tier1WebGpuCore+` `@compute` shader prefiltering a `64×64` octahedral environment map into
 /// roughness mip levels `1..5` via Hammersley GGX importance sampling.
@@ -314,6 +639,46 @@ impl ShIrradianceL2 {
             let sun_glow = dir.dot(s_dir).max(0.0).powf(4.0) * s_str;
             base * 0.42 + s_col * sun_glow
         })
+    }
+
+    /// Projects a captured `64×64` Reinhard-HDR octahedral RGBA8 environment map into pre-convolved
+    /// Order-2 SH diffuse irradiance (giving matte PBR surfaces live directional GI color bounce).
+    pub fn from_octahedral_mip0(oct_rgba8: &[u8]) -> Result<Self, &'static str> {
+        let dim = usize::try_from(PREFILTER_ENV_BASE_DIM).unwrap_or(64);
+        let expected = dim.saturating_mul(dim).saturating_mul(4);
+        if oct_rgba8.len() != expected {
+            return Err("oct_rgba8 must be exactly 64x64x4 RGBA8 bytes");
+        }
+        let dim_f = f32::from(u16::try_from(PREFILTER_ENV_BASE_DIM).unwrap_or(64));
+        Ok(Self::project(|dir| {
+            let uv = oct_encode_dir(dir);
+            let fx = (uv[0].clamp(0.0, 1.0) * dim_f - 0.5).clamp(0.0, dim_f - 1.0);
+            let fy = (uv[1].clamp(0.0, 1.0) * dim_f - 0.5).clamp(0.0, dim_f - 1.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let x0 = (fx.floor() as usize).min(dim - 1);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let y0 = (fy.floor() as usize).min(dim - 1);
+            let x1 = (x0 + 1).min(dim - 1);
+            let y1 = (y0 + 1).min(dim - 1);
+            let tx = fx - fx.floor();
+            let ty = fy - fy.floor();
+            let fetch = |x: usize, y: usize| -> Vec3 {
+                let i = (y * dim + x) * 4;
+                Vec3::new(
+                    f32::from(oct_rgba8[i]) / 255.0,
+                    f32::from(oct_rgba8[i + 1]) / 255.0,
+                    f32::from(oct_rgba8[i + 2]) / 255.0,
+                )
+            };
+            let enc = fetch(x0, y0)
+                .lerp(fetch(x1, y0), tx)
+                .lerp(fetch(x0, y1).lerp(fetch(x1, y1), tx), ty);
+            Vec3::new(
+                decode_hdr_reinhard_f32(enc.x),
+                decode_hdr_reinhard_f32(enc.y),
+                decode_hdr_reinhard_f32(enc.z),
+            )
+        }))
     }
 
     /// Evaluates pre-convolved diffuse irradiance `E(n) / pi` in linear RGB (matches WGSL identically).
@@ -1000,6 +1365,49 @@ mod tests {
         assert!(
             bias_grazing > bias_head_on * 4.0,
             "grazing Fresnel bias should strongly exceed head-on: grazing={bias_grazing} head_on={bias_head_on}"
+        );
+    }
+
+    #[test]
+    fn cube_face_cameras_are_orthonormal_100km_invariant_and_sh_projects_octahedral_bounce() {
+        let (cams_origin, scale_land) = cube_face_cameras_3d([0.0, 1.0, 0.0], 16.0 / 9.0, 0.3, 50.0);
+        let (cams_far, _) =
+            cube_face_cameras_3d([100_000.0, -5_000.0, 100_000.0], 16.0 / 9.0, 0.3, 50.0);
+        assert!((scale_land[1] - 0.5).abs() < 1e-6);
+        assert!((scale_land[0] - (0.5 / (16.0 / 9.0))).abs() < 1e-5);
+        for f in 0..6 {
+            let (r, u, fwd) = cams_origin[f].basis_vectors();
+            assert!((r.length() - 1.0).abs() < 1e-5);
+            assert!((u.length() - 1.0).abs() < 1e-5);
+            assert!((fwd.length() - 1.0).abs() < 1e-5);
+            assert!(r.dot(u).abs() < 1e-5 && r.dot(fwd).abs() < 1e-5 && u.dot(fwd).abs() < 1e-5);
+            assert_eq!(
+                cams_origin[f].view_matrix_camera_relative(),
+                cams_far[f].view_matrix_camera_relative(),
+                "cube face {f} view matrix must be bit-identical at +100 km"
+            );
+        }
+
+        // Portrait viewport crops vertically while keeping full horizontal FOV!
+        let (cams_port, scale_port) = cube_face_cameras_3d([0.0; 3], 0.5, 0.3, 50.0);
+        assert!((scale_port[0] - 0.5).abs() < 1e-6);
+        assert!((scale_port[1] - 0.25).abs() < 1e-6);
+        assert!(cams_port[0].fov_y_radians > std::f32::consts::FRAC_PI_2);
+
+        // Octahedral SH projection recovers directional red (+X) vs blue (-X) room walls!
+        let room_oct = PrefilteredEnvMap3d::render_base_mip0_from_radiance(|dir| {
+            if dir.x > 0.0 {
+                Vec3::new(2.0, 0.1, 0.1)
+            } else {
+                Vec3::new(0.1, 0.2, 2.0)
+            }
+        });
+        let sh = ShIrradianceL2::from_octahedral_mip0(&room_oct).unwrap();
+        let east = sh.evaluate(Vec3::X);
+        let west = sh.evaluate(Vec3::NEG_X);
+        assert!(
+            east.x > east.z * 2.5 && west.z > west.x * 2.5,
+            "octahedral SH must recover red east vs blue west GI bounce: east={east:?} west={west:?}"
         );
     }
 }

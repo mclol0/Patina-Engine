@@ -79,9 +79,11 @@ pub use gltf_glb::{
 };
 pub use ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,
-    PREFILTER_ENV_MIP_LEVELS, PREFILTER_ENV_ROW_STRIDE_TEXELS, PrefilterIblReport3d,
-    PrefilterIblUniform3d, PrefilteredEnvMap3d, ShIrradianceL2, decode_hdr_reinhard_f32,
-    encode_hdr_reinhard_u8, oct_decode_dir, oct_encode_dir,
+    PREFILTER_ENV_FRAG_WGSL, PREFILTER_ENV_MIP_LEVELS, PREFILTER_ENV_ROW_STRIDE_TEXELS,
+    PROBE_FACE_TO_OCT_WGSL, PrefilterIblReport3d, PrefilterIblUniform3d, PrefilteredEnvMap3d,
+    ProbeCapture3dConfig, ProbeCaptureReport3d, ProbeStitchUniform3d, ShIrradianceL2,
+    cube_face_cameras_3d, decode_hdr_reinhard_f32, encode_hdr_reinhard_u8, oct_decode_dir,
+    oct_encode_dir,
 };
 pub use morph::{
     MAX_MORPH_TARGETS_3D, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
