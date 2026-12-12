@@ -4,6 +4,9 @@
 //
 //   node tools/destruction_verify/measure.mjs [--repeat N] <test.wasm>...
 //
+// PATINA_BROWSER=firefox or webkit runs the same binaries in that engine (Chromium is the
+// default). Each reports its own timer step; WebKit steps in 1 ms even cross-origin isolated.
+//
 // Each binary runs with `--include-ignored --nocapture --test-threads=1`, so its pinned digest
 // tests run too and every timed run asserts its scene's pin. The page is served cross-origin
 // isolated (COOP/COEP) so performance.now() has the browser's finest resolution; that

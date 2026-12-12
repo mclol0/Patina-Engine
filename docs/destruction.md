@@ -72,7 +72,7 @@ All IDs and counts are fixed-width. Nothing stored or sent is `usize`.
 
 **Deterministic.** Sums run in a fixed order, using only `+ - * /` and `sqrt`. `Analysis::digest` hashes IDs and counts at fixed widths and floats by their bits. A pinned digest test runs native and on `wasm32-wasip1`.
 
-**Measured on one desktop, three targets.** See [Measured against the gates](#measured-against-the-gates). In short, every reference scene and large wall is well under every time gate it was measured against, on native, `wasm32-wasip1` and Chromium (CPU only). One ground anchor holds at most `MAX_BONDS_PER_PIECE` (64) bonds, so wide foundations need several anchor pieces; that cap is open to review.
+**Measured on one desktop.** See [Measured against the gates](#measured-against-the-gates). In short, every reference scene and large wall is well under every time gate it was measured against, on native, `wasm32-wasip1`, and Chromium, Firefox and WebKit (CPU only). The reference collapses add no draw calls. One ground anchor holds at most `MAX_BONDS_PER_PIECE` (64) bonds, so wide foundations need several anchor pieces; that cap is open to review.
 
 **Limits, on purpose.** This is game physics, not civil engineering.
 - Load follows shortest support paths, counted in bonds. Neighbours at the same distance from an anchor do not share load.
@@ -121,7 +121,11 @@ Timing wraps the calls a game makes anyway; it never feeds the simulation and is
 - **Chromium (CPU only):** the same `wasm32-wasip1` binaries, run in Playwright's headless Chromium 159.0.8154.6 by `tools/destruction_verify/measure.mjs`.
   - The page is cross-origin isolated and touches no GPU, so these are CPU timings in Chromium's Wasm engine, not WebGPU or WebGL2 evidence.
   - Its `performance.now()` steps in 5 µs. Single-tick figures under about 0.01 ms are coarse there; quiet-tick figures are means over 1,000 or 10,000 ticks.
-- **Determinism:** every pin held on every run on all three targets.
+- **Firefox and WebKit (CPU only):** the same binaries and runner in Playwright's headless Firefox 159.0 and WebKit 27.2 (`PATINA_BROWSER=firefox|webkit`). They needed no system change.
+  - Firefox's `performance.now()` steps in 20 µs, so its figures under about 0.04 ms are coarse.
+  - WebKit's steps in 1 ms even when the page is cross-origin isolated. Its single-tick worst and p99 figures only say each tick took under 2 ms, since no tick read 2 ms. Its means over 600 or 900 ticks a run are usable; its large-wall and quiet figures are not.
+  - This WebKit is Playwright's Linux build, not Safari, and none of these runs is physical-device evidence.
+- **Determinism:** every pin held on every run on all five targets.
 
 **Large walls, analysis only (ms).**
 
@@ -136,6 +140,11 @@ Timing wraps the calls a game makes anyway; it never feeds the simulation and is
 | 16,384 | native | 0.586 | 0.090, 0.236 | 0.047, 0.218 |
 | 16,384 | wasip1 | 0.768 | 0.085, 0.223 | 0.045, 0.079 |
 | 16,384 | Chromium | 0.650 | 0.073, 0.170 | 0.038, 0.085 |
+| 4,096 | Firefox | 0.210 | 0.067, 0.140 | 0.040, 0.080 |
+| 16,384 | Firefox | 0.750 | 0.084, 0.560 | 0.045, 0.080 |
+| 16,384 | WebKit | timer-bound | 0.111, under 2 | 0.059, under 2 |
+
+Firefox's 256-brick figures sit at its 20 µs timer step (0.020 ms whole; worst tick 0.040 ms at either budget), and WebKit's 256 and 4,096 figures are below its 1 ms step.
 
 A quiet analysis tick (nothing dirty) costs 2–3 ns on every target.
 
@@ -152,19 +161,46 @@ A quiet analysis tick (nothing dirty) costs 2–3 ns on every target.
 | 3D wall, 4 MJ | native | 0.0027, 0.0036 | 0.043 | 0.0057, 0.040, 0.201 | 0.00004 |
 | 3D wall, 4 MJ | wasip1 | 0.0040, 0.0041 | 0.058 | 0.0167, 0.127, 0.365 | 0.00018 |
 | 3D wall, 4 MJ | Chromium | 0.0050, 0.010 | 0.155 | 0.0144, 0.110, 0.450 | 0.00029 |
+| 2D wall, 60 kJ | Firefox | in the step | 0.360 | 0.065, 0.260, 0.600 | 0.00070 |
+| 2D dollhouse cut | Firefox | under 0.02, 0.020 | 0.280 | 0.0017, 0.020, 0.280 | 0.00024 |
+| 3D wall, 4 MJ | Firefox | under 0.02, 0.020 | 0.260 | 0.0187, 0.140, 0.540 | 0.00038 |
+| 2D wall, 60 kJ | WebKit | in the step | under 2 | 0.060, timer-bound, under 2 | timer-bound |
+| 2D dollhouse cut | WebKit | timer-bound | under 2 | 0.0022, timer-bound, under 2 | timer-bound |
+| 3D wall, 4 MJ | WebKit | timer-bound | under 2 | 0.0167, timer-bound, under 2 | timer-bound |
 
 **Against the gates**, on this desktop:
-- **Idle check** (0.05 ms): the worst quiet step is 0.6 µs, about 1% of the gate.
-- **Analysis normal** (desktop 1.0 ms, 2D 0.5 ms, weak 0.5 ms): the worst *single* budgeted tick of any scene is under 0.5 ms at either budget, so even the worst tick is under the normal gates.
-- **Analysis cap** (desktop 2.0 ms, weak 1.0 ms): the worst budgeted tick is 0.24 ms at 4,096 units and 0.22 ms at 2,048 units.
-- **Physics share** (3.0 ms, weak 2.0 ms): the worst tick of any reference scene is 0.59 ms (2D wall, Chromium).
+- **Idle check** (0.05 ms): the worst resolvable quiet step is 0.7 µs (Firefox), about 1.4% of the gate.
+- **Analysis normal** (desktop 1.0 ms, 2D 0.5 ms, weak 0.5 ms): the mean budgeted tick is at most 0.11 ms at 4,096 units and 0.06 ms at 2,048 units on every target.
+- **Analysis cap** (desktop 2.0 ms, weak 1.0 ms):
+  - At 4,096 units the worst resolvable tick is 0.56 ms (16,384-brick wall, Firefox, one tick; its p99 is 0.12 ms). Natively it is 0.24 ms.
+  - At 2,048 units it is 0.22 ms (native).
+  - WebKit only bounds its ticks under 2 ms.
+- **Physics share** (3.0 ms, weak 2.0 ms): the worst tick of any reference scene is 0.60 ms (2D wall, Firefox).
 - One-shot analysis of the 16,384-brick wall takes 0.59–0.77 ms. Spreading it over ticks is what keeps the worst tick near 0.2 ms.
 
-**Ruling on the analysis units.** 4,096 units per tick on desktop and 2,048 on weak devices stay as they are. Both hold every time gate on all three targets here, with about 8× headroom on the desktop cap and about 4.5× on the weak cap, measured against the worst 2,048-unit tick.
+**Ruling on the analysis units.** 4,096 units per tick on desktop and 2,048 on weak devices stay as they are. Both hold every time gate on every target here. Headroom on the desktop cap is about 3.5× against the worst Firefox tick and about 8× natively. On the weak cap it is about 4.5×, against the worst 2,048-unit tick.
+
+**Draw calls in the reference collapses.** These are counted by the renderers themselves, standing (the frame before the hit), at the collapse's peak (the most draws of any frame while pieces fall) and settled (the last frame). The counts come from tests only; nothing is added to a shipped or default path.
+- **The game's draw path:** `engine/examples/breaking_wall.rs` `tests::draws` (ignored; it needs a GPU adapter).
+  - It runs the sample game, and the dollhouse fixture as a game destructible, with `RenderPlugin`'s extract systems and `Renderer::render_frame` on an offscreen target.
+  - It reads `RenderFrameStats::draw_calls` and the sprite batches.
+  - The dollhouse wears a plain 192 by 160 frame, cut by the same sledgehammer; its run is not the pinned `RUIN_PIN` loop.
+- **Studio's Play frame:** `engine_editor` `viewport_gpu` `a_collapsing_wall_adds_no_draws_to_studios_play_frame`. It counts the draw runs the Play frame submits, for the 210-brick wall drawn from its PNG art and a 60 kJ charge. It is skipped without a GPU adapter.
+- **MCP's capture** rasterises on the CPU (`DestructionArt::rasterize`), so it submits no GPU draws.
+
+| Scene | Path | Without destruction | Standing | Collapse peak | Settled | Added |
+|---|---|---|---|---|---|---|
+| 2D wall, 60 kJ (sample) | game renderer | 3 draws, 2 sprite batches | 3, 2 (69 sprites) | 3, 2 | 3, 2 | 0 |
+| 2D dollhouse cut | game renderer | 3 draws, 2 sprite batches | 3, 2 (27 sprites) | 3, 2 | 3, 2 | 0 |
+| 2D wall, 60 kJ (210 bricks) | Studio Play frame | | 3 runs (1 of art) | 3 (1) | 3 (1) | 0 |
+
+The collapse adds no draws against the gate of 50 (30 on WebGL2). Every piece is a quad cut from its structure's one art texture, and the renderers merge consecutive quads that share an image into one draw.
+
+The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game renderer's batching rule depends only on image, palette, mask and layer split, not on the backend or device limits, so WebGPU and WebGL2 submit the same count. That count was not read back in a browser.
 
 **Not measured.**
-- Weak devices, aarch64, other machines, Firefox and Safari/WebKit are not measured. So the 2,048-unit budget is unproven on a real weak device. It holds only if that device is no more than about 4× slower than this desktop.
-- WebGPU and WebGL2 frame time, the 60 fps p99 frame gate and the reference collapse's extra draw calls need real GPU hardware or a renderer-side count. This slice did not measure them; the CPU-only browser run says nothing about them.
+- Weak devices, aarch64, other machines, Safari and physical devices are not measured. So the 2,048-unit budget is unproven on a real weak device. It holds only if that device is no more than about 4× slower than this desktop.
+- WebGPU and WebGL2 frame time and the 60 fps p99 frame gate need real GPU hardware. The CPU-only browser runs say nothing about them.
 - The Multiplayer Safe bandwidth gates wait for networking.
 - The house, tower, street and multiplayer reference scenes wait for their phases.
 

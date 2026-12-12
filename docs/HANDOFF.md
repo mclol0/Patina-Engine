@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-58.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615).
+- **Current: destruction Phase 1 (hub #2587), items 42-59.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -656,6 +656,20 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Ruling:** 4,096/2,048 units stay; counts, caps, push and solver are unchanged.
     - **Unmeasured:** weak devices (2,048 holds only if they are at most about 4x slower), aarch64, Firefox, Safari/WebKit, GPU frame time and the 60 fps p99 gate, collapse draw calls, and Multiplayer Safe bandwidth (waits for networking).
     - **CI:** the wasip1 job now also runs `--test measure`, so the wall pins are checked there.
+
+59. **Destruction: Firefox/WebKit CPU timings and the collapses' draw calls (hub #2618).**
+    - **Browsers:** `measure.mjs` runs unchanged under `PATINA_BROWSER=firefox|webkit`, on Playwright's Firefox 159.0 and WebKit 27.2, with no system change. Each binary ran 3 times; every pin held.
+      - Firefox steps `performance.now()` in 20 us. Its worst figures: a 0.56 ms budgeted tick (16,384 wall, p99 0.12 ms) and a 0.60 ms share tick.
+      - WebKit steps in 1 ms even when cross-origin isolated, so it only bounds ticks under 2 ms. Its means over 600 or 900 ticks are usable.
+      - Every gate holds; the units ruling stands.
+    - **Draws:** counted by the renderers themselves, in tests only.
+      - Game path: `breaking_wall` `tests::draws` (ignored, needs a GPU) runs `Renderer::render_frame` offscreen for the sample wall and the dollhouse fixture as a game destructible.
+      - Studio: `viewport_gpu` `a_collapsing_wall_adds_no_draws_to_studios_play_frame` counts Play-frame draw runs. It is skipped without an adapter.
+      - Both collapses add 0 draws (gate 50, WebGL2 30): standing, peak and settled are 3 draws and 2 sprite batches, and Studio is 3 runs with 1 of art. Pieces share their structure's art texture and batch by image.
+      - The counts were taken on Vulkan llvmpipe. The batching rule is backend-independent, but nothing was read back in a browser.
+      - MCP's capture is CPU raster and submits no GPU draws.
+      - No batching fix was needed; pins, counts and the draw path are unchanged.
+    - **Still unmeasured:** GPU frame time and the 60 fps p99 gate, weak devices, aarch64, Safari and physical hardware.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
