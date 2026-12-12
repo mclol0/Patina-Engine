@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-49.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
+- **Current: destruction Phase 1 (hub #2587), items 42-50.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Next: 2D A rendering and the save diff.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -553,7 +553,18 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - the dollhouse holds 89 ticks after the cut, with strain and red, lowered pieces at the creeping joint, then fails joint by joint; re-pinned native and wasip1;
       - MCP loads the dollhouse from `testdata/destruction/dollhouse.structure.json` (tested to match the code fixture), cuts a column, inspects 26 pieces standing and sagging, then sees it give way.
     - **2D A gate (support cut, sag, pancake, climbable rubble):** all four are covered by tests in Studio's Play, MCP and the runtime. Rendering beyond debug boxes, and the save diff, are still open.
-    - **Next:** rendering, then the Rapier 3D gates.
+    - **Next:** item 50 (the Rapier 3D gates), then 2D rendering.
+50. **Destruction Phase 1: the Rapier 3D gates (hub #2587, reported in #2594).**
+    - **Crate:** new optional `engine_physics_rapier3d`. It is a Patina-owned boundary for loose 3D pieces: IDs, metres, quaternions, box and hull parts, structured `Refusal`s, no solver handles. The solver is behind `solver`, and `check_destruction_off.sh` keeps rapier3d out of the default engine graph.
+    - **Pin:** rapier3d `=0.36.1` with enhanced determinism; parry3d 0.31.1 and glamx 0.3.1 are in the lock.
+    - **Determinism failed as specified, then passed:**
+      - glamx's eigen solver calls the platform `acos`/`cos`, so parry's hull triangulation and multi-collider inertia differed native vs wasm.
+      - The fix: our own sqrt-only hull, mass properties and Jacobi frame (`mass.rs`), with one collider per body carrying explicit mass properties.
+      - The gate scene (48 sections, 900 ticks) now matches its pin on native, wasip1, and Chromium 159, Firefox 159 and WebKit 27.2. Per-tick digests are identical.
+      - CI runs native, wasip1 and Chromium.
+    - **Size:** the stripped gate module is 453,495 Brotli bytes (1.52 MB raw). That is an upper bound; with the 2D depot it is 1.80 MB, inside the 5 MB budget (`tools/physics3d_gate/size.py`).
+    - **Not yet:** no MCP or Studio surface, because there are no 3D scene components to drive it; it gets one with the 3D destruction view. aarch64 is unmeasured. Peter has not yet answered whether to file the acos/cos issue upstream (public, needs his OK).
+    - **Next:** 2D A rendering and the save diff, then a 3D structure view that spawns loose sections into this boundary.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

@@ -88,6 +88,11 @@ jobs:
       - name: Check compositor retry rules
         if: matrix.example == 'oblique_world2d'
         run: node --test tools/lighting_verify/presentation.test.mjs
+      - name: Verify the 3D rigid-body gate scene matches the native and wasip1 pin in Chromium
+        if: matrix.example == 'oblique_world2d'
+        run: |
+          cargo build --locked -p engine_physics_rapier3d --features solver --example gate_wasm --target wasm32-unknown-unknown --profile wasm-release
+          node tools/physics3d_gate/browser.mjs target/wasm32-unknown-unknown/wasm-release/examples/gate_wasm.wasm chromium
       - name: Verify real Chromium WebTransport UDP-blocked fallback
         if: matrix.example == 'coop_relay'
         run: node tools/net_verify/webtransport_fallback.mjs

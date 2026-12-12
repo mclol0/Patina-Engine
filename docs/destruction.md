@@ -3,7 +3,7 @@
 Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails, drops and settles sections in Studio's Play and MCP's `debug_session`, drawn as debug boxes. It has no game renderer or exported-game wiring yet. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
 
 **Section 11, decided** (Matthew approved the recommendations; Peter's ruling, hub #2587):
-1. Rapier 3D behind a Patina-owned rigid-body boundary, for loose pieces only. The support graph stays ours. Rapier 3D is added only after a pinned version, native/WASI/browser determinism and the wasm size pass their gates.
+1. Rapier 3D behind a Patina-owned rigid-body boundary, for loose pieces only. The support graph stays ours. Rapier 3D is added only after a pinned version, native/WASI/browser determinism and the wasm size pass their gates. See [the 3D rigid-body gates](#3d-rigid-body-gates): as specified, determinism failed, then passed after the fix in our boundary.
 2. The first proof is the Guerrilla-style house and tower.
 3. Multiplayer Safe caps are the default for networked games; raising them shows a bandwidth-cost warning.
 4. WebGL2 gets reduced budgets and correct behaviour. WebGPU is primary.
@@ -280,7 +280,7 @@ Antigravity's instanced debris proof is on the `lean-graphics-first-slice` branc
 ## Seams at HEAD, reviewed
 
 - **3D scene:** `engine.transform` is 2D (`xy`, `z` for depth). There is no 3D transform or rotation component, no 3D scene component set, no Studio 3D editing and no MCP 3D tools. `engine_render`'s `mesh3d` feature renders meshes, but nothing drives it from scenes. The destruction model is dimension-agnostic and needs none of these to be tested. The 3D runtime needs all of them.
-- **Physics:** optional `engine_physics_rapier2d` (rapier2d 0.36.1, enhanced determinism, `solver` feature) is the 2D seam for 2D A. It now has convex polygon colliders, built for 2D A rubble; see [dynamics](dynamics-spike.md#convex-polygon-colliders). There is no 3D physics, and no `rapier3d` in any `Cargo.toml`.
+- **Physics:** optional `engine_physics_rapier2d` (rapier2d 0.36.1, enhanced determinism, `solver` feature) is the 2D seam for 2D A. It now has convex polygon colliders, built for 2D A rubble; see [dynamics](dynamics-spike.md#convex-polygon-colliders). Optional `engine_physics_rapier3d` is the 3D boundary for loose pieces ([gates](#3d-rigid-body-gates)). Nothing in the default graph or in any engine feature enables it yet.
 - **Networking:** the dedicated server is authoritative, the lanes match the journal and chunk split above, interest filtering exists, and the QUIC, WebTransport and WebSocket transports are shared. Destruction adds events and records, not a transport.
 - **Save:** `engine_save::SaveArchive` stores game sections within `MAX_SAVE_BYTES`. The destruction save diff is one such section.
 
@@ -290,8 +290,53 @@ These need to exist before any 3D destruction can be played:
 
 - 3D scene components and transforms
 - Studio and MCP 3D authoring
-- a 3D rigid-body layer behind a Patina API (decision 1: Rapier 3D or our own)
+- a 3D view that spawns loose sections into `engine_physics_rapier3d` (the rigid-body layer itself exists and passes its gates)
 - character collision in 3D
 - cooked 3D assets (convex colliders and fracture hierarchies)
 
 Phase 0 claims none of these.
+
+## 3D rigid-body gates
+
+`engine_physics_rapier3d` holds 3D bodies for pieces that have come loose. Callers see Patina types only: string IDs, metres, `[x, y, z, w]` quaternions, `Piece3` made of box or convex-hull parts, and `Refusal { code, path, expected, got, hint }`. No solver handle leaves the crate. The types and their validation are always built. The solver is behind the `solver` feature, and `tools/check_destruction_off.sh` fails if `rapier3d` reaches the default `engine` graph, natively or on wasm32.
+
+**Pinned version.** `rapier3d = "=0.36.1"` with `enhanced-determinism`, the same version as the 2D seam. It brings in parry3d 0.31.1 and glamx 0.3.1, as `Cargo.lock` records.
+
+**Determinism: failed as specified, then fixed in our boundary.**
+- **The failure:** the gate scene's native and `wasm32-wasip1` runs first diverged at tick 13, by 1 ulp in one wedge hull's position. By tick 900, 37 sections were asleep natively and 36 on wasip1.
+- **The cause:** glamx 0.3.1's analytic 3×3 symmetric eigen solver calls `f32::acos` and `f32::cos`, which use the platform's libm. `enhanced-determinism` routes glam and simba maths through `libm`, but not these calls.
+  - parry seeds every convex hull from that solver, so the same points gave different triangles: same vertices, different faces, and so a different centre of mass and inertia.
+  - parry also runs it when it adds the mass properties of a body's several colliders.
+  - A scene of only boxes and two-part box bodies matched bit for bit, by luck of the inputs.
+- **The fix**, in `engine_physics_rapier3d::mass`, using only `+ - * /` and `sqrt` in f64, rounded to f32 once:
+  - Our own incremental convex hull for at most 64 points, passed to parry as a convex mesh. With `enhanced-determinism`, parry's maps there are insertion-ordered.
+  - Our own mass properties: boxes in closed form, hulls from tetrahedra, multi-part bodies by the parallel-axis rule. The principal frame comes from a cyclic Jacobi solver.
+  - Each body has exactly one collider (a compound for multi-part bodies) carrying these explicit mass properties. parry's mass addition then returns them unchanged, and the eigen solver never runs.
+  - Flat hulls are refused (`physics3d.flat_hull`): parry accepted four coplanar points.
+- **The gate scene** (`examples/common/gate.rs`, shared by the tests and the browser module):
+  - 48 loose sections (boxes, wedge and shard hulls, two-part bodies) drop onto a slab beside a wall of 8 touching fixed bricks, with pushes every 120 ticks, for 900 ticks.
+  - Every input is exact data: seeded integers, and quaternions normalized by `sqrt`, with no `sin` or `cos`.
+  - It is pinned in `tests/gate.rs` as the last digest, the trail of every 30th tick's digest, 229 contact starts and 41 sections asleep.
+- **Results:**
+  - Native x86_64 and `wasm32-wasip1` under Wasmtime match the pin, and their per-tick digests are identical on all 900 ticks.
+  - Real browsers match it through `tools/physics3d_gate/browser.mjs`, which reads the pin from the test file: Chromium 159, Firefox 159 and WebKit 27.2 (Playwright, Homebase), each in 120 to 130 ms for the whole run. CI runs it in Chromium.
+  - Mutation checks: with parry's own hull and mass, wasip1 diverges. With a wrong pin, the browser harness fails.
+- **Other checks:**
+  - The fixed bricks never report contacts with each other, and never move.
+  - Every section ends on the slab, none through it.
+  - An impulse gives velocity impulse ÷ mass.
+  - Bad IDs, poses, parts, masses, frictions, flat hulls, duplicates and impulses on fixed bodies are refused with a code and path, and change nothing.
+  - Hull and mass properties are checked against closed forms (`tests/mass.rs`).
+- **Not covered:** aarch64 and other native hosts are not measured. Joints, CCD, ray casts and kinematic bodies are not part of the boundary yet. The rule for new code: any shape or mass the solver would compute through its own eigen path is computed here instead.
+
+**Wasm size.** `python3 tools/physics3d_gate/size.py` builds the gate module (rapier3d, parry3d, the boundary, the scene, std and alloc) for `wasm32-unknown-unknown` with the `wasm-release` profile. Brotli uses quality 11, window 22. Binaryen was unavailable.
+
+| Gate module | Wasm bytes | Brotli bytes |
+| --- | ---: | ---: |
+| Names kept | 2,120,381 | 563,662 |
+| Stripped | 1,519,814 | 453,495 |
+
+Even counted in full on top of the 2D depot with dynamics (1,351,379 Brotli bytes), that is 1,804,874 bytes, inside the 5,000,000-byte export budget. A game already carries std and alloc, so the real addition is smaller. The script fails if the sum exceeds the budget.
+
+**MCP and Studio.** The boundary is a library seam with no editor capability yet: there are no 3D scene components or transforms for it to drive (see [3D prerequisites](#3d-prerequisites-that-do-not-exist-yet)). It gets MCP and Studio exposure with the 3D destruction view that spawns into it, through the same `debug_session` and Play paths as 2D.
+
