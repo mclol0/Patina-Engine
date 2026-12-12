@@ -280,6 +280,7 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         last_frame_instant: Instant::now(),
         rendered_frames: 0,
         screenshot_saved: false,
+        repaint_at: None,
     };
 
     event_loop
@@ -300,6 +301,8 @@ struct FilesKeyboardCase {
 }
 
 struct DesktopGpuState {
+    /// Kept to recreate the surface when the platform reports it lost.
+    instance: wgpu::Instance,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -328,6 +331,8 @@ struct PatinaStudioDesktopApp {
     last_frame_instant: Instant,
     rendered_frames: u32,
     screenshot_saved: bool,
+    /// When egui asked to be repainted next (a blinking cursor, a fading tooltip), if it did.
+    repaint_at: Option<Instant>,
 }
 
 impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
@@ -474,6 +479,11 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                 if let Some(ref tree) = full_output.platform_output.accesskit_update {
                     self.last_accesskit_tree = Some(tree.clone());
                 }
+                // A delayed repaint egui asked for; `about_to_wait` sleeps until then.
+                self.repaint_at = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .and_then(|v| Instant::now().checked_add(v.repaint_delay));
 
                 // Always drain `textures_delta.set` immediately so epaint's Drop assertion is satisfied on every exit path!
                 for (id, deltas) in full_output.textures_delta.set.drain() {
@@ -507,13 +517,36 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                         gpu.surface.configure(&gpu.device, &gpu.surface_config);
                         f
                     }
-                    wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                        full_output.textures_delta.clear();
-                        gpu.surface.configure(&gpu.device, &gpu.surface_config);
-                        return;
-                    }
-                    _ => {
-                        full_output.textures_delta.clear();
+                    skipped => {
+                        // No frame this time. Release the textures egui freed, then recover
+                        // the surface and ask for another frame, or the window would stay
+                        // stale until the next input event.
+                        for id in full_output.textures_delta.free.drain() {
+                            gpu.egui_renderer.free_texture(&id);
+                        }
+                        match skipped {
+                            wgpu::CurrentSurfaceTexture::Outdated => {
+                                gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                                gpu.window.request_redraw();
+                            }
+                            wgpu::CurrentSurfaceTexture::Lost => {
+                                match gpu.instance.create_surface(Arc::clone(&gpu.window)) {
+                                    Ok(surface) => {
+                                        gpu.surface = surface;
+                                        gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                                        gpu.window.request_redraw();
+                                    }
+                                    Err(e) => log::warn!(
+                                        "Patina Studio's window surface was lost and could not \
+                                         be recreated: {e}. Resize or move the window to retry."
+                                    ),
+                                }
+                            }
+                            wgpu::CurrentSurfaceTexture::Timeout => gpu.window.request_redraw(),
+                            // Occluded: wait for the window to be shown again. Validation:
+                            // already reported through the device's error handler.
+                            _ => {}
+                        }
                         return;
                     }
                 };
@@ -762,12 +795,31 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu
-            && (self.rendered_frames < 22 || self.studio.pie.is_some())
-        {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
+        // Warm-up frames and Play mode draw continuously. Otherwise Studio sleeps until an
+        // input event or the repaint egui asked for, instead of spinning a CPU core.
+        let continuous = self.rendered_frames < 22 || self.studio.pie.is_some();
+        let now = Instant::now();
+        let flow = studio_control_flow(continuous, now, self.repaint_at);
+        event_loop.set_control_flow(flow);
+        if continuous || self.repaint_at.is_some_and(|at| at <= now) {
+            self.repaint_at = None;
             gpu.window.request_redraw();
         }
+    }
+}
+
+/// How the event loop waits after a turn: `Poll` while drawing continuously, until egui's next
+/// requested repaint if it asked for one, otherwise until the next event.
+fn studio_control_flow(continuous: bool, now: Instant, repaint_at: Option<Instant>) -> ControlFlow {
+    match repaint_at {
+        _ if continuous => ControlFlow::Poll,
+        Some(at) if at > now => ControlFlow::WaitUntil(at),
+        Some(_) => ControlFlow::Poll,
+        None => ControlFlow::Wait,
     }
 }
 
@@ -1060,8 +1112,12 @@ async fn init_desktop_gpu(
     crate::theme::install_studio_fonts(&egui_ctx);
     {
         let repaint_win = Arc::clone(&window);
-        egui_ctx.set_request_repaint_callback(move |_| {
-            repaint_win.request_redraw();
+        // Immediate repaints wake the loop now; delayed ones are honoured through
+        // `repaint_delay` and `about_to_wait`, so a blinking cursor does not redraw every frame.
+        egui_ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                repaint_win.request_redraw();
+            }
         });
     }
     if let Some(z) = ui_zoom_factor {
@@ -1100,6 +1156,7 @@ async fn init_desktop_gpu(
     let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
 
     Ok(DesktopGpuState {
+        instance,
         window,
         surface,
         device,
@@ -1549,6 +1606,33 @@ fn run_headless_patina_studio(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod control_flow_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn studio_sleeps_unless_it_has_something_to_draw() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(500);
+        assert_eq!(studio_control_flow(true, now, None), ControlFlow::Poll);
+        assert_eq!(
+            studio_control_flow(true, now, Some(soon)),
+            ControlFlow::Poll
+        );
+        assert_eq!(studio_control_flow(false, now, None), ControlFlow::Wait);
+        assert_eq!(
+            studio_control_flow(false, now, Some(soon)),
+            ControlFlow::WaitUntil(soon)
+        );
+        // A repaint already due runs now.
+        assert_eq!(
+            studio_control_flow(false, soon, Some(now)),
+            ControlFlow::Poll
+        );
+    }
 }
 
 #[cfg(test)]
