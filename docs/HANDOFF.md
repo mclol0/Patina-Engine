@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Running: QUIC verification netem soak (hub #2510, Matthew's approval, #2441 sudo limits).** Started 2026-12-12 01:37:09Z, same driver and shape as run-20261211 (`tools/net_verify/netem_soak.sh OUT 10800 600 12 4`), binaries built at `3e2a114` (includes the `3e40b13` refused-resume fix). Output `target/netem-soak/run-20261212-verify`; due about 04:37Z. Results go in item 27 when collected.
+- **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
 ### Done in this batch
 
@@ -281,7 +281,33 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **Fix (two layers, each passes the test alone):** the QUIC server, on a deliberate disconnect, finishes the peer's reliable streams and waits up to 1 s (`CLOSE_FLUSH_WAIT`) for them to be acknowledged before closing (the `Disconnected` event is still reported at once; the peer slot is held until the close). The QUIC client now reports the server's close reason (`QUIC connection closed: <reason>`, bounded to 256 bytes, control characters removed). `SessionClient` turns a "rejected: <code>: <detail>" close reason into `SessionEvent::Rejected` when no `Reject` arrived (`RejectCode::from_name`). Unit tests in `session_client.rs` and `quic_adapter.rs`; the session tests also pass under wasmtime.
       - **Not identified individually:** what first spent or expired each refused secret in the soak (the old logs only say "connection closed"); an expired secret (offline over the 120 s resume TTL) is one seen path. With the fix, a refused resume falls back to a fresh join within one attempt.
       - **Loopback relay** (no sudo): `scratchpad` UDP relay with loss, 150±50 ms jitter, duplication and outages between `patina-net-server` and `net_soak` reproduced the soak's "bad" state delays (p99 3–5 s) but not a spent secret; 12 bots rejoined as the same player ~5–6 s after a 15 s outage before and after the fix.
-      - **Deferred:** a netem soak re-run needs separate sudo approval (Peter/Matthew); not requested.
+      - **Deferred:** a netem soak re-run needs separate sudo approval (Peter/Matthew); later approved (#2510) and run below.
+    - **Verification soak, collected 2026-12-12 (`target/netem-soak/run-20261212-verify`, binaries at `3e2a114` with the `3e40b13` refused-resume fix, under #2441's sudo limits only):** same driver and shape as run-20261211: 12 QUIC + 4 WebSocket bots, `fps` preset, seven 10-minute profiles, three 15 s outages, 10,806 s.
+      - **Host safety:** the setup and teardown host diffs are empty ("teardown: host state identical to before"). `ip netns` lists nothing afterwards and no veth remains. DBZFE (`2923862`, `3594260`) and Clipper (`2475629`) kept their PIDs throughout. Nothing outside `patina-a`/`patina-b` was touched, and there were no unexpected events.
+      - **QUIC rejoin after each outage, the fix's check:**
+
+        | Outage | This run | Old baseline (run-20261211) |
+        |---|---|---|
+        | 1 | all 16 back by +75 s from the outage start | about +135 s |
+        | 2 | +76 s | 2 bots still out after 20+ min |
+        | 3 | +75 s | about +316 s |
+
+        No QUIC close was logged more than 60 s after recovery. All 16 bots were welcomed at the end.
+      - **Resume-window finding, unchanged and open for a decision:** 0 same-player resumes (and 0 new-player resumes) in all three outages. Every QUIC bot's resume was refused as `ResumeInvalid` ("Invalid or expired resume token"): 12 refusals per outage, 36 in all. Each bot then rejoined as a new player (48 QUIC welcomes = 12 initial + 36). The refusal now reaches the client (the `3e40b13` fix), so it no longer stalls, but the 15 s outage plus reconnect still loses the player's session. Not changed here.
+      - **Server:** 648,028 ticks, tick p50/p95/p99 120/180/203 µs (before: 118/259/369), 0 anomalies, 18,892 packets rate-limited, 74.5 MB in / 731.8 MB out. The exported journal replays: 2,017 frames verified, no divergence.
+      - **QUIC state delay p50/p95/p99 (max):**
+
+        | Profile | p50/p95/p99 (max) |
+        |---|---|
+        | clean | 17/36/38 ms |
+        | broadband | 43/59/64 |
+        | wifi | 64/110/141 |
+        | mobile | 181/475/867 (2.4 s) |
+        | bad | 466/3,460/4,030 (6.1 s) |
+        | outage recovery | 11/25/27 |
+
+        States still queue under heavy loss, as before.
+      - **WebSocket:** no WebSocket bot disconnected. State delay ran from 108/126/129 ms clean up to 1,009/5,199/7,427 ms in the bad profile. After the outages TCP still delivered the backlog: outage-recovery p99 11.4 s, max 43.0 s. **These binaries predate `da3d6eb` (server sheds a stalled WebSocket peer's states) and `93e7219` (native client sheds while its server is stalled), so this backlog does not measure those fixes.**
 
 28. **P1-1: rigs and spline terrain rebuild only when they change (`79af10c`).**
     - Both bridges kept re-tessellating every authored rig and hill on every tick. They now keep what each entity was built from: its config, placement bits, the sizes of cropped attachment images, and whether its mesh children still exist. Any change rebuilds it; nothing else does. The shared pieces live in `engine_render::oblique_sync`.
