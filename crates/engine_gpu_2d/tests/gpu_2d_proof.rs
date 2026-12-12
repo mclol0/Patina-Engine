@@ -17,7 +17,8 @@ use engine_gpu_2d::{
     PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
     Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, SdfFont2d, SdfTextStyle2d,
     ShadowSegment2d, Spline2d,
-    SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d,
+    SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteFx2d,
+    SpriteSwapOverride2d,
     SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
     VectorShape2d, emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite,
     encode_psd, generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d,
@@ -2195,6 +2196,229 @@ fn sdf_vector_font_scales_smoothly_with_outline_and_shadow_over_sdf_card() {
     );
 
     renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[ignore = "requires live Vulkan (lavapipe) or GL (llvmpipe) GPU adapter"]
+fn sprite_material_fx_outline_hit_flash_dissolve_grayscale_and_single_draw_batching() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let clear = [18, 22, 32, 255];
+
+    // Build a 32x16 2-tile packed atlas:
+    // - Left tile (0..16, 0..16): centered 8x8 vivid crimson square (x in 4..12, y in 4..12) with
+    //   transparent margin around it for pixel-art outline testing!
+    // - Right tile (16..32, 0..16): solid opaque cyan fill right up to the seam (x=16) so any
+    //   unclamped outline sample stepping right across u=0.5 would bleed!
+    let mut atlas_rgba = vec![0u8; 32 * 16 * 4];
+    for y in 0..16u32 {
+        for x in 0..32u32 {
+            let i = usize::try_from((y * 32 + x) * 4).unwrap();
+            if x >= 16 {
+                atlas_rgba[i..i + 4].copy_from_slice(&[24, 210, 235, 255]);
+            } else if (4..12).contains(&x) && (4..12).contains(&y) {
+                atlas_rgba[i..i + 4].copy_from_slice(&[235, 48, 56, 255]);
+            }
+        }
+    }
+    // Second distinct texture: solid emerald 16x16 for dissolve + multi-texture 1-draw proof!
+    let mut emerald_rgba = vec![0u8; 16 * 16 * 4];
+    for px in emerald_rgba.as_chunks_mut::<4>().0 {
+        *px = [36, 218, 84, 255];
+    }
+
+    let render_pass = |gpu: &mut GpuDevice,
+                       force_mode: Option<ResourceTableMode>|
+     -> (Vec<u8>, u32, engine_gpu::ResourceTableMode) {
+        let mut renderer = Renderer2d::new(
+            gpu,
+            Renderer2dConfig {
+                width: W,
+                height: H,
+                clear_rgba8: clear,
+                force_table_mode: force_mode,
+                include_lighting_feature: false,
+                ..Renderer2dConfig::default()
+            },
+        )
+        .unwrap();
+        let atlas_tex = renderer
+            .register_rgba8_texture(gpu, "fx_atlas", 32, 16, &atlas_rgba)
+            .unwrap();
+        let emerald_tex = renderer
+            .register_rgba8_texture(gpu, "fx_emerald", 16, 16, &emerald_rgba)
+            .unwrap();
+
+        let cam = Camera2d {
+            center: [80.0, 45.0],
+            viewport_px: [W, H],
+            snap_to_texels: true,
+        };
+        let mut sprites = Vec::new();
+
+        // 0: Atlas left tile with crisp 1px GOLD pixel-art outline (x=8..24, y=20..36)
+        //    Also tests zero bleed from adjacent right cyan tile at u=0.5!
+        let mut s_outline = Sprite2d::new(atlas_tex, [8.0, 20.0], [16.0, 16.0])
+            .with_fx(SpriteFx2d::outline([1.0, 0.86, 0.16, 1.0], 1.0));
+        s_outline.uv_rect = [0.0, 0.0, 0.5, 1.0];
+        s_outline.sort_y = 30.0;
+        s_outline.stable_id = 1;
+        sprites.push(s_outline);
+
+        // 1: Same left crimson tile with 100% WHITE hit-flash (x=34..50, y=20..36)
+        let mut s_flash = Sprite2d::new(atlas_tex, [34.0, 20.0], [16.0, 16.0])
+            .with_fx(SpriteFx2d::hit_flash([1.0, 1.0, 1.0], 1.0));
+        s_flash.uv_rect = [0.0, 0.0, 0.5, 1.0];
+        s_flash.sort_y = 30.0;
+        s_flash.stable_id = 2;
+        sprites.push(s_flash);
+
+        // 2: Emerald sprite with 45% procedural burn-edge dissolve (x=60..84, y=16..40)
+        let mut s_dissolve = Sprite2d::new(emerald_tex, [60.0, 16.0], [24.0, 24.0]).with_fx(
+            SpriteFx2d::dissolve(0.48, 0.18, [1.0, 0.42, 0.04], 6.0),
+        );
+        s_dissolve.sort_y = 30.0;
+        s_dissolve.stable_id = 3;
+        sprites.push(s_dissolve);
+
+        // 3: Emerald sprite with 100% dissolve (x=92..108, y=20..36) -> completely erased!
+        let mut s_gone = Sprite2d::new(emerald_tex, [92.0, 20.0], [16.0, 16.0]).with_fx(
+            SpriteFx2d::dissolve(1.0, 0.14, [1.0, 0.42, 0.04], 6.0),
+        );
+        s_gone.sort_y = 30.0;
+        s_gone.stable_id = 4;
+        sprites.push(s_gone);
+
+        // 4: Crimson tile with 100% Rec.709 grayscale desaturation (x=118..134, y=20..36)
+        let mut s_gray = Sprite2d::new(atlas_tex, [118.0, 20.0], [16.0, 16.0])
+            .with_fx(SpriteFx2d::grayscale(1.0));
+        s_gray.uv_rect = [0.0, 0.0, 0.5, 1.0];
+        s_gray.sort_y = 30.0;
+        s_gray.stable_id = 5;
+        sprites.push(s_gray);
+
+        let (tex, stats) = renderer.render(gpu, &cam, &sprites, None).unwrap();
+        let rgba = gpu.readback_rgba8(tex).unwrap();
+        let draws = stats.sprite_draw_calls;
+        let mode = stats.table_mode;
+        renderer.destroy(gpu).unwrap();
+        (rgba, draws, mode)
+    };
+
+    let (rgba, draws, mode) = render_pass(&mut gpu, None);
+    if mode == ResourceTableMode::NativeBindingArray {
+        assert_eq!(
+            draws, 1,
+            "all 5 FX sprites across 2 distinct textures must still batch into 1 draw call on NativeBindingArray"
+        );
+        let (bounded_rgba, bounded_draws, _) =
+            render_pass(&mut gpu, Some(ResourceTableMode::WebGpuBounded));
+        assert!(bounded_draws >= 2);
+        let max_diff = rgba
+            .iter()
+            .zip(bounded_rgba.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_diff, 0,
+            "NativeBindingArray vs WebGpuBounded SpriteFx2d must be 100% bit-identical (max_diff={max_diff})"
+        );
+    }
+
+    // 1. Pixel-art outline check:
+    //    Center (8+8=16, 20+8=28) is vivid crimson; 1px outside top/left/right/bottom border of the
+    //    8x8 core (e.g. x=11, y=28 and x=20, y=28) is crisp GOLD outline; outer corner (x=23, y=28)
+    //    right next to the right atlas tile is pure clear background (ZERO atlas seam bleed!).
+    let core_px = pixel(&rgba, 16, 28);
+    assert!(
+        core_px[0] > 210 && core_px[1] < 70,
+        "outlined sprite interior must stay crimson, got {core_px:?}"
+    );
+    let outline_left = pixel(&rgba, 11, 28);
+    let outline_right = pixel(&rgba, 20, 28);
+    assert!(
+        outline_left[0] > 220 && outline_left[1] > 190 && outline_left[2] < 70,
+        "left 1px outline must be crisp gold, got {outline_left:?}"
+    );
+    assert!(
+        outline_right[0] > 220 && outline_right[1] > 190 && outline_right[2] < 70,
+        "right 1px outline must be crisp gold, got {outline_right:?}"
+    );
+    let atlas_seam_px = pixel(&rgba, 23, 28);
+    assert_eq!(
+        atlas_seam_px, clear,
+        "rightmost transparent border pixel next to adjacent cyan atlas tile must have zero bleed, got {atlas_seam_px:?}"
+    );
+
+    // 2. Hit-flash check: interior (34+8=42, 28) is pure white; transparent margin (35, 28) stays clear!
+    assert_eq!(
+        pixel(&rgba, 42, 28),
+        [255, 255, 255, 255],
+        "100% white hit-flash must turn opaque sprite pixels pure white"
+    );
+    assert_eq!(
+        pixel(&rgba, 35, 28),
+        clear,
+        "hit-flash must preserve transparent silhouette margin"
+    );
+
+    // 3. Burn-edge dissolve check (x=60..84, y=16..40): must contain dissolved holes (clear),
+    //    surviving emerald interior, AND fiery orange burn-edge pixels!
+    let mut holes_px = 0u32;
+    let mut burn_px = 0u32;
+    let mut intact_px = 0u32;
+    for y in 16..40 {
+        for x in 60..84 {
+            let p = pixel(&rgba, x, y);
+            if p == clear {
+                holes_px += 1;
+            } else if p[0] > 210 && p[1] > 70 && p[1] < 160 && p[2] < 50 {
+                burn_px += 1;
+            } else if p[1] > 180 && p[0] < 70 {
+                intact_px += 1;
+            }
+        }
+    }
+    assert!(
+        holes_px >= 60 && burn_px >= 30 && intact_px >= 60,
+        "48% burn dissolve must show holes, glowing orange edge, and intact emerald: holes={holes_px} burn={burn_px} intact={intact_px}"
+    );
+
+    // 4. 100% dissolved sprite (x=92..108, y=20..36) must be completely erased to clear color!
+    for y in 20..36 {
+        for x in 92..108 {
+            assert_eq!(
+                pixel(&rgba, x, y),
+                clear,
+                "100% dissolved sprite must erase every pixel at ({x},{y})"
+            );
+        }
+    }
+
+    // 5. Grayscale desaturation check: center (118+8=126, 28) has R == G == B (max_chroma <= 1)!
+    let gray_px = pixel(&rgba, 126, 28);
+    let gray_chroma = gray_px[0]
+        .max(gray_px[1])
+        .max(gray_px[2])
+        .saturating_sub(gray_px[0].min(gray_px[1]).min(gray_px[2]));
+    assert!(
+        gray_chroma <= 1 && gray_px[0] > 40 && gray_px[0] < 180,
+        "100% Rec.709 grayscale crimson must be neutral gray, got {gray_px:?} (chroma={gray_chroma})"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] sprite_fx_2d_ok: backend={:?} mode={:?} draws={draws} outline={outline_left:?} holes={holes_px} burn={burn_px} intact={intact_px} gray={gray_px:?}",
+        gpu.capabilities().backend,
+        mode,
+    );
+
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");

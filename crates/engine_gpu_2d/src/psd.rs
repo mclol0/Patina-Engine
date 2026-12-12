@@ -315,6 +315,7 @@ pub fn emit_psd_layer_sprites(
             rotation_rad: 0.0,
             flip_x: false,
             flip_y: false,
+            fx: crate::renderer::SpriteFx2d::default(),
             stable_id: stable_id_base.saturating_add(idx_u64),
         });
     }

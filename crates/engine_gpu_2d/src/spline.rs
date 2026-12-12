@@ -361,6 +361,7 @@ pub fn emit_spline_ribbon_sprites(
             rotation_rad: angle,
             flip_x: false,
             flip_y: false,
+            fx: crate::renderer::SpriteFx2d::default(),
             stable_id: stable_id_base.saturating_add(idx_u64),
         });
         emitted = emitted.saturating_add(1);
@@ -433,6 +434,7 @@ pub fn emit_spline_terrain_sprites(
                         rotation_rad: 0.0,
                         flip_x: false,
                         flip_y: false,
+                        fx: crate::renderer::SpriteFx2d::default(),
                         stable_id: stable_id_base.saturating_add(col_idx),
                     });
                     emitted = emitted.saturating_add(1);

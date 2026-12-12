@@ -62,7 +62,9 @@ pub use psd::{
     PsdDocument2d, PsdError, PsdLayer2d, UploadedPsdLayer2d, emit_psd_layer_sprites, encode_psd,
     parse_psd,
 };
-pub use renderer::{FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d};
+pub use renderer::{
+    FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d, SpriteFx2d,
+};
 pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,
     RigBlender2d, RigClip2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,

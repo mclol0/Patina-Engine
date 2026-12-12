@@ -35,6 +35,130 @@ use crate::sort_key::{Layer2d, SortKey2d};
 /// Maximum texture slots inside the 2D sprite [`TextureTable`] (slot `0` is reserved error checker).
 pub const SPRITE_TABLE_SLOTS: u32 = 32;
 
+/// Per-sprite GPU material effects evaluated inside the shared batched 2D sprite shader
+/// (zero extra draw calls across `NativeBindingArray`, `WebGpuBounded`, and `CompatBatched`).
+///
+/// [`SpriteFx2d::default()`] is an exact mathematical identity (produces bit-identical output
+/// to plain sprite rendering).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpriteFx2d {
+    /// Linear RGB flash target color (default white `[1.0, 1.0, 1.0]`).
+    pub flash_color: [f32; 3],
+    /// Hit-flash blend strength (`0.0` = off, `1.0` = solid `flash_color`, preserving silhouette alpha).
+    pub flash_amount: f32,
+    /// Linear RGBA pixel-art outline color drawn on transparent pixels adjacent to opaque texels.
+    pub outline_color: [f32; 4],
+    /// Cardinal 4-neighbor pixel-art outline width in drawn sprite pixels (`0.0` = disabled;
+    /// neighbor samples are strictly clamped inside the sprite's `uv_rect` to prevent atlas bleed).
+    pub outline_width_px: f32,
+    /// Procedural value-noise dissolve progress (`0.0` = solid, `1.0` = fully erased).
+    pub dissolve_amount: f32,
+    /// Width of the glowing burn edge band above `dissolve_amount` (default `0.14`).
+    pub dissolve_edge_width: f32,
+    /// Linear RGB color of the glowing dissolve burn edge (default fiery ember `[1.0, 0.45, 0.06]`).
+    pub dissolve_edge_color: [f32; 3],
+    /// Spatial frequency of the deterministic sprite-locked dissolve noise pattern (default `6.0`).
+    pub dissolve_scale: f32,
+    /// Rec.709 luminance desaturation factor (`0.0` = full color, `1.0` = pure grayscale).
+    pub desaturate: f32,
+}
+
+impl Default for SpriteFx2d {
+    fn default() -> Self {
+        Self {
+            flash_color: [1.0, 1.0, 1.0],
+            flash_amount: 0.0,
+            outline_color: [0.0, 0.0, 0.0, 0.0],
+            outline_width_px: 0.0,
+            dissolve_amount: 0.0,
+            dissolve_edge_width: 0.14,
+            dissolve_edge_color: [1.0, 0.45, 0.06],
+            dissolve_scale: 6.0,
+            desaturate: 0.0,
+        }
+    }
+}
+
+impl SpriteFx2d {
+    /// Convenience builder for a solid hit-flash effect (e.g. damage flash white).
+    #[must_use]
+    pub fn hit_flash(color: [f32; 3], amount: f32) -> Self {
+        Self {
+            flash_color: color,
+            flash_amount: amount.clamp(0.0, 1.0),
+            ..Self::default()
+        }
+    }
+
+    /// Convenience builder for an atlas-safe crisp 4-neighbor pixel-art silhouette outline.
+    #[must_use]
+    pub fn outline(color: [f32; 4], width_px: f32) -> Self {
+        Self {
+            outline_color: color,
+            outline_width_px: width_px.max(0.0),
+            ..Self::default()
+        }
+    }
+
+    /// Convenience builder for a procedural value-noise dissolve with glowing burn edge.
+    #[must_use]
+    pub fn dissolve(amount: f32, edge_width: f32, edge_color: [f32; 3], scale: f32) -> Self {
+        Self {
+            dissolve_amount: amount.clamp(0.0, 1.0),
+            dissolve_edge_width: edge_width.clamp(0.0, 0.5),
+            dissolve_edge_color: edge_color,
+            dissolve_scale: scale.max(0.5),
+            ..Self::default()
+        }
+    }
+
+    /// Convenience builder for Rec.709 grayscale / frozen / disabled desaturation.
+    #[must_use]
+    pub fn grayscale(amount: f32) -> Self {
+        Self {
+            desaturate: amount.clamp(0.0, 1.0),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when all material effects are inactive (exact identity).
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.flash_amount <= 0.0
+            && (self.outline_width_px <= 0.0 || self.outline_color[3] <= 0.0)
+            && self.dissolve_amount <= 0.0
+            && self.desaturate <= 0.0
+    }
+
+    /// Deterministic pointer-width-independent 64-bit FNV-1a digest of these FX parameters.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: f32| {
+            for b in v.to_bits().to_le_bytes() {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for c in self.flash_color {
+            mix(&mut h, c);
+        }
+        mix(&mut h, self.flash_amount);
+        for c in self.outline_color {
+            mix(&mut h, c);
+        }
+        mix(&mut h, self.outline_width_px);
+        mix(&mut h, self.dissolve_amount);
+        mix(&mut h, self.dissolve_edge_width);
+        for c in self.dissolve_edge_color {
+            mix(&mut h, c);
+        }
+        mix(&mut h, self.dissolve_scale);
+        mix(&mut h, self.desaturate);
+        h
+    }
+}
+
 /// One sprite draw command submitted to [`Renderer2d::render`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sprite2d {
@@ -64,6 +188,8 @@ pub struct Sprite2d {
     pub flip_x: bool,
     /// Mirror texture UVs vertically (`v0 <-> v1`).
     pub flip_y: bool,
+    /// Per-sprite GPU material effects (hit-flash, pixel-art outline, burn dissolve, desaturate).
+    pub fx: SpriteFx2d,
     /// Stable deterministic tie-breaker ID.
     pub stable_id: u64,
 }
@@ -85,6 +211,7 @@ impl Sprite2d {
             rotation_rad: 0.0,
             flip_x: false,
             flip_y: false,
+            fx: SpriteFx2d::default(),
             stable_id: 0,
         }
     }
@@ -95,9 +222,16 @@ impl Sprite2d {
         self.normal_texture = Some(normal_texture);
         self
     }
+
+    /// Attaches per-sprite GPU material effects (hit-flash, outline, dissolve, desaturation).
+    #[must_use]
+    pub const fn with_fx(mut self, fx: SpriteFx2d) -> Self {
+        self.fx = fx;
+        self
+    }
 }
 
-/// GPU per-instance sprite payload (`64` bytes, vertex step mode = `Instance`).
+/// GPU per-instance sprite payload (`128` bytes, vertex step mode = `Instance`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SpriteInstanceGpu {
@@ -108,10 +242,18 @@ struct SpriteInstanceGpu {
     rot_cos: f32,
     rot_sin: f32,
     _pad: u32,
+    /// `[flash_r, flash_g, flash_b, flash_amount]`
+    fx_flash: [f32; 4],
+    /// `[outline_r, outline_g, outline_b, outline_a]`
+    fx_outline: [f32; 4],
+    /// `[dissolve_burn_r, dissolve_burn_g, dissolve_burn_b, desaturate]`
+    fx_dissolve_color_desat: [f32; 4],
+    /// `[outline_width_px, dissolve_amount, dissolve_edge_width, dissolve_scale]`
+    fx_params: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<SpriteInstanceGpu>() == 64);
+    assert!(std::mem::size_of::<SpriteInstanceGpu>() == 128);
 };
 
 /// Configuration for creating a [`Renderer2d`].
@@ -196,7 +338,8 @@ impl RenderFeature for CoreSprites2dFeature {
     }
 }
 
-/// WebGL2 / WebGPU portable sprite shader (`CompatBatched` & `WebGpuBounded`).
+/// WebGL2 / WebGPU portable sprite shader (`CompatBatched` & `WebGpuBounded`) with per-sprite
+/// GPU material FX (hit-flash, atlas-safe 4-neighbor pixel-art outline, burn dissolve, desaturate).
 pub const SPRITE_BOUNDED_WGSL: &str = r#"
 struct Camera2dUniform {
     origin_inv_size: vec4<f32>,
@@ -212,13 +355,48 @@ struct InstIn {
     @location(2) tint: vec4<f32>,
     @location(3) tex_index: u32,
     @location(4) rot_cos_sin: vec2<f32>,
+    @location(5) fx_flash: vec4<f32>,
+    @location(6) fx_outline: vec4<f32>,
+    @location(7) fx_dissolve_color_desat: vec4<f32>,
+    @location(8) fx_params: vec4<f32>,
 };
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) tint: vec4<f32>,
+    @location(1) local_uv: vec2<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) uv_bounds: vec4<f32>,
+    @location(4) uv_step_outline_desat: vec4<f32>,
+    @location(5) fx_flash: vec4<f32>,
+    @location(6) fx_outline: vec4<f32>,
+    @location(7) fx_dissolve: vec4<f32>,
+    @location(8) fx_dissolve_params: vec2<f32>,
 };
+
+fn hash21_2d(p_in: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p_in.x, p_in.y, p_in.x) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, p3.yzx + vec3<f32>(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn value_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    let a = hash21_2d(i);
+    let b = hash21_2d(i + vec2<f32>(1.0, 0.0));
+    let c = hash21_2d(i + vec2<f32>(0.0, 1.0));
+    let d = hash21_2d(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn sample_alpha_clamped(uv: vec2<f32>, bounds: vec4<f32>) -> f32 {
+    let clamped = clamp(uv, bounds.xy, bounds.zw);
+    let a = textureSampleLevel(sprite_tex, sprite_samp, clamped, 0.0).a;
+    let inside = uv.x >= bounds.x && uv.x <= bounds.z && uv.y >= bounds.y && uv.y <= bounds.w;
+    return select(0.0, a, inside);
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
@@ -238,21 +416,76 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
     let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
 
+    let uv_min = min(inst.uv_rect.xy, inst.uv_rect.zw);
+    let uv_max = max(inst.uv_rect.xy, inst.uv_rect.zw);
+    let uv_span = uv_max - uv_min;
+    let out_w = max(inst.fx_params.x, 0.0);
+    let du = out_w * uv_span.x / max(inst.pos_size.z, 1.0);
+    let dv = out_w * uv_span.y / max(inst.pos_size.w, 1.0);
+
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
     out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.local_uv = corner;
     out.tint = inst.tint;
+    out.uv_bounds = vec4<f32>(uv_min, uv_max);
+    out.uv_step_outline_desat = vec4<f32>(du, dv, out_w, inst.fx_dissolve_color_desat.w);
+    out.fx_flash = inst.fx_flash;
+    out.fx_outline = inst.fx_outline;
+    out.fx_dissolve = vec4<f32>(inst.fx_dissolve_color_desat.xyz, inst.fx_params.y);
+    out.fx_dissolve_params = inst.fx_params.zw;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let texel = textureSample(sprite_tex, sprite_samp, in.uv);
-    return texel * in.tint;
+    let texel = textureSampleLevel(sprite_tex, sprite_samp, in.uv, 0.0);
+    let step_uv = in.uv_step_outline_desat.xy;
+    let a_l = sample_alpha_clamped(in.uv - vec2<f32>(step_uv.x, 0.0), in.uv_bounds);
+    let a_r = sample_alpha_clamped(in.uv + vec2<f32>(step_uv.x, 0.0), in.uv_bounds);
+    let a_u = sample_alpha_clamped(in.uv - vec2<f32>(0.0, step_uv.y), in.uv_bounds);
+    let a_d = sample_alpha_clamped(in.uv + vec2<f32>(0.0, step_uv.y), in.uv_bounds);
+
+    var col = texel * in.tint;
+
+    let dissolve_amt = clamp(in.fx_dissolve.w, 0.0, 1.0);
+    var noise_val: f32 = 1.0;
+    if (dissolve_amt > 0.0001) {
+        let freq = max(in.fx_dissolve_params.y, 0.5);
+        noise_val = value_noise_2d(in.local_uv * freq) * 0.72
+            + value_noise_2d(in.local_uv * (freq * 2.13) + vec2<f32>(11.7, 5.3)) * 0.28;
+        if (dissolve_amt >= 0.999 || noise_val < dissolve_amt) {
+            col.a = 0.0;
+        } else if (col.a > 0.01 && noise_val < dissolve_amt + max(in.fx_dissolve_params.x, 0.0)) {
+            col = vec4<f32>(in.fx_dissolve.xyz, col.a);
+        }
+    }
+
+    let outline_w = in.uv_step_outline_desat.z;
+    if (outline_w > 0.001 && in.fx_outline.a > 0.001 && col.a <= 0.1 && dissolve_amt < 0.999) {
+        let nmax = max(max(a_l, a_r), max(a_u, a_d));
+        if (nmax > 0.1 && (dissolve_amt <= 0.0001 || noise_val >= dissolve_amt)) {
+            col = vec4<f32>(in.fx_outline.rgb, in.fx_outline.a * in.tint.a);
+        }
+    }
+
+    let desat = clamp(in.uv_step_outline_desat.w, 0.0, 1.0);
+    if (desat > 0.0001) {
+        let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        col = vec4<f32>(mix(col.rgb, vec3<f32>(luma), desat), col.a);
+    }
+
+    let flash_amt = clamp(in.fx_flash.w, 0.0, 1.0);
+    if (flash_amt > 0.0001) {
+        col = vec4<f32>(mix(col.rgb, in.fx_flash.rgb, flash_amt), col.a);
+    }
+
+    return col;
 }
 "#;
 
-/// Native modern sprite shader (`Tier3NativeModern` `NativeBindingArray` single-draw-call batching!).
+/// Native modern sprite shader (`Tier3NativeModern` `NativeBindingArray` single-draw-call batching!)
+/// with per-sprite GPU material FX (hit-flash, atlas-safe pixel-art outline, burn dissolve, desaturate).
 pub const SPRITE_BINDING_ARRAY_WGSL: &str = r#"
 enable wgpu_binding_array;
 
@@ -270,14 +503,49 @@ struct InstIn {
     @location(2) tint: vec4<f32>,
     @location(3) tex_index: u32,
     @location(4) rot_cos_sin: vec2<f32>,
+    @location(5) fx_flash: vec4<f32>,
+    @location(6) fx_outline: vec4<f32>,
+    @location(7) fx_dissolve_color_desat: vec4<f32>,
+    @location(8) fx_params: vec4<f32>,
 };
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) tint: vec4<f32>,
-    @location(2) @interpolate(flat) tex_index: u32,
+    @location(1) local_uv: vec2<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) uv_bounds: vec4<f32>,
+    @location(4) uv_step_outline_desat: vec4<f32>,
+    @location(5) fx_flash: vec4<f32>,
+    @location(6) fx_outline: vec4<f32>,
+    @location(7) fx_dissolve: vec4<f32>,
+    @location(8) fx_dissolve_params: vec2<f32>,
+    @location(9) @interpolate(flat) tex_index: u32,
 };
+
+fn hash21_2d(p_in: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p_in.x, p_in.y, p_in.x) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, p3.yzx + vec3<f32>(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn value_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    let a = hash21_2d(i);
+    let b = hash21_2d(i + vec2<f32>(1.0, 0.0));
+    let c = hash21_2d(i + vec2<f32>(0.0, 1.0));
+    let d = hash21_2d(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn sample_alpha_clamped_idx(tex_idx: u32, uv: vec2<f32>, bounds: vec4<f32>) -> f32 {
+    let clamped = clamp(uv, bounds.xy, bounds.zw);
+    let a = textureSampleLevel(sprite_textures[tex_idx], sprite_samp, clamped, 0.0).a;
+    let inside = uv.x >= bounds.x && uv.x <= bounds.z && uv.y >= bounds.y && uv.y <= bounds.w;
+    return select(0.0, a, inside);
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
@@ -297,18 +565,72 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
     let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
 
+    let uv_min = min(inst.uv_rect.xy, inst.uv_rect.zw);
+    let uv_max = max(inst.uv_rect.xy, inst.uv_rect.zw);
+    let uv_span = uv_max - uv_min;
+    let out_w = max(inst.fx_params.x, 0.0);
+    let du = out_w * uv_span.x / max(inst.pos_size.z, 1.0);
+    let dv = out_w * uv_span.y / max(inst.pos_size.w, 1.0);
+
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
     out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.local_uv = corner;
     out.tint = inst.tint;
+    out.uv_bounds = vec4<f32>(uv_min, uv_max);
+    out.uv_step_outline_desat = vec4<f32>(du, dv, out_w, inst.fx_dissolve_color_desat.w);
+    out.fx_flash = inst.fx_flash;
+    out.fx_outline = inst.fx_outline;
+    out.fx_dissolve = vec4<f32>(inst.fx_dissolve_color_desat.xyz, inst.fx_params.y);
+    out.fx_dissolve_params = inst.fx_params.zw;
     out.tex_index = inst.tex_index;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let texel = textureSample(sprite_textures[in.tex_index], sprite_samp, in.uv);
-    return texel * in.tint;
+    let texel = textureSampleLevel(sprite_textures[in.tex_index], sprite_samp, in.uv, 0.0);
+    let step_uv = in.uv_step_outline_desat.xy;
+    let a_l = sample_alpha_clamped_idx(in.tex_index, in.uv - vec2<f32>(step_uv.x, 0.0), in.uv_bounds);
+    let a_r = sample_alpha_clamped_idx(in.tex_index, in.uv + vec2<f32>(step_uv.x, 0.0), in.uv_bounds);
+    let a_u = sample_alpha_clamped_idx(in.tex_index, in.uv - vec2<f32>(0.0, step_uv.y), in.uv_bounds);
+    let a_d = sample_alpha_clamped_idx(in.tex_index, in.uv + vec2<f32>(0.0, step_uv.y), in.uv_bounds);
+
+    var col = texel * in.tint;
+
+    let dissolve_amt = clamp(in.fx_dissolve.w, 0.0, 1.0);
+    var noise_val: f32 = 1.0;
+    if (dissolve_amt > 0.0001) {
+        let freq = max(in.fx_dissolve_params.y, 0.5);
+        noise_val = value_noise_2d(in.local_uv * freq) * 0.72
+            + value_noise_2d(in.local_uv * (freq * 2.13) + vec2<f32>(11.7, 5.3)) * 0.28;
+        if (dissolve_amt >= 0.999 || noise_val < dissolve_amt) {
+            col.a = 0.0;
+        } else if (col.a > 0.01 && noise_val < dissolve_amt + max(in.fx_dissolve_params.x, 0.0)) {
+            col = vec4<f32>(in.fx_dissolve.xyz, col.a);
+        }
+    }
+
+    let outline_w = in.uv_step_outline_desat.z;
+    if (outline_w > 0.001 && in.fx_outline.a > 0.001 && col.a <= 0.1 && dissolve_amt < 0.999) {
+        let nmax = max(max(a_l, a_r), max(a_u, a_d));
+        if (nmax > 0.1 && (dissolve_amt <= 0.0001 || noise_val >= dissolve_amt)) {
+            col = vec4<f32>(in.fx_outline.rgb, in.fx_outline.a * in.tint.a);
+        }
+    }
+
+    let desat = clamp(in.uv_step_outline_desat.w, 0.0, 1.0);
+    if (desat > 0.0001) {
+        let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        col = vec4<f32>(mix(col.rgb, vec3<f32>(luma), desat), col.a);
+    }
+
+    let flash_amt = clamp(in.fx_flash.w, 0.0, 1.0);
+    if (flash_amt > 0.0001) {
+        col = vec4<f32>(mix(col.rgb, in.fx_flash.rgb, flash_amt), col.a);
+    }
+
+    return col;
 }
 "#;
 
@@ -1568,6 +1890,37 @@ impl Renderer2d {
             wgsl: sprite_wgsl.to_owned(),
         })?;
 
+        let normal_inst_layout = VertexBufferLayout {
+            array_stride: inst_stride,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 4,
+                    format: VertexFormat::Float32x2,
+                },
+            ],
+        };
         let inst_layout = VertexBufferLayout {
             array_stride: inst_stride,
             step_mode: VertexStepMode::Instance,
@@ -1596,6 +1949,26 @@ impl Renderer2d {
                     offset: 52,
                     shader_location: 4,
                     format: VertexFormat::Float32x2,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 5,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 6,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 96,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 112,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
                 },
             ],
         };
@@ -1636,7 +2009,7 @@ impl Renderer2d {
             vertex_entry: "vs_main".to_owned(),
             fragment_entry: Some("fs_main".to_owned()),
             bind_group_layouts: vec![camera_bgl, table.bind_group_layout()],
-            vertex_buffers: vec![inst_layout],
+            vertex_buffers: vec![normal_inst_layout],
             color_targets: vec![ColorTargetState {
                 format: TextureFormat::Rgba8Unorm,
                 blend: BlendMode::AlphaBlend,
@@ -2508,6 +2881,7 @@ impl Renderer2d {
                     let (fu0, fu1) = if sprite.flip_x { (u1, u0) } else { (u0, u1) };
                     let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
                     let (rot_sin, rot_cos) = sprite.rotation_rad.sin_cos();
+                    let fx = sprite.fx;
                     instances.push(SpriteInstanceGpu {
                         pos_size: [
                             sprite.pos_px[0],
@@ -2521,6 +2895,25 @@ impl Renderer2d {
                         rot_cos,
                         rot_sin,
                         _pad: 0,
+                        fx_flash: [
+                            fx.flash_color[0],
+                            fx.flash_color[1],
+                            fx.flash_color[2],
+                            fx.flash_amount.clamp(0.0, 1.0),
+                        ],
+                        fx_outline: fx.outline_color,
+                        fx_dissolve_color_desat: [
+                            fx.dissolve_edge_color[0],
+                            fx.dissolve_edge_color[1],
+                            fx.dissolve_edge_color[2],
+                            fx.desaturate.clamp(0.0, 1.0),
+                        ],
+                        fx_params: [
+                            fx.outline_width_px.max(0.0),
+                            fx.dissolve_amount.clamp(0.0, 1.0),
+                            fx.dissolve_edge_width.clamp(0.0, 0.5),
+                            fx.dissolve_scale.max(0.5),
+                        ],
                     });
                     let is_ui_unlit = defer_ui_overlay && sprite.layer >= Layer2d::UI;
                     if lighting_active
@@ -2548,6 +2941,10 @@ impl Renderer2d {
                             rot_cos,
                             rot_sin,
                             _pad: 0,
+                            fx_flash: [0.0; 4],
+                            fx_outline: [0.0; 4],
+                            fx_dissolve_color_desat: [0.0; 4],
+                            fx_params: [0.0; 4],
                         });
                         if let Some(last) = normal_batches.last_mut()
                             && last.0 == norm_res.bind_group
@@ -3380,5 +3777,26 @@ mod shader_tests {
                 )],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn sprite_fx_identity_and_deterministic_digest() {
+        let def = SpriteFx2d::default();
+        assert!(def.is_identity());
+        let flash = SpriteFx2d::hit_flash([1.0, 1.0, 1.0], 0.85);
+        assert!(!flash.is_identity());
+        assert_ne!(def.state_digest_u64(), flash.state_digest_u64());
+        let out = SpriteFx2d::outline([1.0, 0.85, 0.2, 1.0], 1.0);
+        assert!(!out.is_identity());
+        assert_ne!(out.state_digest_u64(), flash.state_digest_u64());
+        let dis = SpriteFx2d::dissolve(0.5, 0.14, [1.0, 0.45, 0.05], 6.0);
+        assert!(!dis.is_identity());
+        assert_eq!(
+            dis.state_digest_u64(),
+            SpriteFx2d::dissolve(0.5, 0.14, [1.0, 0.45, 0.05], 6.0).state_digest_u64()
+        );
+        let gray = SpriteFx2d::grayscale(1.0);
+        assert!(!gray.is_identity());
+        assert_ne!(gray.state_digest_u64(), def.state_digest_u64());
     }
 }

@@ -341,6 +341,7 @@ impl Rig2d {
                 rotation_rad: bone.rotation_rad + att.rotation_offset_rad * handedness,
                 flip_x: att.flip_x ^ (sx < 0.0),
                 flip_y: att.flip_y ^ (sy < 0.0),
+                fx: crate::renderer::SpriteFx2d::default(),
                 stable_id: stable_id_base.saturating_add(seq_u64),
             });
         }
