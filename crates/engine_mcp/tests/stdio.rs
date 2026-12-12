@@ -393,6 +393,8 @@ mod material_invalid;
 mod missing_asset;
 #[path = "cases/missing_script.rs"]
 mod missing_script;
+#[path = "cases/preflight_files.rs"]
+mod preflight_files;
 #[path = "cases/rename_prefab_references.rs"]
 mod rename_prefab_references;
 #[path = "cases/rename_recovery_references.rs"]

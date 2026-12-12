@@ -139,9 +139,9 @@ pub(super) fn export_for_real(c: &mut super::Client) -> Option<String> {
 }
 
 /// Each kind of file one byte over export's limit is reported on its entity with its size and
-/// the limit, word for word alike in both hosts. Preflight and export refuse exactly as
-/// before: preflight does not read a material's shader or textures, which only the export's
-/// copy refuses.
+/// the limit, word for word alike in both hosts. Preflight and export refuse each in their
+/// own words; preflight judges a material's shader and textures as the export's copy reads
+/// them (item 84).
 #[test]
 fn every_file_over_exports_limit_is_reported_alike() {
     type Case = (&'static str, u64, Value, Option<&'static str>);
@@ -168,13 +168,13 @@ fn every_file_over_exports_limit_is_reported_alike() {
             "shader",
             FILE_CAP + 1,
             problem(3, "shader", BIG_SHADER, FILE_CAP + 1, FILE_CAP, Some(INK)),
-            None,
+            Some(BIG_SHADER),
         ),
         (
             "texture",
             FILE_CAP + 1,
             problem(3, "texture", NOISE, FILE_CAP + 1, FILE_CAP, Some(INK)),
-            None,
+            Some(NOISE),
         ),
     ];
     for (name, len, expected, preflight_refuses) in cases {

@@ -14,13 +14,13 @@ use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-const SHADER: &str = "water.wgsl";
+pub(super) const SHADER: &str = "water.wgsl";
 
-fn lock(root: &Path, file: &str) {
+pub(super) fn lock(root: &Path, file: &str) {
     std::fs::set_permissions(root.join(file), std::fs::Permissions::from_mode(0o000)).unwrap();
 }
 
-fn unlock(root: &Path, file: &str) {
+pub(super) fn unlock(root: &Path, file: &str) {
     std::fs::set_permissions(root.join(file), std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
@@ -57,8 +57,8 @@ fn denied(file: &str) -> String {
 }
 
 /// Each kind of file, once unreadable, is reported on its entity word for word alike in both
-/// hosts. Preflight and export refuse exactly as before: preflight does not read a material's
-/// shader or textures, which only the export's copy refuses. Studio's Play still starts.
+/// hosts. Preflight and export refuse each in export's words; preflight judges a material's
+/// shader and textures as the export's copy reads them (item 84). Studio's Play still starts.
 #[test]
 fn every_unreadable_file_is_reported_alike() {
     let cases = [
@@ -69,8 +69,16 @@ fn every_unreadable_file_is_reported_alike() {
             problem(3, "material", INK, None),
             Some(format!("Scene entity 3 material {INK}: {}", denied(INK))),
         ),
-        (SHADER, problem(3, "shader", SHADER, Some(INK)), None),
-        (NOISE, problem(3, "texture", NOISE, Some(INK)), None),
+        (
+            SHADER,
+            problem(3, "shader", SHADER, Some(INK)),
+            Some(denied(SHADER)),
+        ),
+        (
+            NOISE,
+            problem(3, "texture", NOISE, Some(INK)),
+            Some(denied(NOISE)),
+        ),
     ];
     for (file, want, preflight) in cases {
         let (_p, root) = fixture();
