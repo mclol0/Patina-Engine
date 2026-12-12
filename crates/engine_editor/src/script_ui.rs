@@ -2540,8 +2540,11 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
                             .show(ui);
 
                         if let Some(span) = pending_reveal {
-                            let lo = byte_to_char_index(&edit_buf, span.start);
-                            let hi = byte_to_char_index(&edit_buf, span.end.max(span.start));
+                            let lo = byte_to_char_index(&edit_buf, span.range().start);
+                            let hi = byte_to_char_index(
+                                &edit_buf,
+                                span.range().end.max(span.range().start),
+                            );
                             let range = egui::text::CCursorRange::two(
                                 egui::text::CCursor::new(lo),
                                 egui::text::CCursor::new(hi),

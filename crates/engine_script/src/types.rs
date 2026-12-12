@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 /// UTF-8 byte range `start..end` and 1-based `(line, col)` source coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Span {
-    /// 0-based start byte offset in `.pscript` source.
-    pub start: usize,
+    /// 0-based start byte offset in `.pscript` source. Fixed-width because spans are saved in
+    /// compiled scripts and diagnostics (pointer-width hard rule 3); sources are capped at
+    /// [`crate::parser::MAX_SOURCE_BYTES`], so offsets always fit.
+    pub start: u32,
     /// 0-based exclusive end byte offset in `.pscript` source.
-    pub end: usize,
+    pub end: u32,
     /// 1-based starting line number.
     pub line: u32,
     /// 1-based starting column (in Unicode scalar values).
@@ -22,6 +24,18 @@ pub struct Span {
 }
 
 impl Span {
+    /// The byte range to slice the source with. Offsets come from a source of at most
+    /// [`crate::parser::MAX_SOURCE_BYTES`], so they fit `usize` on every target.
+    pub fn range(&self) -> std::ops::Range<usize> {
+        offset(self.start)..offset(self.end)
+    }
+
+    /// The source text this span covers, or `None` if it does not lie on `source`'s character
+    /// boundaries (a span from another revision of the file).
+    pub fn text<'a>(&self, source: &'a str) -> Option<&'a str> {
+        source.get(self.range())
+    }
+
     /// Merges `self` and `other` into an enclosing `Span`.
     pub fn cover(self, other: Self) -> Self {
         if other.end >= self.end {
@@ -37,6 +51,18 @@ impl Span {
             self
         }
     }
+}
+
+/// A span offset as an index. `u32` fits `usize` on every target Patina builds for (16-bit
+/// targets are not supported).
+pub(crate) fn offset(at: u32) -> usize {
+    usize::try_from(at).unwrap_or(usize::MAX)
+}
+
+/// A source index as a span offset, saturating past [`crate::parser::MAX_SOURCE_BYTES`] (the
+/// parser refuses such sources before any span is used).
+pub(crate) fn to_offset(at: usize) -> u32 {
+    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
 /// Static value types in Patina Script v1 (`SCRIPTING_DESIGN.md` §Language v1).
@@ -161,11 +187,14 @@ impl ScriptDiagnostic {
     /// Applies `self.quick_fix` to `source` and returns the repaired `.pscript` string.
     pub fn apply_quick_fix(&self, source: &str) -> Option<String> {
         let fix = self.quick_fix.as_ref()?;
-        if fix.replace_span.start <= fix.replace_span.end && fix.replace_span.end <= source.len() {
+        let range = fix.replace_span.range();
+        if let (Some(before), Some(after)) = (source.get(..range.start), source.get(range.end..))
+            && range.start <= range.end
+        {
             let mut out = String::with_capacity(source.len() + fix.replacement.len());
-            out.push_str(&source[..fix.replace_span.start]);
+            out.push_str(before);
             out.push_str(&fix.replacement);
-            out.push_str(&source[fix.replace_span.end..]);
+            out.push_str(after);
             Some(out)
         } else {
             None

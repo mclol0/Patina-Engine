@@ -63,7 +63,7 @@ fn grouped_text_and_bool_edits_replace_only_the_literal_token() {
     else {
         panic!("editable Say literal missing");
     };
-    assert_eq!(&source[span.start..span.end], "\"Bonjour, Éva! 🌿\"");
+    assert_eq!(&source[span.range()], "\"Bonjour, Éva! 🌿\"");
     assert_eq!(span.line, 4);
     assert_eq!(span.col, 10);
     assert_eq!(
@@ -84,11 +84,8 @@ fn grouped_text_and_bool_edits_replace_only_the_literal_token() {
     else {
         panic!("editable Bool literal missing");
     };
-    assert_eq!(&updated[value_span.start..value_span.end], "false");
-    assert!(
-        updated[updated_group.cards[1].span.start..updated_group.cards[1].span.end]
-            .ends_with(")  )")
-    );
+    assert_eq!(&updated[value_span.range()], "false");
+    assert!(updated[updated_group.cards[1].span.range()].ends_with(")  )"));
     let toggled = apply_card_bool_toggle(&updated, value_span, true);
     assert_eq!(toggled, updated.replace("( false )", "( true )"));
     assert_eq!(cards(&toggled)[0].cards.len(), 2);

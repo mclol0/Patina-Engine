@@ -134,3 +134,42 @@ fn endless_proc_recursion_is_a_runtime_error_not_a_stack_overflow() {
         out.diagnostics
     );
 }
+
+#[test]
+fn a_source_past_the_size_cap_is_one_clear_error() {
+    let cap = usize::try_from(engine_script::parser::MAX_SOURCE_BYTES).unwrap();
+    let huge = format!("object Big\nend\n{}", " ".repeat(cap));
+    let (ast, diags) = engine_script::parse_pscript(&huge);
+    assert!(ast.is_none());
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].title, "Script too large");
+    // At the cap itself the file still parses.
+    let fits = format!("object Big\nend\n{}", " ".repeat(cap - 16));
+    assert!(engine_script::parse_pscript(&fits).0.is_some());
+}
+
+#[test]
+fn spans_are_fixed_width_in_saved_scripts() {
+    // Pointer-width hard rule 3: spans are saved in compiled scripts and diagnostics.
+    let span = engine_script::Span {
+        start: u32::MAX - 1,
+        end: u32::MAX,
+        line: 1,
+        col: 2,
+        end_line: 3,
+        end_col: 4,
+    };
+    let json = serde_json::to_string(&span).unwrap();
+    assert_eq!(
+        json,
+        r#"{"start":4294967294,"end":4294967295,"line":1,"col":2,"end_line":3,"end_col":4}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<engine_script::Span>(&json).unwrap(),
+        span
+    );
+    let past = json.replace("4294967295", "4294967296");
+    assert!(serde_json::from_str::<engine_script::Span>(&past).is_err());
+    // A span from another revision of the file reads as nothing, not a panic.
+    assert_eq!(span.text("short"), None);
+}

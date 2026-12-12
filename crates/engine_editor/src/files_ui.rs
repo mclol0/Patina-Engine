@@ -1198,10 +1198,11 @@ pub fn draw_side_by_side_script_pane(
                                 .desired_width(f32::INFINITY)
                                 .show(ui);
                             if let Some(span) = pending_reveal {
-                                let lo = crate::script_ui::byte_to_char_index(&buf, span.start);
+                                let lo =
+                                    crate::script_ui::byte_to_char_index(&buf, span.range().start);
                                 let hi = crate::script_ui::byte_to_char_index(
                                     &buf,
-                                    span.end.max(span.start),
+                                    span.range().end.max(span.range().start),
                                 );
                                 let range = egui::text::CCursorRange::two(
                                     egui::text::CCursor::new(lo),

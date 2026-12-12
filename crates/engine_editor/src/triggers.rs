@@ -33,13 +33,9 @@ impl StudioState {
         }) {
             return Err("This event already has a handler".into());
         }
-        let close = ast
-            .object
-            .span
-            .end
-            .checked_sub(3)
-            .ok_or("Missing object terminator")?;
-        if d.source.get(close..ast.object.span.end) != Some("end") {
+        let end = ast.object.span.range().end;
+        let close = end.checked_sub(3).ok_or("Missing object terminator")?;
+        if d.source.get(close..end) != Some("end") {
             return Err("Missing object terminator".into());
         }
         let line = d.source[..close].rfind('\n').map_or(0, |n| n + 1);

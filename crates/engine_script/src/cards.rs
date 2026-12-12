@@ -1049,7 +1049,7 @@ pub fn action_card_caption(registry: &BehaviorRegistry, card: &ScriptCard) -> Op
 }
 
 fn slice_span(source: &str, span: Span) -> &str {
-    source.get(span.start..span.end).unwrap_or_default()
+    source.get(span.range()).unwrap_or_default()
 }
 
 /// Escapes raw UTF-8 text into a `.pscript` string body (without outer quotes).
@@ -1071,27 +1071,27 @@ pub fn escape_pscript_string(raw: &str) -> String {
 /// Applies a targeted **Say** card text edit directly onto `literal_span` in `source`,
 /// preserving 100% of `# comments`, indentation, and unrelated statements!
 pub fn apply_card_say_edit(source: &str, literal_span: Span, new_unquoted_text: &str) -> String {
-    if source.get(literal_span.start..literal_span.end).is_none() {
+    if source.get(literal_span.range()).is_none() {
         return source.to_owned();
     }
     let quoted = format!("\"{}\"", escape_pscript_string(new_unquoted_text));
     let mut out = String::with_capacity(source.len() + quoted.len());
-    out.push_str(&source[..literal_span.start]);
+    out.push_str(&source[..crate::types::offset(literal_span.start)]);
     out.push_str(&quoted);
-    out.push_str(&source[literal_span.end..]);
+    out.push_str(&source[crate::types::offset(literal_span.end)..]);
     out
 }
 
 /// Applies a targeted boolean toggle (`true` <-> `false`) on a `SetState` card's `value_span`.
 pub fn apply_card_bool_toggle(source: &str, value_span: Span, new_val: bool) -> String {
-    if source.get(value_span.start..value_span.end).is_none() {
+    if source.get(value_span.range()).is_none() {
         return source.to_owned();
     }
     let rep = if new_val { "true" } else { "false" };
     let mut out = String::with_capacity(source.len() + 5);
-    out.push_str(&source[..value_span.start]);
+    out.push_str(&source[..crate::types::offset(value_span.start)]);
     out.push_str(rep);
-    out.push_str(&source[value_span.end..]);
+    out.push_str(&source[crate::types::offset(value_span.end)..]);
     out
 }
 
@@ -1115,7 +1115,10 @@ pub fn append_say_card_to_handler(source: &str, handler_span: Span, line_text: &
     }) else {
         return source.to_owned();
     };
-    let Some(before_end) = source[..handler.span.end].strip_suffix("end") else {
+    let Some(before_end) = source
+        .get(..crate::types::offset(handler.span.end))
+        .and_then(|text| text.strip_suffix("end"))
+    else {
         return source.to_owned();
     };
     let line_start = before_end.rfind('\n').map_or(0, |at| at + 1);
@@ -1136,10 +1139,10 @@ pub fn append_say_card_to_handler(source: &str, handler_span: Span, line_text: &
         _ => "player",
     };
     let indent = if let Some(stmt) = handler.body.first() {
-        indentation_at(source, stmt.span.start).to_owned()
+        indentation_at(source, crate::types::offset(stmt.span.start)).to_owned()
     } else {
-        let header_indent = indentation_at(source, handler.span.start);
-        let object_indent = indentation_at(source, file.object.span.start);
+        let header_indent = indentation_at(source, crate::types::offset(handler.span.start));
+        let object_indent = indentation_at(source, crate::types::offset(file.object.span.start));
         let unit = header_indent
             .strip_prefix(object_indent)
             .filter(|s| !s.is_empty())

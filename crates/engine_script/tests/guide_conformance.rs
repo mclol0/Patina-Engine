@@ -372,7 +372,7 @@ end
         .expect("QuickFix suggested for `playr`");
     assert_eq!(qf.replacement, "player");
     let mut fixed = typo_var.to_owned();
-    fixed.replace_range(qf.replace_span.start..qf.replace_span.end, &qf.replacement);
+    fixed.replace_range(qf.replace_span.range(), &qf.replacement);
     assert!(compile_pscript("typo.pscript", &fixed, &registry).is_ok());
 
     // 2. Misspelled verb `patina.show_dialgue` -> QuickFix `Change to patina.show_dialogue`

@@ -5,7 +5,7 @@ use crate::ast::{
     BinOp, Expr, ExprKind, FieldDecl, HandlerDecl, MemberDecl, NamedArg, ObjectDecl, ProcDecl,
     ScriptFile, SignalDecl, Stmt, StmtKind, TypedParam, UnaryOp, VerbDecl,
 };
-use crate::types::{DiagnosticSeverity, ScriptDiagnostic, ScriptType, Span};
+use crate::types::{DiagnosticSeverity, ScriptDiagnostic, ScriptType, Span, to_offset};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokKind {
@@ -41,8 +41,29 @@ struct Token {
     span: Span,
 }
 
+/// Largest `.pscript` source the parser accepts, in bytes. Spans are `u32` byte offsets, so a
+/// source must fit them; this is far beyond any hand-written script. A policy limit.
+pub const MAX_SOURCE_BYTES: u32 = 16 * 1024 * 1024;
+
 /// Parses `source` into a `ScriptFile` AST plus any syntax diagnostics (`PS0001`).
 pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>) {
+    if u32::try_from(source.len()).is_ok_and(|n| n > MAX_SOURCE_BYTES)
+        || u32::try_from(source.len()).is_err()
+    {
+        let diag = ScriptDiagnostic {
+            code: "PS0001".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            title: "Script too large".to_owned(),
+            message: format!(
+                "This file is {} bytes; a script may be at most {MAX_SOURCE_BYTES}. Split it into \
+                 several behaviors.",
+                source.len()
+            ),
+            span: Span::default(),
+            quick_fix: None,
+        };
+        return (None, vec![diag]);
+    }
     let mut diags = Vec::new();
     let tokens = lex(source, &mut diags);
     let mut parser = Parser {
@@ -59,7 +80,7 @@ pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>
 /// Locates a text or boolean token within its enclosing, possibly parenthesized expression.
 pub(crate) fn literal_token_span(source: &str, expr: &Expr) -> Option<Span> {
     let span = expr.span;
-    let expression = source.get(span.start..span.end)?;
+    let expression = span.text(source)?;
     if !expression.starts_with('(') {
         return Some(span);
     }
@@ -97,8 +118,8 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
             }
             b'\n' => {
                 let sp = Span {
-                    start: i,
-                    end: i + 1,
+                    start: to_offset(i),
+                    end: to_offset(i + 1),
                     line,
                     col,
                     end_line: line,
@@ -160,8 +181,8 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
                     }
                 }
                 let sp = Span {
-                    start,
-                    end: i,
+                    start: to_offset(start),
+                    end: to_offset(i),
                     line: s_line,
                     col: s_col,
                     end_line: line,
@@ -190,8 +211,8 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
                     col += 1;
                 }
                 let sp = Span {
-                    start,
-                    end: i,
+                    start: to_offset(start),
+                    end: to_offset(i),
                     line,
                     col: s_col,
                     end_line: line,
@@ -229,8 +250,8 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
                     col += 1;
                 }
                 let sp = Span {
-                    start,
-                    end: i,
+                    start: to_offset(start),
+                    end: to_offset(i),
                     line,
                     col: s_col,
                     end_line: line,
@@ -273,8 +294,8 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
                     out.push(Token {
                         kind: k,
                         span: Span {
-                            start,
-                            end: i,
+                            start: to_offset(start),
+                            end: to_offset(i),
                             line,
                             col: s_col,
                             end_line: line,
@@ -291,8 +312,8 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
                         title: format!("Unexpected character `{ch}`"),
                         message: format!("Patina Script did not expect `{ch}` here."),
                         span: Span {
-                            start,
-                            end: i,
+                            start: to_offset(start),
+                            end: to_offset(i),
                             line,
                             col: s_col,
                             end_line: line,
@@ -308,8 +329,8 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
     out.push(Token {
         kind: TokKind::Eof,
         span: Span {
-            start: len,
-            end: len,
+            start: to_offset(len),
+            end: to_offset(len),
             line,
             col,
             end_line: line,

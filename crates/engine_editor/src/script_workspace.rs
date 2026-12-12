@@ -421,16 +421,14 @@ impl ScriptDocument {
 
     /// Applies a `QuickFix` span replacement as one undoable edit.
     pub fn apply_quick_fix(&mut self, fix: &QuickFix, registry: &BehaviorRegistry) {
-        if fix.replace_span.end <= self.source.len()
-            && fix.replace_span.start <= fix.replace_span.end
-            && self.source.is_char_boundary(fix.replace_span.start)
-            && self.source.is_char_boundary(fix.replace_span.end)
+        let range = fix.replace_span.range();
+        if range.end <= self.source.len()
+            && range.start <= range.end
+            && self.source.is_char_boundary(range.start)
+            && self.source.is_char_boundary(range.end)
         {
             let mut next = self.source.clone();
-            next.replace_range(
-                fix.replace_span.start..fix.replace_span.end,
-                &fix.replacement,
-            );
+            next.replace_range(fix.replace_span.range(), &fix.replacement);
             self.set_source(next, registry);
         }
     }
