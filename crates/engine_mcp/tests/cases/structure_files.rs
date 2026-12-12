@@ -847,7 +847,8 @@ fn a_placed_destructible_and_an_invalid_transform_are_judged_as_before() {
     assert_eq!(studio_problems(&studio(&root)), Vec::<Value>::new());
     assert_eq!(played(&root, 20), (true, Vec::new()));
     drop(c);
-    // A transform that is there but invalid is the registry's problem, not a missing one.
+    // A transform that is there but invalid is the registry's problem, not a missing one;
+    // export refuses it in the registry's words (item 85).
     let (_q, root) = lone(
         Some(HOUSE),
         json!({DESTRUCTIBLE: both("", Some(recipe([2, 1, 1]))), "engine.transform": {"xy": "bad"}}),
@@ -857,6 +858,13 @@ fn a_placed_destructible_and_an_invalid_transform_are_judged_as_before() {
         "message":"Invalid value for `engine.transform.xy`: expected [x, y] float array"});
     assert_eq!(mcp_problems(&mut c), std::slice::from_ref(&own));
     assert_eq!(studio_problems(&studio(&root)), std::slice::from_ref(&own));
+    assert_eq!(
+        export_error(&mut c),
+        Some(format!(
+            "Scene entity 20 has an engine.transform the game cannot place: {}",
+            own["message"].as_str().unwrap()
+        ))
+    );
     drop(c);
     // Settings that do not read keep the registry's problem; export refuses the missing
     // transform first, so that is reported too.

@@ -14,7 +14,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 /// Studio's preflight of its open scene, as its Export window runs it.
-fn studio_preflight(root: &Path) -> Option<String> {
+pub(super) fn studio_preflight(root: &Path) -> Option<String> {
     let s = studio(root);
     preflight_export(
         root,
