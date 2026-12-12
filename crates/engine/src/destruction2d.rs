@@ -313,7 +313,6 @@ mod tests {
     use super::*;
     use crate::dynamics::Settings;
     use crate::scene_sdk::{ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument};
-    use engine_destruction::StructureId;
 
     fn wall(rotation: f32) -> (World, Resources, BTreeMap<u64, Entity>, Entity) {
         let mut doc = SceneDocument::new_template("wall", 16);
