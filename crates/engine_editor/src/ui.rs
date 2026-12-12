@@ -102,7 +102,7 @@ impl StudioUiInteraction {
     pub fn unsaved_drafts(&self) -> Vec<String> {
         let mut out = self.materials.unsaved();
         out.extend(self.sprite_import.unsaved());
-        if let Some(id) = self.animator_panel.unsaved() {
+        for id in self.animator_panel.unsaved() {
             out.push(format!("animator on entity #{}", id.0));
         }
         out

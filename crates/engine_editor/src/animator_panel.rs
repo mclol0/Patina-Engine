@@ -11,6 +11,8 @@ use serde_json::Value;
 pub(super) struct Panel {
     selection: Option<(SceneEntityId, Value)>,
     draft: Definition,
+    /// Unapplied edits of entities no longer selected, restored when they are selected again.
+    parked: std::collections::BTreeMap<SceneEntityId, Definition>,
     state_name: String,
     param_name: String,
     rule_name: String,
@@ -20,31 +22,37 @@ pub(super) struct Panel {
     problem: Option<String>,
 }
 impl Panel {
-    /// The entity whose state machine has edits not yet applied, if any.
-    pub(super) fn unsaved(&self) -> Option<SceneEntityId> {
+    /// The selected entity, if its state machine has edits not yet applied.
+    fn selected_unsaved(&self) -> Option<SceneEntityId> {
         self.selection
             .as_ref()
             .filter(|(_, applied)| serde_json::to_value(&self.draft).ok().as_ref() != Some(applied))
             .map(|(id, _)| *id)
     }
-    /// Apply the unapplied edits through the undoable property command.
+    /// Entities whose state machines have edits not yet applied, the selected one included.
+    pub(super) fn unsaved(&self) -> Vec<SceneEntityId> {
+        let mut ids: Vec<_> = self.parked.keys().copied().collect();
+        ids.extend(self.selected_unsaved());
+        ids.sort_unstable();
+        ids
+    }
+    /// Apply every unapplied edit through the undoable property command, one step each.
     pub(super) fn save_unsaved(&mut self, studio: &mut StudioState) -> Result<(), String> {
-        let Some(id) = self.unsaved() else {
+        while let Some((&id, def)) = self.parked.first_key_value() {
+            apply_definition(studio, id, def)?;
+            self.parked.remove(&id);
+        }
+        let Some(id) = self.selected_unsaved() else {
             return Ok(());
         };
-        self.draft
-            .validate()
-            .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
-        let value = serde_json::to_value(&self.draft).map_err(|e| e.to_string())?;
-        studio
-            .set_entity_property(id, "engine.animator", "definition", value.clone(), None)
-            .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
+        let value = apply_definition(studio, id, &self.draft)?;
         self.selection = Some((id, value));
         Ok(())
     }
     /// Drop unapplied edits; the next draw reloads the applied definition.
     pub(super) fn discard_unsaved(&mut self) {
-        if self.unsaved().is_some() {
+        self.parked.clear();
+        if self.selected_unsaved().is_some() {
             self.selection = None;
         }
     }
@@ -74,7 +82,15 @@ impl Panel {
             let Ok(def) = serde_json::from_value(value.clone()) else {
                 return;
             };
-            self.draft = def;
+            // Selecting another entity parks the previous one's unapplied edits rather than
+            // dropping them; selecting it again brings them back.
+            if let Some(previous) = self.selected_unsaved()
+                && previous != id
+            {
+                self.parked
+                    .insert(previous, std::mem::take(&mut self.draft));
+            }
+            self.draft = self.parked.remove(&id).unwrap_or(def);
             self.selection = Some((id, value.clone()));
             self.picture = None;
             self.inputs.clear();
@@ -215,6 +231,7 @@ impl Panel {
         });
     }
     fn apply(&mut self, studio: &mut StudioState, id: SceneEntityId, def: &Definition) {
+        self.parked.remove(&id);
         studio.last_error_banner = studio
             .set_entity_property(
                 id,
@@ -510,6 +527,21 @@ fn condition(parameter: String, p: &Parameter) -> Condition {
     }
 }
 
+/// Apply `def` to `id`'s animator through the undoable property command.
+fn apply_definition(
+    studio: &mut StudioState,
+    id: SceneEntityId,
+    def: &Definition,
+) -> Result<Value, String> {
+    def.validate()
+        .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
+    let value = serde_json::to_value(def).map_err(|e| e.to_string())?;
+    studio
+        .set_entity_property(id, "engine.animator", "definition", value.clone(), None)
+        .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,5 +589,85 @@ mod tests {
         ui.animator_panel.draft.states.get_mut("idle").unwrap().clip = "run".into();
         ui.discard_unsaved_drafts(&mut studio);
         assert!(studio.ui_unsaved_drafts.is_empty());
+    }
+
+    /// Draw the Inspector's animator section for `id`, as Studio does each frame.
+    fn draw_for(panel: &mut Panel, studio: &mut StudioState, id: SceneEntityId) {
+        let resolved = studio.doc.entities[&id]
+            .resolve_components(&studio.registry, &studio.prefabs)
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            panel.draw(
+                ui,
+                studio,
+                id,
+                resolved
+                    .get("engine.animator")
+                    .and_then(|v| v.get("definition")),
+                resolved.get("engine.sprite_source"),
+            );
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn selecting_another_entity_keeps_an_unapplied_animator_draft() {
+        let mut studio = StudioState::new_with_sample();
+        let ids: Vec<_> = studio.doc.entities.keys().copied().take(2).collect();
+        let (a, b) = (ids[0], ids[1]);
+        let def = serde_json::to_value(Definition::default()).unwrap();
+        for id in [a, b] {
+            studio
+                .set_entity_property(id, "engine.animator", "definition", def.clone(), None)
+                .unwrap();
+        }
+        studio.undo.mark_saved();
+        let mut panel = Panel::default();
+        draw_for(&mut panel, &mut studio, a);
+        panel.draft.states.get_mut("idle").unwrap().clip = "walk".into();
+        assert_eq!(panel.unsaved(), [a]);
+
+        // Selecting B keeps A's edit, still counted for the unsaved-changes prompt.
+        draw_for(&mut panel, &mut studio, b);
+        assert_eq!(
+            panel.draft,
+            Definition::default(),
+            "B shows its own machine"
+        );
+        assert_eq!(panel.unsaved(), [a]);
+        // Selecting A again brings the edit back.
+        draw_for(&mut panel, &mut studio, a);
+        assert_eq!(panel.draft.states["idle"].clip, "walk");
+        assert_eq!(panel.unsaved(), [a]);
+
+        // An edit on B too: Save applies both through the undoable property command.
+        draw_for(&mut panel, &mut studio, b);
+        panel.draft.states.get_mut("idle").unwrap().clip = "run".into();
+        assert_eq!(panel.unsaved(), [a, b]);
+        let revision = studio.undo.revision();
+        panel.save_unsaved(&mut studio).unwrap();
+        assert!(panel.unsaved().is_empty());
+        let clip = |studio: &StudioState, id: SceneEntityId| {
+            studio.doc.entities[&id].components["engine.animator"]["definition"]["states"]
+                ["idle"]["clip"]
+                .clone()
+        };
+        assert_eq!(
+            (clip(&studio, a), clip(&studio, b)),
+            ("walk".into(), "run".into())
+        );
+        assert_eq!(studio.undo.revision(), revision + 2);
+        studio.undo().unwrap();
+        assert_eq!(clip(&studio, a), "walk", "undo reverts one apply at a time");
+
+        // Discard drops parked drafts too.
+        draw_for(&mut panel, &mut studio, a);
+        panel.draft.states.get_mut("idle").unwrap().clip = "jump".into();
+        draw_for(&mut panel, &mut studio, b);
+        panel.discard_unsaved();
+        assert!(panel.unsaved().is_empty());
+        draw_for(&mut panel, &mut studio, a);
+        assert_eq!(panel.draft.states["idle"].clip, "walk");
     }
 }
