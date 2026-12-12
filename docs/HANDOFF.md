@@ -9,51 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Disk (`df -h /`), engine_assets gate push (`27c5987`):** 68% used before and after; `tools/cleanup_build_junk.py` ran. The running soak's directory, `target/proxy-browser`, `target/wasmtime` and `target/web-dist` were kept.
-- **Disk (`df -h /`), hot-reload push (`e86f07b`):** 68% used before and after; `tools/cleanup_build_junk.py` ran, and the failed mutation runs' `target/same-stamp-reload-*` scratch directories were removed. The running soak's directory, `target/proxy-browser`, `target/wasmtime` and `target/web-dist` were kept.
-- **Disk (`df -h /`), native-client shedding and extends-cap pushes (`93e7219`, `699472e`):** 68% used before and after; `tools/cleanup_build_junk.py` ran after the browser transport check passed. The running soak's directory, `target/proxy-browser`, `target/wasmtime` and `target/web-dist` were kept.
-- **Disk (`df -h /`), WebSocket server shedding and QUIC listen pushes (`da3d6eb`, `7086055`):** 68% used before and after; `tools/cleanup_build_junk.py` ran after the browser transport check passed (wasm intermediates and stale debug artifacts). `target/netem-soak/run-20261212-verify` (running soak), `target/proxy-browser`, `target/wasmtime` and `target/web-dist` were kept.
-- **Disk (`df -h /`), animator-draft and listen-digest pushes (`423e9c6`, `5f9094d`):** 68% used before and after; `tools/cleanup_build_junk.py` ran after the pushes.
-- **Disk (`df -h /`), file-ops push (`83da9f2`):** 68% used before and after; `tools/cleanup_build_junk.py` ran after the push (the running soak uses its own copied binaries).
 - **Running: QUIC verification netem soak (hub #2510, Matthew's approval, #2441 sudo limits).** Started 2026-12-12 01:37:09Z, same driver and shape as run-20261211 (`tools/net_verify/netem_soak.sh OUT 10800 600 12 4`), binaries built at `3e2a114` (includes the `3e40b13` refused-resume fix). Output `target/netem-soak/run-20261212-verify`; due about 04:37Z. Results go in item 27 when collected.
-- **Disk (`df -h /`), scene_validate push (`23a5b1d`):** 68% used before and after; `tools/cleanup_build_junk.py` ran after the push.
-- **Disk (`df -h /`), QUIC refused-resume push (`3e40b13`):** 68% used before and after; `tools/cleanup_build_junk.py` ran after the push.
-- **Disk (`df -h /`), Studio audit pushes (`840e93c`..`a5db041`):** 69% used before each push; at the end of the batch `tools/cleanup_build_junk.py` reclaimed 5.7 GiB (target 14 GiB → 8.5 GiB), 68% (285G free) after.
-- **Disk (`df -h /`), listen server push:** 68% used before and after; `tools/cleanup_build_junk.py` ran (wasip1 test binary checked under wasmtime first).
-- **Disk (`df -h /`), WebSocket shedding push:** 68% used before and after; `tools/cleanup_build_junk.py` ran (wasm intermediates kept until the browser check passed, then pruned).
-- **Disk (`df -h /`), export slice 6 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
-- **Disk (`df -h /`), export slice 5 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
-- **Disk (`df -h /`), export slice 4 push:** 68% used (287G free) before cleanup, 68% (290G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB; scratch Meadowbrook exports deleted.
-- **Disk (`df -h /`), export slice 3 push:** 68% used (287G free) before cleanup, 68% (289G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB and the scratch proof projects were deleted.
-- **Disk (`df -h /`), export slices 1-2 push:** 68% used (286G free) before cleanup, 68% after; `tools/cleanup_build_junk.py` removed stale debug artifacts and the scratch export projects were deleted.
-- **Disk (`df -h /`), P1-4 push:** 68% used (291G free); nothing to clean beyond the previous push an hour earlier.
-- **Disk (`df -h /`), P1-1/P1-5/P1-6a push:** 68% used (288G free) before cleanup, 68% (291G free) after. `tools/cleanup_build_junk.py` removed 2.6 GiB of `target/debug/examples`, wasm intermediates (the browser checks had passed) and stale `target/debug/deps` artifacts; the `authored_smoke.py` scratch project was deleted. The running soak's `target/netem-soak` and its copied binaries were kept.
-- **Disk (`df -h /`), CI-fix push on `42e09b7`:** 68% used (293G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 407 MiB of stale `target/debug/deps` artifacts.
-- **Disk (`df -h /`), S8 push:** 68% used (291G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.8 GiB:
-  - 374 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
-  - 12 MiB of `target/debug/examples`;
-  - 1.4 GiB of stale `target/debug/deps` artifacts.
-
-  `target/net-probe` and `target/release` were kept. The release-mode `v3_journal_cost` measurement added to `target/release`.
-- **Disk (`df -h /`), second review push:** 68% used (291G free) before cleanup, 68% (293G free) after. `tools/cleanup_build_junk.py` removed 2.3 GiB:
-  - 753 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
-  - 13 MiB of `target/debug/examples`;
-  - 1.6 GiB of stale `target/debug/deps` artifacts.
-
-  `target/net-probe` and `target/release` were kept.
-- **Disk (`df -h /`), pushes `6cafd74`, `0cd3802` and the autosave fix:** 68–69% used (284G free) before and after; no cleanup needed (the post-soak cleanup above ran two pushes earlier).
-- **Disk (`df -h /`), soak collection push (`bdb07d5`, `b4c5dc8`, `e7cbd21`):** 69% used (283G free) before cleanup, 68% (287G free) after. `tools/cleanup_build_junk.py` removed 4.2 GiB: 199 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (wasmtime and wasm checks had passed), 1.6 GiB of `target/debug/examples` and 2.4 GiB of stale `target/debug/deps` artifacts. `target/netem-soak/run-20261211` (15 MB, the latest soak proof), `target/release`, `target/web-dist`, `target/proxy-browser` and `target/wasmtime` were kept.
-- **Disk (`df -h /`), audit pushes 2–3 (`0cb1ebc`, Trash slice):** 68% used (285G free) before and after; no cleanup yet (soak still running).
-- **Disk (`df -h /`), audit item 4 push 1 (`a67ba41`, `eff7f64`):** 68% used (285G free) before and after; no cleanup, because the netem soak is still running and its replay check reads from `target/`. Cleanup runs after the soak is collected.
-- **Disk (`df -h /`), S7 review push:** 68% used (292G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.3 GiB:
-  - 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
-  - 18 MiB of `target/debug/examples`;
-  - 2.0 GiB of stale `target/debug/deps` artifacts.
-
-  `target/net-probe` and `target/release` were kept.
-- **Disk (`df -h /`), gap specs 2A–2C push:** 68% used (291G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.8 GiB: 687 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 18 MiB of `target/debug/examples` and 2.1 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
-- **Disk, Slice D + P1-A/P1-D push:** 68% used (292G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.9 GiB: 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 12 MiB of `target/debug/examples` and 1.5 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
-- **Disk, Slice C push:** 68% before, 67% after; 4.0 GiB removed.
 
 ### Done in this batch
 
@@ -429,10 +385,6 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 _Historical: the record before Claude took over on 2026-12-11. The Current owner section above supersedes it. Browser-to-server play has since shipped._
 
 - **Status:** Antigravity landed the hosted CI fixes (`e41cf7f`), `README.md` scope clarification (`82d63ec`), Sprite Editor hitboxes (`ec7c312`), unified Studio + MCP Export menu & all-3-OS standalone proof (`35820cb`), 2D Sorting Groups & Hardware Stencil Sprite Masks (`10451a9`), MCP-5 Isolated Debugger Control & Shared World-Comment Pin Parity (`0d6e6cc`), `sprite_masks` probe clamp fix (`4ecac63`), Reflected 2D GPU Particle Emitter Authoring (`8e644c2`), Build-Junk Cleanup Hard Rule & Helper (`98c9899`), Reflected 2D Spatial Audio Emitter Authoring (`1cb87b8`), draft ADR-0013 removal per `#2313`/`#2314` (`2e590b3`), `signal_ferry` probe stabilization (`28da56b`), Dynamic 2D Physics Studio Gizmos/Play Preview/MCP Parity (`821e6c2`), Studio 2D UI Accessibility & Material Authoring Parity (`b6b72c6`), MCP-6 Shared Entity Lifecycle Commands & Headless 2D Level Proof (`8cd15ee`), 2D Skeletal Bones/Skinning/IK/Sprite Swapping (`06450ed`), 2D Spline Terrain (`50f2aaa`), Layered PSD Import (`f700634`, finishing all software-verifiable items in the expanded 2D creator roadmap on `TODO.md`), **Networking Foundation Slices 1–11** (`574ec19`, `7af689e`, `ed36f5c`, `f5acbc2`, `66f3de0`, `503ee5d`, `64b8e8f`, `6f6cdd8`, `1c0bcb5`, `e176c50`, `e86c5f2`), **Hosted CI & Browser Input-Latching Hardening** (`de2f7ba` — hosted **`CI` `48731524512` 6/6 GREEN**, **`Browser 2D` `48731524498` & `48737936042` back-to-back 19/19 GREEN**, **`Patina download` `48731524465` 3/3 OS GREEN**), and **Slice 12 Release Polish & Studio/MCP Networking Parity** (12/12 Studio ↔ MCP networking panel parity with `Deployment preflight` and `Schema manifest`, expanded `docs_search` keyword discovery for `net_preset`, and complete `[Unreleased]` entries in `CHANGELOG.md`).
-- **Homebase disk state (`df -h /`):**
-  - Before `python3 tools/cleanup_build_junk.py`: `/dev/md3 935G | 657G used | 231G avail | 75% /`
-  - Deleted: **72.7 GiB** (16.2 GiB `target/debug/examples`, 56.5 GiB `target/debug/deps` — 178 stale test/bin executables + 1,225 older duplicate dep artifacts).
-  - After: `/dev/md3 935G | 593G used | 296G avail | 67% /`
 - **Completed in this batch:**
   - **Slice 12 — Studio/MCP Networking Parity & Release Notes (`engine_editor`, `engine_mcp`, `CHANGELOG.md`):**
     - `crates/engine_editor/src/net_panel.rs`: added `Deployment preflight` (`check_deployment_preflight`) and `Schema manifest` (`SchemaManifest::default_2d_for_game`) controls & status readouts so Studio's Networking panel matches all 12 ops of MCP `net_preset`.

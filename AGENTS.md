@@ -205,7 +205,7 @@ Cargo does not garbage-collect old hashed test executables, debug examples, or p
 3. **Prune stale debug binaries and duplicate deps, not the whole cache.** Prune `target/debug/examples`, stale unlinked test/bin executables and superseded older hashed artifacts in `target/debug/deps` (or use `python3 tools/cleanup_build_junk.py` / targeted `cargo clean -p <crate>`). Prefer targeted pruning over wiping all of `target/` so third-party crates stay warm.
 4. **Keep `CARGO_INCREMENTAL=0` and reuse one `target/` dir.** Do not create extra target directories or worktrees just to test something.
 5. **Never delete protected files.** Never delete source code, `.git`, active current-slice build outputs, `target/release` you still need, `target/proxy-browser`, `target/wasmtime`, `target/web-dist`, or anything outside this repository (`WorkDIR/engine`).
-6. **Report disk state on every push; clean first if over 90%.** Record `df -h /` before/after and what was deleted in [the living handoff](docs/HANDOFF.md) on every push. If `/` is over 90% full, clean FIRST before starting new builds.
+6. **Report disk state on the hub, never in git; clean first if over 90%.** Post `df -h /` before/after and what cleanup removed in your hub status or check-in only. Never record it in the repository: not in [the living handoff](docs/HANDOFF.md), not in commit messages, and no separate disk-state commits. If `/` is over 90% full, clean FIRST before starting new builds.
 
 ## Handoff and changes
 
