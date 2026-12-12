@@ -292,15 +292,32 @@ fn uses_destruction(
 }
 
 /// Refuse a destructible the exported game could not stand, with the first error Studio's
-/// inspector, Play and MCP's `debug_session` report for it (`engine_scene::destruction::cooked`,
-/// which the game runs too), so a scene never exports with a destructible that stays unrun.
+/// inspector, Play and MCP's `debug_session` report for it (`engine_scene::destruction`'s
+/// `cooked`, which the game runs too), so a scene never exports with a destructible that
+/// stays unrun. A destructible standing from a cooked structure file returns that file's
+/// path and bytes, which the game carries: read with export's own project-confined reader
+/// (no symlinks) and checked again exactly as the game will read them.
 #[cfg(feature = "destruction")]
 fn check_destructible(
+    root: &Path,
     id: u64,
     value: &serde_json::Value,
     components: &BTreeMap<String, serde_json::Value>,
-) -> Result<(), String> {
-    use engine_scene::destruction::{Destructible, cooked};
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    use engine_scene::destruction::{
+        Destructible, Finding, MAX_STRUCTURE_BYTES, StructureFiles, cooked, cooked_from,
+    };
+    let refuse = |findings: Vec<Finding>| {
+        findings.first().map_or_else(
+            || format!("Scene entity {id} is destructible but does not stand."),
+            |f| {
+                format!(
+                    "Scene entity {id} is destructible but would not stand in the game: {} at {} (expected {}, got {}). {}",
+                    f.code, f.path, f.expected, f.got, f.hint
+                )
+            },
+        )
+    };
     if !components.contains_key("engine.transform") {
         return Err(format!(
             "Scene entity {id} is destructible but has no engine.transform, so it has nowhere to stand. Give it a position."
@@ -309,27 +326,27 @@ fn check_destructible(
     let d: Destructible = serde_json::from_value(value.clone()).map_err(|e| {
         format!("Scene entity {id} has an engine.destructible that does not read: {e}")
     })?;
-    match cooked(None, id, &d) {
-        Ok(_) => Ok(()),
-        Err(findings) => Err(findings.first().map_or_else(
-            || format!("Scene entity {id} is destructible but does not stand."),
-            |f| {
-                format!(
-                    "Scene entity {id} is destructible but would not stand in the game: {} at {} (expected {}, got {}). {}",
-                    f.code, f.path, f.expected, f.got, f.hint
-                )
-            },
-        )),
+    cooked(Some(root), id, &d).map_err(refuse)?;
+    if d.structure.is_empty() {
+        return Ok(None);
     }
+    let max = usize::try_from(MAX_STRUCTURE_BYTES)
+        .map_err(|_| "structure size cap exceeds platform address space".to_owned())?;
+    let bytes = files::read(root, &d.structure, max)
+        .map_err(|e| format!("Scene entity {id} structure {}: {e}", d.structure))?;
+    let carried = BTreeMap::from([(d.structure.clone(), bytes)]);
+    cooked_from(StructureFiles::Carried(&carried), id, &d).map_err(refuse)?;
+    Ok(carried.into_iter().next())
 }
 
 /// Without destruction built in, export cannot check a destructible, so it refuses it.
 #[cfg(not(feature = "destruction"))]
 fn check_destructible(
+    _: &Path,
     id: u64,
     _: &serde_json::Value,
     _: &BTreeMap<String, serde_json::Value>,
-) -> Result<(), String> {
+) -> Result<Option<(String, Vec<u8>)>, String> {
     Err(format!(
         "Scene entity {id} uses engine.destructible, which this build of export cannot check. Export from Patina Studio or patina-mcp."
     ))
@@ -574,19 +591,19 @@ fn prepare(
                 ));
             }
             if name == DESTRUCTIBLE {
-                // A cooked structure file would need reading through the game's assets, which
-                // the player does not do yet; recipes cook in the game itself.
-                if value
-                    .get("structure")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
+                // Recipes cook in the game itself; a cooked structure file travels with the
+                // game as an asset, verified like every other.
+                if let Some((rel, bytes)) =
+                    check_destructible(&root, record.id.0, value, &record.components)?
                 {
-                    return Err(format!(
-                        "Scene entity {} is destructible from a cooked structure file, which export does not carry yet. Give it a recipe instead.",
-                        record.id.0
-                    ));
+                    if verified
+                        .insert(rel.clone(), sha256_hex(&bytes))
+                        .is_some_and(|old| old != sha256_hex(&bytes))
+                    {
+                        return Err(format!("{rel} changed during export; retry"));
+                    }
+                    source_paths.insert(rel);
                 }
-                check_destructible(record.id.0, value, &record.components)?;
                 destructibles = destructibles
                     .checked_add(1)
                     .ok_or("too many destructibles to export")?;

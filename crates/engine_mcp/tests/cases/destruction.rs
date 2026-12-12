@@ -282,8 +282,8 @@ fn destructible_component_and_checks_discover_edit_validate_undo_over_stdio_and_
     c.call("scene_save", revision(7), true);
     let committed = SceneDocument::load_from_path(&path).unwrap();
     let mcp_report = c.call("destruction", json!({"operation":"report",}), true);
-    // Exporting it is covered by
-    // `a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_alike`.
+    // Exporting a cooked-file destructible is covered by
+    // `a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike`.
 
     // Studio makes the same edits through its inspector path and sees the same report.
     let mut studio = StudioState::new_with_sample();
@@ -1356,11 +1356,6 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
     assert_eq!(serde_json::to_value(studio_plan).unwrap(), mcp_plan);
 
     // Refusals change nothing.
-    fs::write(
-        root.path().join("dollhouse.structure.json"),
-        include_str!("../../../../testdata/destruction/dollhouse.structure.json"),
-    )
-    .unwrap();
     let before = tree(root.path());
     // A destructible scene in the plain player would stand unrun.
     let e = export_scene(
@@ -1463,46 +1458,6 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
         .unwrap_err();
         assert!(e.contains("authored_scene_destruction"), "{e}");
     }
-    // A cooked structure file is not carried yet: refused, over MCP and in Studio alike.
-    let mut cooked = doc.clone();
-    let first = *cooked.entities.keys().next().unwrap();
-    cooked.entities.get_mut(&first).unwrap().components.insert(
-        "engine.destructible".to_owned(),
-        json!({"preset":"structural","material":"concrete",
-            "structure":"dollhouse.structure.json","recipe":null}),
-    );
-    let e = preflight_export(
-        root.path(),
-        &cooked,
-        &studio.registry,
-        &studio.prefabs,
-        ExportTarget::Web,
-        Ok(&with),
-    )
-    .unwrap_err();
-    assert!(e.contains("cooked structure file"), "{e}");
-    cooked
-        .save_to_path(&root.path().join("cooked.scene.json"))
-        .unwrap();
-    let mut cmd = command(root.path(), "cooked.scene.json", true);
-    for (k, v) in &env {
-        cmd.env(k, v);
-    }
-    drop(c);
-    let mut c = Client::launch(cmd);
-    let refused = c.call(
-        "scene_export",
-        json!({"target":"web","expected_revision":"0"}),
-        false,
-    );
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("cooked structure file"),
-        "{refused}"
-    );
-    fs::remove_file(root.path().join("cooked.scene.json")).unwrap();
     // Over MCP too, the uncooked destructible is refused before anything is written.
     let mut uncooked = doc.clone();
     uncooked
@@ -1542,6 +1497,242 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
     let mut after = tree(root.path());
     after.retain(|p| !p.ends_with(".lock"));
     let mut expected = before.clone();
+    expected.retain(|p| !p.ends_with(".lock"));
+    assert_eq!(after, expected, "refusals wrote nothing");
+}
+
+#[test]
+fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
+    use engine_scene::destruction::MAX_STRUCTURE_BYTES;
+    use engine_sprite::project::export::{ExportTarget, export_scene, preflight_export};
+    const HOUSE: &str = include_str!("../../../../testdata/destruction/dollhouse.structure.json");
+    const ONE_PILLAR: &str =
+        include_str!("../../../../testdata/destruction/one_pillar.structure.json");
+    let root = tempfile::tempdir().unwrap();
+    let players = tempfile::tempdir().unwrap();
+    let env = stub_players(players.path());
+    let player = |name: &str| env.iter().find(|(k, _)| *k == name).unwrap().1.clone();
+    let with = player("PATINA_WEB_PLAYER_DESTRUCTION");
+    let (mut doc, house, _) = walled_project(root.path());
+    fs::create_dir_all(root.path().join("structures")).unwrap();
+    fs::write(
+        root.path().join("structures/dollhouse.structure.json"),
+        HOUSE,
+    )
+    .unwrap();
+    let cooked = |structure: &str| json!({"preset":"structural","material":"concrete","structure":structure,"recipe":null});
+    doc.entities.get_mut(&house).unwrap().components.insert(
+        "engine.destructible".into(),
+        cooked("structures/dollhouse.structure.json"),
+    );
+    doc.save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let mut c = Client::launch(cmd);
+
+    // The dry run is ready, and the export carries the cooked file byte for byte.
+    let plan = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0","dry_run":true}),
+        true,
+    );
+    assert_eq!(
+        (plan["ready"].as_bool(), &plan["warnings"]),
+        (Some(true), &json!([])),
+        "{plan}"
+    );
+    let mcp = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        true,
+    );
+    let carried = "assets/structures/dollhouse.structure.json";
+    assert_eq!(
+        mcp["files"][carried].as_str(),
+        Some(engine_core::digest::sha256_hex(HOUSE.as_bytes()).as_str()),
+        "{mcp}"
+    );
+    let dir = root.path().join(mcp["directory"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(dir.join(carried)).unwrap(), HOUSE);
+    let scene: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    assert!(
+        scene["manifest"]["files"]["structures/dollhouse.structure.json"].is_string(),
+        "the game's manifest enrolls the structure"
+    );
+
+    // Studio's export of the same scene is the same game.
+    let studio = StudioState::new_with_sample();
+    let receipt = export_scene(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        &with,
+    )
+    .unwrap();
+    assert_eq!(receipt, mcp, "Studio and MCP export the same game");
+    let studio_plan = preflight_export(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        Ok(&with),
+    )
+    .unwrap();
+    let mut mcp_plan = plan.clone();
+    mcp_plan.as_object_mut().unwrap().remove("dry_run");
+    assert_eq!(serde_json::to_value(studio_plan).unwrap(), mcp_plan);
+
+    // Refusals, with the inspector's codes, before anything is written.
+    fs::write(root.path().join("structures/bad.structure.json"), "{}").unwrap();
+    fs::write(
+        root.path().join("structures/one_pillar.structure.json"),
+        ONE_PILLAR,
+    )
+    .unwrap();
+    fs::write(root.path().join("structures/dollhouse.json"), HOUSE).unwrap();
+    fs::File::create(root.path().join("structures/huge.structure.json"))
+        .unwrap()
+        .set_len(MAX_STRUCTURE_BYTES + 1)
+        .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("out.structure.json"), HOUSE).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside.path().join("out.structure.json"),
+            root.path().join("structures/out.structure.json"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("structures/dollhouse.structure.json"),
+            root.path().join("structures/inside.structure.json"),
+        )
+        .unwrap();
+    }
+    let before = tree(root.path());
+    let mut cases = vec![
+        (
+            cooked("structures/missing.structure.json"),
+            "destruction.structure_missing",
+        ),
+        (
+            cooked("structures/bad.structure.json"),
+            "destruction.structure_invalid",
+        ),
+        (
+            cooked("structures/one_pillar.structure.json"),
+            "destruction.overloaded_at_rest",
+        ),
+        (
+            cooked("structures/dollhouse.json"),
+            "destruction.structure_path",
+        ),
+        (
+            cooked("../outside.structure.json"),
+            "destruction.structure_path",
+        ),
+        (
+            cooked("structures/huge.structure.json"),
+            "destruction.structure_too_large",
+        ),
+        (
+            json!({"preset":"structural","material":"concrete",
+                "structure":"structures/dollhouse.structure.json",
+                "recipe":{"shape":"brick_wall","size_m":[4.0,2.0,0.2],"brick_m":[0.4,0.1]}}),
+            "destruction.source_conflict",
+        ),
+    ];
+    if cfg!(unix) {
+        // A link out of the project fails the inspector's check; export reads no links at all.
+        cases.push((
+            cooked("structures/out.structure.json"),
+            "destruction.structure_path",
+        ));
+        cases.push((cooked("structures/inside.structure.json"), "symlinks"));
+    }
+    for (component, want) in cases {
+        let mut scene = doc.clone();
+        scene
+            .entities
+            .get_mut(&house)
+            .unwrap()
+            .components
+            .insert("engine.destructible".into(), component);
+        for e in [
+            export_scene(
+                root.path(),
+                &scene,
+                &studio.registry,
+                &studio.prefabs,
+                ExportTarget::Web,
+                &with,
+            )
+            .unwrap_err(),
+            preflight_export(
+                root.path(),
+                &scene,
+                &studio.registry,
+                &studio.prefabs,
+                ExportTarget::Web,
+                Ok(&with),
+            )
+            .unwrap_err(),
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+    // The plain player would stand it unrun.
+    let e = export_scene(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        &player("PATINA_WEB_PLAYER"),
+    )
+    .unwrap_err();
+    assert!(e.contains("authored_scene_destruction"), "{e}");
+    // Over MCP, a missing file is refused alike, dry run and export.
+    let mut missing = doc.clone();
+    missing.entities.get_mut(&house).unwrap().components.insert(
+        "engine.destructible".into(),
+        cooked("structures/missing.structure.json"),
+    );
+    missing
+        .save_to_path(&root.path().join("missing.scene.json"))
+        .unwrap();
+    let mut cmd = command(root.path(), "missing.scene.json", true);
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    drop(c);
+    let mut c = Client::launch(cmd);
+    for dry_run in [true, false] {
+        let refused = c.call(
+            "scene_export",
+            json!({"target":"web","expected_revision":"0","dry_run":dry_run}),
+            false,
+        );
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("destruction.structure_missing"),
+            "{refused}"
+        );
+    }
+    drop(c);
+    fs::remove_file(root.path().join("missing.scene.json")).unwrap();
+    let mut after = tree(root.path());
+    after.retain(|p| !p.ends_with(".lock"));
+    let mut expected = before;
     expected.retain(|p| !p.ends_with(".lock"));
     assert_eq!(after, expected, "refusals wrote nothing");
 }

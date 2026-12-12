@@ -106,6 +106,12 @@ fn begin(_: &mut World, res: &mut Resources) {
     res.insert(Loading(scene));
 }
 fn load(world: &mut World, res: &mut Resources) {
+    // The cooked structures the game carries load before the scene is instantiated, so its
+    // destructibles still stand before the first fixed tick.
+    #[cfg(feature = "destruction-2d")]
+    if !destruction::structures_loaded(res) {
+        return;
+    }
     let Some(loading) = res.get::<Loading>() else {
         return;
     };
@@ -651,11 +657,13 @@ fn select_actor(world: &mut World, res: &mut Resources) {
 #[cfg(feature = "destruction-2d")]
 mod destruction {
     // The smoke hit and report are native-only, like the rest of the smoke flags.
+    use engine::assets::{AssetLoadState, EnrolledBytes};
     #[cfg(not(target_family = "wasm"))]
     use engine::destruction::StructureId;
     use engine::destruction2d;
     #[cfg(not(target_family = "wasm"))]
     use engine::destruction2d::Destruction2d;
+    use engine::destruction2d::{MAX_STRUCTURE_BYTES, StructureFiles};
     #[cfg(not(target_family = "wasm"))]
     use engine::dynamics::DynamicsWorld;
     use engine::prelude::*;
@@ -672,6 +680,56 @@ mod destruction {
     struct WaitingArt {
         ids: BTreeMap<u64, Entity>,
         frames: u32,
+    }
+
+    /// The cooked structure files the game carries, loading or loaded, by the path the scene
+    /// names.
+    struct Structures(BTreeMap<String, Option<Handle<EnrolledBytes>>>);
+
+    /// Request the cooked structure files the scene's destructibles name, once the scene has
+    /// loaded; `true` once each has loaded or failed (a destructible whose file failed is
+    /// skipped when destruction starts, as `destruction.structure_missing`).
+    pub fn structures_loaded(res: &mut Resources) -> bool {
+        if !res.contains::<Structures>() {
+            let Some(project) = res
+                .get::<super::Loading>()
+                .and_then(|l| res.get::<AssetServer>()?.get(&l.0))
+            else {
+                return false;
+            };
+            let paths: Vec<String> = project
+                .scene
+                .entities
+                .values()
+                .filter_map(|r| r.components.get(COMPONENT)?.get("structure")?.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let manifest = project.manifest.clone();
+            let assets = res.get_mut::<AssetServer>().unwrap();
+            assets.set_manifest(manifest);
+            let limit = usize::try_from(MAX_STRUCTURE_BYTES).unwrap_or(usize::MAX);
+            let mut handles = BTreeMap::new();
+            for path in paths {
+                let handle = match assets.load_enrolled_bytes(&path, limit) {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        log::warn!("Cooked structure {path} does not load: {e}");
+                        None
+                    }
+                };
+                handles.insert(path, handle);
+            }
+            res.insert(Structures(handles));
+        }
+        let (Some(s), Some(assets)) = (res.get::<Structures>(), res.get::<AssetServer>()) else {
+            return false;
+        };
+        // One that failed is reported when destruction skips its destructible.
+        s.0.values().all(|h| {
+            h.as_ref()
+                .is_none_or(|h| !matches!(assets.state(h), AssetLoadState::Loading))
+        })
     }
 
     /// The scene's destructibles, by scene entity ID.
@@ -695,10 +753,23 @@ mod destruction {
 
     /// Stand the scene's destructibles now.
     pub fn start(world: &mut World, res: &mut Resources, ids: BTreeMap<u64, Entity>) {
+        // The bytes move out of the asset server, which then lets them go: only the stood
+        // structure stays in memory.
+        let handles = res.remove::<Structures>().map(|s| s.0).unwrap_or_default();
+        let mut carried: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        if let Some(assets) = res.get_mut::<AssetServer>() {
+            for (path, handle) in handles {
+                let Some(handle) = handle else { continue };
+                if let Some(bytes) = assets.get_mut(&handle) {
+                    carried.insert(path, std::mem::take(&mut bytes.0));
+                }
+                assets.release_when_unused(&handle);
+            }
+        }
         if ids.is_empty() {
             return;
         }
-        match destruction2d::start(world, res, &ids, None) {
+        match destruction2d::start_from(world, res, &ids, StructureFiles::Carried(&carried)) {
             Ok(skipped) => {
                 for k in skipped {
                     log::warn!(
