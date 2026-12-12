@@ -483,6 +483,47 @@ fn centre(def: &StructureDef) -> [f64; 3] {
     }
 }
 
+/// The cooked structure of destructible `id` with settings `d`: cooked from its recipe or
+/// read from its structure file, named by the entity, and checked as the inspector checks it.
+/// Studio's Play and MCP's `debug_session` stand destructibles from this. Refused with the
+/// inspector's error findings when the structure cannot be used.
+pub fn cooked(
+    root: Option<&Path>,
+    id: u64,
+    d: &Destructible,
+) -> Result<StructureDef, Vec<Finding>> {
+    let value = serde_json::to_value(d).map_err(|e| {
+        vec![Finding {
+            severity: Severity::Error,
+            code: "destruction.component_invalid",
+            entity: id.to_string(),
+            path: format!("scene/entities/{id}/components/{COMPONENT}"),
+            expected: "serialisable settings".into(),
+            got: e.to_string(),
+            hint: "Fix the component in the inspector or with component.set.".into(),
+        }]
+    })?;
+    let (report, loaded) = check_full(root, id, &value);
+    let errors: Vec<Finding> = report
+        .findings
+        .into_iter()
+        .filter(|f| f.severity == Severity::Error)
+        .collect();
+    match loaded {
+        Some((_, def)) if errors.is_empty() => Ok(def),
+        _ if errors.is_empty() => Err(vec![Finding {
+            severity: Severity::Error,
+            code: "destruction.not_cooked",
+            entity: id.to_string(),
+            path: component_path(id, "recipe"),
+            expected: "a recipe, or a cooked *.structure.json".into(),
+            got: "none".into(),
+            hint: "Set a recipe (brick_wall or grid), or point structure at a cooked *.structure.json.".into(),
+        }]),
+        _ => Err(errors),
+    }
+}
+
 /// Most hits one preview applies.
 pub const MAX_PREVIEW_HITS: u32 = 64;
 

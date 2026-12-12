@@ -178,6 +178,12 @@ impl StudioComments {
                     intents.push(StudioIntent::Interact { target });
                 }
             }
+            for hit in studio.take_play_hits() {
+                // Queued hits were checked; one that no longer lands is not journaled.
+                if studio.hit_in_play(&hit).is_ok() {
+                    intents.push(hit.intent());
+                }
+            }
             if let Some(w) = &mut play.writer
                 && let Err(e) = replay::record_tick(w, studio, play.tick, movement, &intents)
             {

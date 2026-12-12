@@ -26,6 +26,8 @@ use engine_debug::{
     },
     replay::{self, DIGEST_INTERVAL, JournalWriter, ReplayGame, SessionHeader, canonical_digest},
 };
+use engine_destruction::{StructureId, journal::DamageKind};
+use engine_destruction_2d::runtime::{Destruction2d, DestructionEvents, step_destruction};
 use engine_ecs::physics2d::{
     Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
 };
@@ -33,6 +35,7 @@ use engine_physics_rapier2d::{
     BodyKind, DynamicContact, DynamicsIssues, DynamicsWorld, Joint2d, RigidBody2d,
     Settings as DynamicsSettings, Shape as DynamicsShape, step_dynamics,
 };
+use engine_scene::destruction::Destructible;
 use engine_scene::{
     ComponentRegistry, PrefabRegistry, PreviewSession, SceneDocument, SceneEntityId,
     SceneLayerKind, TILE_CHUNK_SIDE,
@@ -60,12 +63,12 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "debug_session",
-            description: "Control an isolated fixed-tick debugger session (start, freeze, resume, step, step_until, scrub rolling replay, inspect ECS/events, capture annotated frame, stop) without mutating the authored scene. capture returns a deterministic CPU schematic of tiles, colliders and entities (capture_mode cpu_schematic_2d), not GPU-rendered pixels.",
+            description: "Control an isolated fixed-tick debugger session (start, freeze, resume, step, hit a destructible, step_until, scrub rolling replay, inspect ECS/events, capture annotated frame, stop) without mutating the authored scene. capture returns a deterministic CPU schematic of tiles, colliders and entities (capture_mode cpu_schematic_2d), not GPU-rendered pixels.",
             access: Access::Execute,
             input: json!({
                 "type": "object",
                 "properties": {
-                    "op": {"enum": ["start", "freeze", "resume", "step", "step_until", "scrub", "inspect", "capture", "stop"]},
+                    "op": {"enum": ["start", "freeze", "resume", "step", "hit", "step_until", "scrub", "inspect", "capture", "stop"]},
                     "hz": {"type": "integer", "minimum": 1, "maximum": 240},
                     "frozen": {"type": "boolean"},
                     "ticks": {"type": "integer", "minimum": 1, "maximum": MAX_STEP_TICKS},
@@ -75,6 +78,8 @@ pub fn tools() -> Vec<Tool> {
                     "position": vec2,
                     "movement": vec2,
                     "speed": {"type": "number", "minimum": 0, "maximum": 4096},
+                    "kind": {"enum": ["melee", "bullet", "explosive", "impact", "debris"]},
+                    "amount": {"type": "number", "minimum": 0},
                     "log_limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     "condition": {
                         "type": "object",
@@ -124,6 +129,21 @@ struct DebugStepInput {
     entity: Option<u64>,
     movement: [f32; 2],
     speed: f32,
+    /// A hit on a destructible at the start of this tick. Absent from steps without one, so
+    /// journals recorded before hits existed replay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hit: Option<DebugHit>,
+}
+
+/// `debug_session(op="hit")`: `amount` joules of `kind` on destructible `entity`, at world
+/// pixel `position`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DebugHit {
+    entity: u64,
+    kind: DamageKind,
+    amount: f32,
+    position: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +153,7 @@ struct RecordedStep {
 }
 
 struct IsolatedSim {
+    root: Option<PathBuf>,
     doc: SceneDocument,
     registry: ComponentRegistry,
     prefabs: PrefabRegistry,
@@ -149,6 +170,7 @@ impl IsolatedSim {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
         hz: u32,
+        root: Option<&Path>,
     ) -> Result<Self, String> {
         let hz = hz.max(1);
         let mut preview =
@@ -165,8 +187,24 @@ impl IsolatedSim {
             .next()
             .is_some()
             || preview.world().query::<&Joint2d>().iter().next().is_some();
-        if has_dynamics {
-            let sim = DynamicsWorld::new(DynamicsSettings::default())?;
+        let has_destructibles = preview
+            .world()
+            .query::<&Destructible>()
+            .iter()
+            .next()
+            .is_some();
+        if has_dynamics || has_destructibles {
+            let mut sim = DynamicsWorld::new(DynamicsSettings::default())?;
+            if has_destructibles {
+                let ids: BTreeMap<u64, engine_core::Entity> = preview
+                    .map
+                    .scene_to_ecs
+                    .iter()
+                    .map(|(id, e)| (id.0, *e))
+                    .collect();
+                let destruction = Destruction2d::build(preview.world(), &ids, &mut sim, root);
+                preview.app.resources.insert(destruction);
+            }
             preview.app.resources.insert(sim);
         }
         attach_scene_collision_tiles(doc, preview.world_mut());
@@ -176,6 +214,7 @@ impl IsolatedSim {
             &mut preview.app.resources,
         );
         Ok(Self {
+            root: root.map(Path::to_path_buf),
             doc: doc.clone(),
             registry: registry.clone(),
             prefabs: prefabs.clone(),
@@ -185,6 +224,58 @@ impl IsolatedSim {
             events: VecDeque::new(),
             dynamic_contact_reader: EventReader::default(),
         })
+    }
+
+    fn push_destruction_event(&mut self, tick: u64, event: &engine_destruction::JournalEvent) {
+        self.push_event(json!({
+            "tick": tick,
+            "kind": "destruction",
+            "event": serde_json::to_value(event).unwrap_or(Value::Null),
+        }));
+    }
+
+    /// The destruction runtime and the solver it stands in, when destructibles are present.
+    fn destruction(&self) -> Option<(&Destruction2d, &DynamicsWorld)> {
+        let res = &self.preview.app.resources;
+        Some((res.get::<Destruction2d>()?, res.get::<DynamicsWorld>()?))
+    }
+
+    fn destruction_summary(&self) -> Option<Value> {
+        let (d, _) = self.destruction()?;
+        let structures: Vec<Value> = d
+            .summary()
+            .iter()
+            .map(|s| {
+                json!({
+                    "entity": s.structure.0.to_string(),
+                    "intact": s.intact,
+                    "falling": s.falling,
+                    "waiting": s.waiting,
+                    "rubble": s.rubble,
+                })
+            })
+            .collect();
+        let skipped: Vec<Value> = d
+            .skipped()
+            .iter()
+            .map(|k| {
+                json!({
+                    "entity": k.entity.to_string(),
+                    "code": k.code,
+                    "path": k.path,
+                    "message": k.message,
+                    "hint": k.hint,
+                })
+            })
+            .collect();
+        let (d, sim) = self.destruction()?;
+        let (events, _) = d.journal();
+        Some(json!({
+            "digest": format!("{:016x}", d.digest(sim)),
+            "structures": structures,
+            "skipped": skipped,
+            "journal_events": events,
+        }))
     }
 
     fn push_event(&mut self, event: Value) {
@@ -225,6 +316,26 @@ impl IsolatedSim {
         let movement = Vec2::from_array(input.movement);
         if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
             return Err("movement and speed must be finite non-negative numbers".into());
+        }
+        if let Some(hit) = &input.hit {
+            let tick = self.tick.saturating_add(1);
+            let events = self
+                .preview
+                .app
+                .resources
+                .get_mut::<Destruction2d>()
+                .ok_or_else(|| "no destructible stands in this session".to_owned())?
+                .hit(
+                    StructureId(hit.entity),
+                    hit.kind,
+                    hit.amount,
+                    hit.position,
+                    0,
+                )
+                .map_err(|i| format!("{}: {} ({})", i.code, i.got, i.hint))?;
+            for event in events {
+                self.push_destruction_event(tick, &event);
+            }
         }
         self.tick = self.tick.saturating_add(1);
         let target_id = input
@@ -307,6 +418,23 @@ impl IsolatedSim {
                     "second": contact.pair.second,
                 }));
             }
+            step_destruction(&mut self.preview.app.world, &mut self.preview.app.resources);
+            if let Some(out) = self.preview.app.resources.remove::<DestructionEvents>() {
+                for event in &out.events {
+                    self.push_destruction_event(self.tick, event);
+                }
+                if let Some(i) = out.issue {
+                    self.push_event(json!({
+                        "tick": self.tick,
+                        "kind": "destruction_issue",
+                        "code": i.code,
+                        "path": i.path,
+                        "expected": i.expected,
+                        "got": i.got,
+                        "hint": i.hint,
+                    }));
+                }
+            }
         }
         for rig in self.preview.world_mut().query_mut::<&mut Rig2dConfig>() {
             rig.advance_tick();
@@ -357,6 +485,13 @@ impl IsolatedSim {
         }
         if !spline_terrains.is_empty() {
             out.insert("spline_terrains".to_owned(), json!(spline_terrains));
+        }
+        if let Some((d, sim)) = self.destruction() {
+            let (events, _) = d.journal();
+            out.insert(
+                "destruction".to_owned(),
+                json!({"journal": events, "digest": format!("{:016x}", d.digest(sim))}),
+            );
         }
         Value::Object(out)
     }
@@ -578,6 +713,27 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                 }
             }
         }
+        // Destruction bodies, in the colours Studio's gizmos draw.
+        if let Some((d, dynamics)) = sim.destruction() {
+            for body in d.bodies(dynamics) {
+                let color = body.state.debug_colour();
+                let pos = Vec2::from_array(body.position);
+                for b in &body.boxes {
+                    let c = pos + rotate_2d(Vec2::from_array(b.offset), body.rotation);
+                    let h = Vec2::from_array(b.half);
+                    let corners = [
+                        Vec2::new(-h.x, -h.y),
+                        Vec2::new(h.x, -h.y),
+                        Vec2::new(h.x, h.y),
+                        Vec2::new(-h.x, h.y),
+                    ]
+                    .map(|k| c + rotate_2d(k, body.rotation) - focus + half);
+                    for i in 0..4 {
+                        draw_line(&mut img, corners[i], corners[(i + 1) % 4], color);
+                    }
+                }
+            }
+        }
         for &e in sim.preview.map.scene_to_ecs.values() {
             if let Ok(t) = sim.preview.world().get::<&Transform>(e)
                 && let Ok(terrain) = sim.preview.world().get::<&SplineTerrain2dConfig>(e)
@@ -758,7 +914,7 @@ impl ActiveDebugSession {
         hz: u32,
         frozen: bool,
     ) -> Result<Self, String> {
-        let sim = IsolatedSim::new(doc, registry, prefabs, hz)?;
+        let sim = IsolatedSim::new(doc, registry, prefabs, hz, Some(project_root))?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -834,6 +990,7 @@ impl ActiveDebugSession {
             &self.sim.registry,
             &self.sim.prefabs,
             self.sim.hz,
+            self.sim.root.as_deref(),
         )?;
         let limit = usize::try_from(target_tick).map_err(|_| "tick out of range".to_owned())?;
         for step in &self.recorded[..limit] {
@@ -866,6 +1023,8 @@ struct SessionArgs {
     position: Option<[f32; 2]>,
     movement: Option<[f32; 2]>,
     speed: Option<f32>,
+    kind: Option<DamageKind>,
+    amount: Option<f32>,
     log_limit: Option<u32>,
     condition: Option<StepCondition>,
 }
@@ -1005,6 +1164,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 entity,
                 movement: a.movement.unwrap_or([0.0, 0.0]),
                 speed: a.speed.unwrap_or(DEFAULT_SPEED),
+                hit: None,
             };
             let prev_events = active.sim.events.len();
             let mut digest = String::new();
@@ -1033,6 +1193,77 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "state_digest": digest,
                 "entities": active.sim.entity_summary(),
                 "events": new_events,
+            }))
+        }
+        "hit" => {
+            let active = state.active.as_mut().ok_or_else(|| {
+                debug_err(
+                    "no_debug_session",
+                    "No active debug session",
+                    "op",
+                    "Call debug_session with op=\"start\" first.",
+                )
+            })?;
+            let missing = |field: &str| {
+                debug_err(
+                    "invalid_arguments",
+                    format!("hit requires {field}"),
+                    field,
+                    "Send entity (a destructible), position [x, y] px, kind and amount J.",
+                )
+            };
+            let entity = decimal(
+                a.entity.as_deref().ok_or_else(|| missing("entity"))?,
+                "entity",
+            )?;
+            let hit = DebugHit {
+                entity,
+                kind: a.kind.ok_or_else(|| missing("kind"))?,
+                amount: a.amount.ok_or_else(|| missing("amount"))?,
+                position: a.position.ok_or_else(|| missing("position"))?,
+            };
+            let Some((d, _)) = active.sim.destruction() else {
+                return Err(debug_err(
+                    "destruction.none_standing",
+                    "no destructible stands in this debug session",
+                    "entity",
+                    "Add engine.destructible with a recipe to an entity, then start a new session.",
+                ));
+            };
+            d.prepare(StructureId(entity), hit.kind, hit.amount, hit.position, 0)
+                .map_err(|i| {
+                    debug_err(
+                        i.code,
+                        format!("expected {}, got {}", i.expected, i.got),
+                        &i.path,
+                        &i.hint,
+                    )
+                })?;
+            let prev_events = active.sim.events.len();
+            let input = DebugStepInput {
+                entity: None,
+                movement: [0.0, 0.0],
+                speed: DEFAULT_SPEED,
+                hit: Some(hit),
+            };
+            let digest = active.step_one(input).map_err(|e| {
+                debug_err("debug_session_error", e, "hit", "Check the hit arguments.")
+            })?;
+            let new_events: Vec<Value> = active
+                .sim
+                .events
+                .iter()
+                .skip(prev_events)
+                .cloned()
+                .collect();
+            Ok(json!({
+                "session_id": active.session_id,
+                "tick": active.sim.tick,
+                "max_tick": active.recorded.len(),
+                "frozen": active.frozen,
+                "state_digest": digest,
+                "events": new_events,
+                "destruction": active.sim.destruction_summary(),
             }))
         }
         "step_until" => {
@@ -1108,6 +1339,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 entity,
                 movement: a.movement.unwrap_or([0.0, 0.0]),
                 speed: a.speed.unwrap_or(DEFAULT_SPEED),
+                hit: None,
             };
             let mut matched = false;
             let mut ticks_run = 0u64;
@@ -1277,6 +1509,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "entities": active.sim.entity_summary(),
                 "entity_detail": entity_detail,
                 "dynamics_issues": active.sim.dynamics_issues(),
+                "destruction": active.sim.destruction_summary(),
                 "events": events,
                 "scene_revision": scene_revision.to_string(),
             }))
@@ -1740,7 +1973,7 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
                             current_fp
                         ));
                     }
-                    IsolatedSim::new(doc, registry, prefabs, header.fixed_hz)
+                    IsolatedSim::new(doc, registry, prefabs, header.fixed_hz, Some(project_root))
                 },
             );
             let focus = stored

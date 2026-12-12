@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-45.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
+- **Current: destruction Phase 1 (hub #2587), items 42-46.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -519,7 +519,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **rapier2d seam:** `spawn_compound` (dynamic or fixed, up to 256 parts, given masses).
     - **New crate `engine_destruction_2d`:** `SideView2d` stands intact pieces as fixed bodies and swaps each detached island for one compound body within the preset cap; over the cap, islands queue. Sleeping sections become fixed rubble.
     - **Proof:** dollhouse tests, native and wasip1, with a pinned ruin. A sledgehammer through the left column fails the floor's joint and then the roof's, and the left side falls as one section and settles. Mutation-checked.
-    - **Next:** wire it into Studio's Play and MCP `debug_session` (hit command, capture, inspect), then falling-debris damage, rubble as character collision, and rendering. The Rapier 3D gates come after.
+    - Wired into Studio and MCP in item 46.
+46. **Destruction 2D A: one runtime in Studio's Play and MCP's `debug_session` (hub #2587).**
+    - **Runtime:** `engine_destruction_2d::runtime` (feature `ecs`). `Destruction2d` stands every `engine.destructible` with a transform, cooked from its recipe or file; unusable ones are listed with their findings, not fatal. `step_destruction` runs after `step_dynamics` and does nothing without both resources.
+    - **MCP:** `debug_session` op `hit` (entity, position px, kind, amount J) steps one tick with the hit, recorded in the rolling replay, so scrub and pins reproduce it. inspect shows intact/falling/waiting/rubble counts, skipped destructibles and a digest; capture draws destruction bodies; the canonical state carries the destruction digest only when destructibles exist, so older pins are unchanged.
+    - **Studio:** Play builds the same runtime; the destruction panel gains "Hit in Play", queued and landed by the Play recorder as a journaled `hit` intent. Physics gizmos draw the bodies in the shared colours.
+    - **rapier2d seam:** `set_fixed_pair_contacts`: intact pieces and rubble skip contacts with other fixed bodies; moving bodies still land on them. It stopped a flood of contact events from a standing wall, and the runtime tests went from 0.14 s to 0.01 s with no pin changes.
+    - **Proof:**
+      - runtime tests, native and wasip1, pinned;
+      - MCP stdio test: refusals, three blows, fall, capture pixels, settle, scrub, pin verify, an untouched scene;
+      - Studio and MCP give the same destruction digest mid-fall and settled; one tick of drift fails it;
+      - a Studio Play journal with hits replays in a fresh Studio.
+    - **Budget:** tools/list is 32,657 of 32,768 bytes. The next MCP surface needs a decision from Peter.
+    - **Next:** falling-debris damage (pancake), rubble as character collision, rendering, then the Rapier 3D gates.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

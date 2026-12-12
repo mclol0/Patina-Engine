@@ -1,0 +1,338 @@
+//! The side-view destruction runtime that Studio's Play and MCP's `debug_session` both run,
+//! so a hit from either does the same thing and replays the same way.
+//!
+//! [`Destruction2d`] is an ECS resource built from every entity with an
+//! [`engine_scene::destruction::Destructible`] and a transform. Each fixed tick,
+//! [`step_destruction`] runs right after `step_dynamics`. It settles sleeping sections,
+//! analyses within the presets' budgets, fails overloaded joints, and drops loose sections
+//! into the solver.
+use crate::{DrawBody, SideView2d};
+use engine_core::{Entity, Resources, Transform, World};
+use engine_destruction::{
+    Hit, Issue, JournalEvent, PieceId, Structure, StructureId, StructureSet, journal::DamageKind,
+};
+use engine_physics_rapier2d::DynamicsWorld;
+use engine_scene::destruction::{Destructible, Finding, cooked};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+
+/// Journal events [`Destruction2d::recent`] keeps for inspection.
+pub const RECENT_EVENTS: u32 = 64;
+
+/// A destructible that could not be stood, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skipped {
+    pub entity: u64,
+    pub code: &'static str,
+    pub path: String,
+    pub message: String,
+    pub hint: String,
+}
+
+/// One structure's state at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructureSummary {
+    pub structure: StructureId,
+    /// Structural pieces still part of the structure.
+    pub intact: u32,
+    /// Sections falling in the solver.
+    pub falling: u32,
+    /// Loose sections queued behind the cap.
+    pub waiting: u32,
+    /// Sections settled into rubble.
+    pub rubble: u32,
+}
+
+/// Every side-view destructible in one running world.
+pub struct Destruction2d {
+    set: StructureSet,
+    views: BTreeMap<StructureId, SideView2d>,
+    units: u32,
+    tick: u64,
+    journal_len: u64,
+    journal_digest: u64,
+    recent: VecDeque<JournalEvent>,
+    skipped: Vec<Skipped>,
+}
+
+impl Destruction2d {
+    /// Stand every destructible in `world` in `sim`, at its transform. `ids` maps ECS
+    /// entities to their stable scene IDs, which become structure IDs. Destructibles that
+    /// cannot be stood are listed in [`Self::skipped`] instead of failing the session.
+    pub fn build(
+        world: &World,
+        ids: &BTreeMap<u64, Entity>,
+        sim: &mut DynamicsWorld,
+        root: Option<&Path>,
+    ) -> Self {
+        let mut out = Self {
+            set: StructureSet::default(),
+            views: BTreeMap::new(),
+            units: 0,
+            tick: 0,
+            journal_len: 0,
+            journal_digest: FNV_OFFSET,
+            recent: VecDeque::new(),
+            skipped: Vec::new(),
+        };
+        for (&id, &e) in ids {
+            let Ok(d) = world.get::<&Destructible>(e) else {
+                continue;
+            };
+            let Ok(t) = world.get::<&Transform>(e) else {
+                continue;
+            };
+            let origin = [t.position.x, t.position.y];
+            let def = match cooked(root, id, &d) {
+                Ok(def) => def,
+                Err(findings) => {
+                    out.skip_findings(id, &findings);
+                    continue;
+                }
+            };
+            let budgets = d.preset.budgets_2d(false);
+            let built = Structure::new(&def)
+                .map_err(|v| v.into_iter().next())
+                .and_then(|s| {
+                    SideView2d::build(sim, &def, origin, budgets)
+                        .map(|view| (s, view))
+                        .map_err(Some)
+                });
+            match built {
+                Ok((structure, view)) => {
+                    out.units = out.units.max(budgets.analysis_units_per_tick);
+                    out.set.insert(structure);
+                    out.views.insert(def.id, view);
+                }
+                Err(Some(i)) => out.skipped.push(Skipped {
+                    entity: id,
+                    code: i.code,
+                    path: i.path,
+                    message: format!("expected {}, got {}", i.expected, i.got),
+                    hint: i.hint,
+                }),
+                Err(None) => {}
+            }
+        }
+        out
+    }
+
+    fn skip_findings(&mut self, id: u64, findings: &[Finding]) {
+        for f in findings {
+            self.skipped.push(Skipped {
+                entity: id,
+                code: f.code,
+                path: f.path.clone(),
+                message: format!("expected {}, got {}", f.expected, f.got),
+                hint: f.hint.clone(),
+            });
+        }
+    }
+
+    /// Whether any destructible is standing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty()
+    }
+
+    /// Destructibles that could not be stood.
+    #[must_use]
+    pub fn skipped(&self) -> &[Skipped] {
+        &self.skipped
+    }
+
+    /// Fixed ticks stepped.
+    #[must_use]
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Journal events so far, and the FNV-1a digest of their fixed-width encoding.
+    #[must_use]
+    pub fn journal(&self) -> (u64, u64) {
+        (self.journal_len, self.journal_digest)
+    }
+
+    /// The latest [`RECENT_EVENTS`] journal events, oldest first.
+    pub fn recent(&self) -> impl Iterator<Item = &JournalEvent> {
+        self.recent.iter()
+    }
+
+    /// The side view of structure `id`.
+    #[must_use]
+    pub fn view(&self, id: StructureId) -> Option<&SideView2d> {
+        self.views.get(&id)
+    }
+
+    /// Every destruction body in `sim`, by structure, for drawing.
+    #[must_use]
+    pub fn bodies(&self, sim: &DynamicsWorld) -> Vec<DrawBody> {
+        self.views.values().flat_map(|v| v.bodies(sim)).collect()
+    }
+
+    /// Hit destructible `structure` at world pixel `at_px` with `amount` joules of `kind`,
+    /// on the current tick. Studio's Play and MCP's `debug_session` hit through this.
+    pub fn hit(
+        &mut self,
+        structure: StructureId,
+        kind: DamageKind,
+        amount: f32,
+        at_px: [f32; 2],
+        source: u64,
+    ) -> Result<Vec<JournalEvent>, Issue> {
+        let hit = self.prepare(structure, kind, amount, at_px, source)?;
+        let events = self.set.damage(structure, self.tick, &hit)?;
+        self.record(&events);
+        Ok(events)
+    }
+
+    /// The hit [`Self::hit`] would apply, refused the same way, changing nothing: the
+    /// structural piece nearest `at_px` is the one struck.
+    pub fn prepare(
+        &self,
+        structure: StructureId,
+        kind: DamageKind,
+        amount: f32,
+        at_px: [f32; 2],
+        source: u64,
+    ) -> Result<Hit, Issue> {
+        if !(amount.is_finite() && amount >= 0.0 && at_px.iter().all(|c| c.is_finite())) {
+            return Err(Issue {
+                code: "destruction.hit_invalid",
+                path: "hit".into(),
+                expected: "a finite, non-negative amount and a finite position".into(),
+                got: format!("amount {amount}, position {at_px:?}"),
+                hint: "Send finite damage in joules at a world position in pixels.".into(),
+            });
+        }
+        let Some(view) = self.views.get(&structure) else {
+            return Err(Issue {
+                code: "destruction.unknown_structure",
+                path: format!("entity {}", structure.0),
+                expected: "a destructible standing in this session".into(),
+                got: "none".into(),
+                hint: "Hit an entity listed by destruction validate, after the session starts."
+                    .into(),
+            });
+        };
+        let at_m = view.to_metres(at_px);
+        let piece = view.nearest_piece(at_m).unwrap_or(PieceId(0));
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "hit positions are f32 in the journal; within the solver's range this rounds"
+        )]
+        let position = [at_m[0] as f32, at_m[1] as f32, 0.0];
+        Ok(Hit {
+            piece,
+            kind,
+            amount,
+            position,
+            direction: [0.0, 0.0, -1.0],
+            source,
+        })
+    }
+
+    /// Every standing structure: its ID and counts of intact, falling, waiting and rubble
+    /// sections, for inspectors.
+    #[must_use]
+    pub fn summary(&self) -> Vec<StructureSummary> {
+        self.views
+            .iter()
+            .map(|(id, v)| StructureSummary {
+                structure: *id,
+                intact: v.intact(),
+                falling: v.active(),
+                waiting: v.waiting(),
+                rubble: v.rubble(),
+            })
+            .collect()
+    }
+
+    /// One fixed tick, after the solver stepped: settle, analyse, fail, drop.
+    pub fn step(&mut self, sim: &mut DynamicsWorld) -> Result<Vec<JournalEvent>, Issue> {
+        for view in self.views.values_mut() {
+            view.tick(sim)?;
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.set.tick(self.units);
+        let events = self.set.settle(self.tick);
+        for view in self.views.values_mut() {
+            view.apply(sim, &events)?;
+        }
+        self.record(&events);
+        Ok(events)
+    }
+
+    /// A digest of the journal and of every destruction body's pose, for replays.
+    #[must_use]
+    pub fn digest(&self, sim: &DynamicsWorld) -> u64 {
+        let mut h = Fnv(self.journal_digest);
+        h.eat(&self.journal_len.to_le_bytes());
+        for b in self.bodies(sim) {
+            h.eat(b.id.as_bytes());
+            for v in [b.position[0], b.position[1], b.rotation] {
+                h.eat(&v.to_bits().to_le_bytes());
+            }
+        }
+        h.0
+    }
+
+    fn record(&mut self, events: &[JournalEvent]) {
+        for e in events {
+            if let Ok(bytes) = engine_destruction::journal::encode_journal(std::slice::from_ref(e))
+            {
+                let mut h = Fnv(self.journal_digest);
+                h.eat(&bytes);
+                self.journal_digest = h.0;
+            }
+            self.journal_len = self.journal_len.saturating_add(1);
+            if self.recent.len() >= usize::try_from(RECENT_EVENTS).unwrap_or(usize::MAX) {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(e.clone());
+        }
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+struct Fnv(u64);
+impl Fnv {
+    fn eat(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+/// Destruction's journal events from the latest [`step_destruction`], and any issue it hit.
+#[derive(Debug, Default)]
+pub struct DestructionEvents {
+    pub events: Vec<JournalEvent>,
+    pub issue: Option<Issue>,
+}
+
+/// The fixed-tick system: run right after `step_dynamics`. Does nothing without both a
+/// [`DynamicsWorld`] and a [`Destruction2d`] resource, so it costs nothing when unused.
+pub fn step_destruction(_world: &mut World, res: &mut Resources) {
+    if !(res.contains::<DynamicsWorld>() && res.contains::<Destruction2d>()) {
+        return;
+    }
+    let (Some(mut sim), Some(mut d)) =
+        (res.remove::<DynamicsWorld>(), res.remove::<Destruction2d>())
+    else {
+        return;
+    };
+    let out = match d.step(&mut sim) {
+        Ok(events) => DestructionEvents {
+            events,
+            issue: None,
+        },
+        Err(issue) => DestructionEvents {
+            events: Vec::new(),
+            issue: Some(issue),
+        },
+    };
+    res.insert(out);
+    res.insert(d);
+    res.insert(sim);
+}

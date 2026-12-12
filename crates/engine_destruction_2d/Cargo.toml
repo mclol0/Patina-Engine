@@ -9,6 +9,13 @@ description = "Optional side-view destruction on the 2D solver: intact pieces as
 [lints]
 workspace = true
 
+[features]
+# The runtime Studio's Play and MCP's debug_session share: a resource built from scene
+# destructibles and a fixed-tick system that runs after step_dynamics.
+ecs = ["dep:engine_core", "dep:engine_scene", "engine_scene/destruction"]
+
 [dependencies]
 engine_destruction = { workspace = true, features = ["side-view-2d"] }
 engine_physics_rapier2d = { workspace = true, features = ["solver"] }
+engine_core = { workspace = true, optional = true }
+engine_scene = { workspace = true, optional = true }

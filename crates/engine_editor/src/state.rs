@@ -438,6 +438,10 @@ pub struct LivePieRuntime {
     pub dynamics_accum: f32,
     /// Monotonic `60 Hz` step counter for optional dynamic physics in Play mode.
     pub dynamics_tick: u64,
+    /// Hits queued in Play for the next fixed tick, where the Play recorder applies and
+    /// journals them (see [`crate::replay::PlayHit`]).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) pending_hits: Vec<crate::replay::PlayHit>,
     /// Accumulated seconds toward the next `60 Hz` 2D skeletal rig tick.
     pub rig_accum: f32,
     /// Next monotonic interaction sequence number for the `"local"` preview session.
@@ -3607,11 +3611,42 @@ impl StudioState {
                     .iter()
                     .next()
                     .is_some();
-            if has_dynamics
-                && let Ok(sim) = engine_physics_rapier2d::DynamicsWorld::new(
+            let has_destructibles = session
+                .world()
+                .query::<&engine_scene::destruction::Destructible>()
+                .iter()
+                .next()
+                .is_some();
+            if (has_dynamics || has_destructibles)
+                && let Ok(mut sim) = engine_physics_rapier2d::DynamicsWorld::new(
                     engine_physics_rapier2d::Settings::default(),
                 )
             {
+                if has_destructibles {
+                    // The same runtime MCP's debug_session runs: hits and falls match.
+                    let ids: BTreeMap<u64, engine_core::Entity> = session
+                        .map
+                        .scene_to_ecs
+                        .iter()
+                        .map(|(id, e)| (id.0, *e))
+                        .collect();
+                    let destruction = engine_destruction_2d::runtime::Destruction2d::build(
+                        session.world(),
+                        &ids,
+                        &mut sim,
+                        self.files.project_root.as_deref(),
+                    );
+                    for k in destruction.skipped() {
+                        self.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Destructible {} does not stand in Play: {} at {} ({}). {}",
+                                k.entity, k.code, k.path, k.message, k.hint
+                            ),
+                        );
+                    }
+                    session.app.resources.insert(destruction);
+                }
                 session.app.resources.insert(engine_core::Time::new(60.0));
                 session.app.resources.insert(sim);
             }
@@ -3649,6 +3684,8 @@ impl StudioState {
             loopback_frames_exchanged: 0,
             temp_overrides: BTreeMap::new(),
             temp_tweak_count: 0,
+            #[cfg(not(target_family = "wasm"))]
+            pending_hits: Vec::new(),
         });
         self.log(
             LogLevel::Info,
@@ -3845,6 +3882,10 @@ impl StudioState {
             while pie.dynamics_accum + 1e-6 >= DYNAMICS_STEP {
                 pie.dynamics_accum = (pie.dynamics_accum - DYNAMICS_STEP).max(0.0);
                 engine_physics_rapier2d::step_dynamics(
+                    &mut pie.session.app.world,
+                    &mut pie.session.app.resources,
+                );
+                engine_destruction_2d::runtime::step_destruction(
                     &mut pie.session.app.world,
                     &mut pie.session.app.resources,
                 );

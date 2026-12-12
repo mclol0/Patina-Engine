@@ -2,6 +2,7 @@
 use crate::{StudioState, state::extract_xy};
 use egui::{Color32, Pos2, Rect, Stroke, Ui};
 use engine_core::Transform;
+use engine_destruction_2d::PieceState;
 use engine_physics_rapier2d::{BodyKind, Joint2d, RigidBody2d, Shape};
 use engine_scene::SceneEntityId;
 use glam::Vec2;
@@ -49,6 +50,25 @@ pub(crate) struct JointGizmo {
 pub(crate) struct ScenePhysicsGizmos {
     pub bodies: Vec<BodyGizmo>,
     pub joints: Vec<JointGizmo>,
+}
+
+/// Every destruction box in the running Play session, as a closed world-space outline.
+pub(crate) fn destruction_outlines(studio: &StudioState) -> Vec<(PieceState, [Vec2; 5])> {
+    let Some((d, sim)) = studio.play_destruction() else {
+        return Vec::new();
+    };
+    d.bodies(sim)
+        .into_iter()
+        .flat_map(|body| {
+            let centre = Vec2::from_array(body.position);
+            body.boxes.into_iter().map(move |b| {
+                (
+                    body.state,
+                    box_outline(centre, b.offset, b.half, body.rotation),
+                )
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn rotate_2d(v: Vec2, radians: f32) -> Vec2 {
@@ -270,17 +290,25 @@ impl PhysicsGizmos {
         if !self.visible {
             return;
         }
-        let snapshot = collect_scene_physics(studio);
-        if snapshot.bodies.is_empty() && snapshot.joints.is_empty() {
-            return;
-        }
-
         let tile = studio.doc.tile_size.max(1) as f32;
         let painter = ui.painter().with_clip_rect(rect);
         let project = |p: Vec2| -> Pos2 {
             let screen = studio.camera.world_to_screen(p, viewport, tile) / ppp;
             rect.min + egui::vec2(screen.x, screen.y)
         };
+        for (body, outline) in destruction_outlines(studio) {
+            let [r, g, b, _] = body.debug_colour();
+            let pts: Vec<Pos2> = outline.iter().map(|&p| project(p)).collect();
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(1.2, Color32::from_rgb(r, g, b)),
+            ));
+        }
+
+        let snapshot = collect_scene_physics(studio);
+        if snapshot.bodies.is_empty() && snapshot.joints.is_empty() {
+            return;
+        }
 
         for item in &snapshot.bodies {
             let selected = studio.selected_entity == Some(item.entity) && studio.pie.is_none();

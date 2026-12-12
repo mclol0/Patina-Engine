@@ -477,3 +477,246 @@ fn a_recipe_cooks_a_wall_and_a_sledgehammer_preview_makes_a_hole_without_changin
     let none = c.call("destruction", json!({"operation":"validate",}), true);
     assert_eq!(none["destructibles"], 0, "{none}");
 }
+
+/// Pixels of `rgba` in a debug capture.
+fn capture_pixels(cap: &Value, rgba: [u8; 4]) -> usize {
+    use base64::Engine as _;
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(cap["image"]["data"].as_str().unwrap())
+        .unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png_bytes))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    pixels[..info.buffer_size()]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| **px == rgba)
+        .count()
+}
+
+#[test]
+fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let mut doc = SceneDocument::new_template("Yard", 16);
+    let id = doc.allocate_entity_id();
+    let mut components = std::collections::BTreeMap::new();
+    components.insert("engine.transform".to_owned(), json!({"xy": [160.0, 120.0]}));
+    components.insert(
+        "engine.destructible".to_owned(),
+        json!({"preset":"structural","material":"brick","structure":"",
+            "recipe":{"shape":"brick_wall","size_m":[4.0,2.0,0.2],"brick_m":[0.4,0.1]}}),
+    );
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            id,
+            prefab: None,
+            components,
+        },
+    );
+    let other = doc.allocate_entity_id();
+    doc.entities.insert(
+        other,
+        EntityRecord {
+            id: other,
+            prefab: None,
+            components: Default::default(),
+        },
+    );
+    doc.save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let e = id.0.to_string();
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data_root.path());
+    let mut c = Client::launch(cmd);
+    let tools = c.rpc("tools/list", json!({}));
+    let debug = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "debug_session")
+        .unwrap()
+        .clone();
+    let ops = &debug["inputSchema"]["properties"]["op"]["enum"];
+    assert!(ops.as_array().unwrap().iter().any(|o| o == "hit"), "{ops}");
+    assert!(tools.to_string().len() < 32768);
+    let before = c.call("entity_get", json!({"entity":e}), true);
+    let history = c.call("history_list", json!({}), true);
+
+    // Before a session, and with arguments missing or wrong, a hit is refused and explained.
+    let err = c.call("debug_session", json!({"op":"hit"}), false);
+    assert_eq!(err["code"], "no_debug_session", "{err}");
+    c.call("debug_session", json!({"op":"start","hz":60}), true);
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    let wall = &inspect["destruction"]["structures"][0];
+    assert_eq!(wall["entity"], e);
+    assert_eq!(wall["intact"], 210, "{inspect}");
+    assert_eq!(inspect["destruction"]["skipped"], json!([]));
+    let blow = json!({"op":"hit","entity":e,"position":[160.0,88.0],"kind":"melee","amount":400.0});
+    let mut partial = blow.clone();
+    partial.as_object_mut().unwrap().remove("kind");
+    let err = c.call("debug_session", partial, false);
+    assert_eq!(
+        (err["code"].as_str(), err["path"].as_str()),
+        (Some("invalid_arguments"), Some("kind")),
+        "{err}"
+    );
+    let mut stranger = blow.clone();
+    stranger["entity"] = json!(other.0.to_string());
+    let err = c.call("debug_session", stranger, false);
+    assert_eq!(err["code"], "destruction.unknown_structure", "{err}");
+    let mut wild = blow.clone();
+    wild["amount"] = json!(-1.0);
+    let err = c.call("debug_session", wild, false);
+    assert_eq!(err["code"], "destruction.hit_invalid", "{err}");
+    let mut typo = blow.clone();
+    typo["kind"] = json!("hammer");
+    c.call("debug_session", typo, false);
+    assert_eq!(
+        c.call("debug_session", json!({"op":"inspect"}), true)["tick"],
+        0,
+        "refused hits step nothing"
+    );
+
+    // Three sledgehammer blows at the middle of the wall, 1 m up, then let it fall.
+    let mut kinds = Vec::new();
+    for _ in 0..3 {
+        let out = c.call("debug_session", blow.clone(), true);
+        for ev in out["events"].as_array().unwrap() {
+            if ev["kind"] != "destruction" {
+                continue;
+            }
+            kinds.push(ev["event"]["event"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "damage").count(),
+        3,
+        "{kinds:?}"
+    );
+    assert!(kinds.iter().any(|k| k == "bond_broken"), "{kinds:?}");
+    let falling = c.call("debug_session", json!({"op":"step","ticks":5}), true);
+    let detached = falling["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|ev| ev["event"]["event"] == "detached");
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    let mid_fall = inspect["destruction"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wall = &inspect["destruction"]["structures"][0];
+    assert!(
+        detached || wall["falling"].as_u64().unwrap() > 0,
+        "{falling}"
+    );
+    assert!(wall["intact"].as_u64().unwrap() < 210, "{inspect}");
+    let cap = c.call("debug_session", json!({"op":"capture","entity":e}), true);
+    assert!(
+        capture_pixels(&cap, [168, 168, 160, 255]) > 0,
+        "intact bricks drawn"
+    );
+    assert!(
+        capture_pixels(&cap, [250, 120, 40, 255]) + capture_pixels(&cap, [130, 96, 64, 255]) > 0,
+        "loose bricks drawn"
+    );
+    let settled = c.call("debug_session", json!({"op":"step","ticks":600}), true);
+    let digest = settled["state_digest"].as_str().unwrap().to_owned();
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    let wall = &inspect["destruction"]["structures"][0];
+    assert_eq!(
+        (wall["falling"].as_u64(), wall["waiting"].as_u64()),
+        (Some(0), Some(0)),
+        "{inspect}"
+    );
+    assert!(wall["rubble"].as_u64().unwrap() > 0, "{inspect}");
+
+    // Studio's Play runs the same runtime: the same blows on the same ticks of its 60 Hz
+    // solver give the same destruction digest, and its Play journal replays them.
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = doc.clone();
+    studio.files.project_root = Some(root.path().to_owned());
+    let refused = studio
+        .queue_hit_in_play(engine_editor::replay::PlayHit {
+            target: id,
+            kind: engine_destruction::journal::DamageKind::Melee,
+            amount: 400.0,
+            position: [160.0, 88.0],
+        })
+        .unwrap_err();
+    assert_eq!(refused.code, "destruction.not_playing");
+    studio.start_play().unwrap();
+    let hit = engine_editor::replay::PlayHit {
+        target: id,
+        kind: engine_destruction::journal::DamageKind::Melee,
+        amount: 400.0,
+        position: [160.0, 88.0],
+    };
+    let mut stranger = hit.clone();
+    stranger.target = other;
+    assert_eq!(
+        studio.queue_hit_in_play(stranger).unwrap_err().code,
+        "destruction.unknown_structure"
+    );
+    for _ in 0..3 {
+        studio.hit_in_play(&hit).unwrap();
+        studio.step_play(1.0 / 60.0, glam::Vec2::ZERO);
+    }
+    for _ in 0..5 {
+        studio.step_play(1.0 / 60.0, glam::Vec2::ZERO);
+    }
+    let (d, sim) = studio.play_destruction().unwrap();
+    assert_eq!(format!("{:016x}", d.digest(sim)), mid_fall, "mid-fall");
+    for _ in 0..600 {
+        studio.step_play(1.0 / 60.0, glam::Vec2::ZERO);
+    }
+    let (d, sim) = studio.play_destruction().unwrap();
+    assert_eq!(
+        format!("{:016x}", d.digest(sim)),
+        inspect["destruction"]["digest"].as_str().unwrap(),
+        "Studio's Play and MCP's debug_session break the wall the same way"
+    );
+    studio.stop_play();
+
+    // Scrubbing replays the hits from the rolling journal, digest-checked every tick.
+    let back = c.call("debug_session", json!({"op":"scrub","tick":2}), true);
+    assert_ne!(back["state_digest"], digest);
+    let again = c.call("debug_session", json!({"op":"scrub","tick":608}), true);
+    assert_eq!(again["state_digest"], digest);
+
+    // A pin replays the session from disk to the same digest.
+    let pin = c.call(
+        "debug_pins",
+        json!({"op":"create","note":"Wall comes down after three blows","entity":e,"category":"gameplay"}),
+        true,
+    );
+    let pin_id = pin["id"].as_str().unwrap().to_owned();
+    let verified = c.call(
+        "debug_pins",
+        json!({"op":"verify_replay","id":pin_id}),
+        true,
+    );
+    assert_eq!(verified["verified"], true, "{verified}");
+    assert_eq!(verified["state_digest"], digest);
+
+    // None of it touched the authored scene: the debugger's actions are audited, not undoable.
+    c.call("debug_session", json!({"op":"stop"}), true);
+    assert_eq!(c.call("entity_get", json!({"entity":e}), true), before);
+    let after = c.call("history_list", json!({}), true);
+    for key in ["revision", "undo_count", "redo_count"] {
+        assert_eq!(after[key], history[key], "{key}");
+    }
+    assert!(
+        after["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["revision"] == "0")
+    );
+}

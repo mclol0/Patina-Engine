@@ -18,6 +18,8 @@ pub(super) struct Panel {
     kind: DamageKind,
     amount: f32,
     tested: Option<Result<Preview, String>>,
+    /// The latest hit queued in Play.
+    played: Option<Result<String, String>>,
 }
 
 impl Default for Panel {
@@ -28,6 +30,7 @@ impl Default for Panel {
             kind: DamageKind::Melee,
             amount: 400.0,
             tested: None,
+            played: None,
         }
     }
 }
@@ -100,6 +103,32 @@ impl Panel {
             )
             .map_err(|e| format!("{} ({})", e.message, e.code)),
         );
+    }
+
+    /// Queue a hit of the panel's kind and energy at the structure's centre in Play; the
+    /// Play recorder lands and journals it on the next tick, as MCP's `debug_session` hit.
+    pub(super) fn hit_in_play(&mut self, studio: &mut StudioState, id: SceneEntityId) {
+        let centre = match &self.report {
+            Some(Ok(r)) => r.analysis.as_ref().map(|a| a.centre_m),
+            _ => None,
+        };
+        let at = studio.play_destruction().and_then(|(d, _)| {
+            let view = d.view(engine_destruction::StructureId(id.0))?;
+            let c = centre?;
+            view.to_px([c[0], c[1]])
+        });
+        self.played = Some(match at {
+            None => Err("This destructible is not standing in Play.".into()),
+            Some(position) => studio
+                .queue_hit_in_play(crate::replay::PlayHit {
+                    target: id,
+                    kind: self.kind,
+                    amount: self.amount,
+                    position,
+                })
+                .map(|()| "Hit queued for the next tick.".to_owned())
+                .map_err(|i| format!("{} ({})", i.hint, i.code)),
+        });
     }
 
     /// The latest test.
@@ -175,7 +204,29 @@ impl Panel {
                     {
                         self.test(studio, id);
                     }
+                    if studio.pie.is_some()
+                        && ui
+                            .button("Hit in Play")
+                            .on_hover_text(
+                                "Hit the running Play session at the centre. Recorded in the \
+                                 Play journal like MCP's debug_session hit.",
+                            )
+                            .clicked()
+                    {
+                        self.hit_in_play(studio, id);
+                    }
                 });
+                if let Some((d, _)) = studio.play_destruction()
+                    && let Some(s) = d.summary().into_iter().find(|s| s.structure.0 == id.0)
+                {
+                    ui.label(format!(
+                        "In Play: {} pieces standing, {} falling, {} waiting, {} rubble.",
+                        s.intact, s.falling, s.waiting, s.rubble
+                    ));
+                }
+                if let Some(Err(e) | Ok(e)) = &self.played {
+                    ui.label(e);
+                }
                 match &self.tested {
                     None => {}
                     Some(Err(e)) => {

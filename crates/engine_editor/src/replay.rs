@@ -5,6 +5,9 @@ use engine_core::Transform;
 use engine_debug::replay::{
     self, JournalWriter, ReplayGame, ReplayReport, SessionHeader, canonical_digest,
 };
+use engine_destruction::{Issue, JournalEvent, StructureId, journal::DamageKind};
+use engine_destruction_2d::runtime::Destruction2d;
+use engine_physics_rapier2d::DynamicsWorld;
 use engine_scene::SceneEntityId;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -23,6 +26,98 @@ pub enum StudioIntent {
         verb: String,
         arg: String,
     },
+    /// A hit on destructible `target` (see [`PlayHit`]).
+    Hit {
+        target: SceneEntityId,
+        kind: DamageKind,
+        amount: f32,
+        position: [f32; 2],
+    },
+}
+
+/// `amount` joules of `kind` on destructible `target` at world pixel `position`, in Play.
+/// The same hit MCP's `debug_session(op="hit")` sends, through the same runtime.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlayHit {
+    pub target: SceneEntityId,
+    pub kind: DamageKind,
+    pub amount: f32,
+    pub position: [f32; 2],
+}
+
+impl PlayHit {
+    pub(crate) fn intent(&self) -> StudioIntent {
+        StudioIntent::Hit {
+            target: self.target,
+            kind: self.kind,
+            amount: self.amount,
+            position: self.position,
+        }
+    }
+}
+
+impl StudioState {
+    /// The running Play session's destruction runtime and the solver it stands in.
+    pub fn play_destruction(&self) -> Option<(&Destruction2d, &DynamicsWorld)> {
+        let res = &self.pie.as_ref()?.session.app.resources;
+        Some((res.get::<Destruction2d>()?, res.get::<DynamicsWorld>()?))
+    }
+
+    /// Queue `hit` for the next fixed tick of Play, refused now, changing nothing, when it
+    /// could not land: no Play session, no such standing destructible, or bad damage.
+    pub fn queue_hit_in_play(&mut self, hit: PlayHit) -> Result<(), Issue> {
+        let not_running = || Issue {
+            code: "destruction.not_playing",
+            path: "play".into(),
+            expected: "a running Play session with a destructible standing".into(),
+            got: "none".into(),
+            hint: "Press Play first; hits land in Play, not on the authored scene.".into(),
+        };
+        let (d, _) = self.play_destruction().ok_or_else(not_running)?;
+        d.prepare(
+            StructureId(hit.target.0),
+            hit.kind,
+            hit.amount,
+            hit.position,
+            0,
+        )?;
+        self.pie
+            .as_mut()
+            .ok_or_else(not_running)?
+            .pending_hits
+            .push(hit);
+        Ok(())
+    }
+
+    /// Hits queued for this tick, oldest first.
+    pub fn take_play_hits(&mut self) -> Vec<PlayHit> {
+        self.pie
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.pending_hits))
+            .unwrap_or_default()
+    }
+
+    /// Land `hit` now, between fixed ticks.
+    pub fn hit_in_play(&mut self, hit: &PlayHit) -> Result<Vec<JournalEvent>, Issue> {
+        let d = self
+            .pie
+            .as_mut()
+            .and_then(|p| p.session.app.resources.get_mut::<Destruction2d>())
+            .ok_or_else(|| Issue {
+                code: "destruction.not_playing",
+                path: "play".into(),
+                expected: "a running Play session with a destructible standing".into(),
+                got: "none".into(),
+                hint: "Press Play first.".into(),
+            })?;
+        d.hit(
+            StructureId(hit.target.0),
+            hit.kind,
+            hit.amount,
+            hit.position,
+            0,
+        )
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +195,21 @@ impl ReplayGame for StudioState {
                 StudioIntent::Ui { target, verb, arg } => {
                     self.send_ui_action_in_play(target, &verb, &arg);
                 }
+                StudioIntent::Hit {
+                    target,
+                    kind,
+                    amount,
+                    position,
+                } => {
+                    let hit = PlayHit {
+                        target,
+                        kind,
+                        amount,
+                        position,
+                    };
+                    self.hit_in_play(&hit)
+                        .map_err(|i| format!("{}: {} ({})", i.code, i.got, i.hint))?;
+                }
             }
         }
         Ok(())
@@ -130,11 +240,15 @@ impl ReplayGame for StudioState {
             .position
             .to_array()
             .map(f32::to_bits);
-        Ok(
-            json!({"player":player,"entities":entities,"script":pie.script_runtime.checkpoint(),"script_tick":pie.script_tick,
+        let mut state = json!({"player":player,"entities":entities,"script":pie.script_runtime.checkpoint(),"script_tick":pie.script_tick,
             "next_intent":pie.next_intent_seq,"interaction":pie.active_interaction,"dialogue":pie.scripted_dialogue,
-            "patrols":pie.patrol_checkpoint(),"elapsed_bits":pie.elapsed_secs.to_bits(),"fixed_accumulator_bits":pie.fixed_tick_accum.to_bits()}),
-        )
+            "patrols":pie.patrol_checkpoint(),"elapsed_bits":pie.elapsed_secs.to_bits(),"fixed_accumulator_bits":pie.fixed_tick_accum.to_bits()});
+        if let Some((d, sim)) = self.play_destruction() {
+            let (events, _) = d.journal();
+            state["destruction"] =
+                json!({"journal": events, "digest": format!("{:016x}", d.digest(sim))});
+        }
+        Ok(state)
     }
 }
 
@@ -201,6 +315,107 @@ mod tests {
         io::{BufReader, Cursor},
         time::{SystemTime, UNIX_EPOCH},
     };
+    /// The sample project with a brick wall standing at (160, 120).
+    fn walled() -> (StudioState, SceneEntityId) {
+        let mut studio = StudioState::new_with_sample();
+        let id = studio.doc.allocate_entity_id();
+        let mut components = BTreeMap::new();
+        components.insert("engine.transform".to_owned(), json!({"xy": [160.0, 120.0]}));
+        components.insert(
+            "engine.destructible".to_owned(),
+            json!({"preset":"structural","material":"brick","structure":"",
+                "recipe":{"shape":"brick_wall","size_m":[4.0,2.0,0.2],"brick_m":[0.4,0.1]}}),
+        );
+        studio.doc.entities.insert(
+            id,
+            engine_scene::EntityRecord {
+                id,
+                prefab: None,
+                components,
+            },
+        );
+        (studio, id)
+    }
+
+    #[test]
+    fn hits_in_play_are_journaled_and_a_fresh_studio_replays_the_wall_coming_down() {
+        let (mut live, wall) = walled();
+        let folder = std::env::temp_dir().join(format!(
+            "patina-replay-hits-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&folder).unwrap();
+        let header = SessionHeader {
+            schema_version: 1,
+            fixed_hz: 20,
+            session_seed: 0,
+            encounter_seed: 0,
+            starting_unix_secs: 10,
+            starting_area: live.doc.name.clone(),
+            build: BuildProvenanceV1::default(),
+        };
+        let mut writer = start_recording(&folder, &live, header).unwrap();
+        live.start_play().unwrap();
+        let (d, _) = live.play_destruction().unwrap();
+        assert_eq!(d.summary()[0].intact, 210);
+        let blow = PlayHit {
+            target: wall,
+            kind: DamageKind::Melee,
+            amount: 400.0,
+            position: [160.0, 88.0],
+        };
+        let mut wild = blow.clone();
+        wild.amount = f32::NAN;
+        assert_eq!(
+            live.queue_hit_in_play(wild).unwrap_err().code,
+            "destruction.hit_invalid"
+        );
+        assert!(
+            live.take_play_hits().is_empty(),
+            "refused hits are not queued"
+        );
+        for tick in 1..=80 {
+            if (10..13).contains(&tick) {
+                live.queue_hit_in_play(blow.clone()).unwrap();
+            }
+            // What the Play recorder does each tick: step, land the queued hits, journal.
+            let intents: Vec<StudioIntent> =
+                live.take_play_hits().iter().map(PlayHit::intent).collect();
+            let actions: Vec<Value> = intents
+                .iter()
+                .map(|a| serde_json::to_value(a).unwrap())
+                .collect();
+            live.step(tick, &json!({"movement":[0.0, 0.0]}), &actions)
+                .unwrap();
+            record_tick(&mut writer, &live, tick, Vec2::ZERO, &intents).unwrap();
+        }
+        drop(writer);
+        let state = live.canonical_state().unwrap();
+        assert!(
+            state["destruction"]["journal"].as_u64().unwrap() > 3,
+            "{}",
+            state["destruction"]
+        );
+        let (d, _) = live.play_destruction().unwrap();
+        assert!(d.summary()[0].intact < 210);
+        let journal = fs::read_to_string(folder.join("session_journal.jsonl")).unwrap();
+        assert!(journal.contains(r#""action":"hit""#), "hits are journaled");
+        let save = fs::read(folder.join("starting_save_redacted.json")).unwrap();
+        let (restored, _) = replay::verify(
+            Cursor::new(&save),
+            BufReader::new(journal.as_bytes()),
+            80,
+            |header, save| restore(walled().0, header, save, false),
+        )
+        .unwrap();
+        assert_eq!(restored.canonical_state().unwrap(), state);
+        let _ = fs::remove_dir_all(folder);
+    }
+
     #[test]
     fn studio_replays_sparse_inputs_and_intents_and_detects_first_divergence() {
         let mut live = StudioState::new_with_sample();

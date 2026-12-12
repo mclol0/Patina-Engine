@@ -1,6 +1,6 @@
 # Structural destruction (optional)
 
-Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails and drops sections in tests, but it is not yet wired into Play, `debug_session` or rendering. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
+Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails, drops and settles sections in Studio's Play and MCP's `debug_session`, drawn as debug boxes. It has no game renderer or exported-game wiring yet. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
 
 **Section 11, decided** (Matthew approved the recommendations; Peter's ruling, hub #2587):
 1. Rapier 3D behind a Patina-owned rigid-body boundary, for loose pieces only. The support graph stays ours. Rapier 3D is added only after a pinned version, native/WASI/browser determinism and the wasm size pass their gates.
@@ -165,11 +165,27 @@ The Phase 0 corner-pillar house is in the tests.
 - Other tests cover the cap queue (one at a time, in order, never over the cap), a cap of zero, and the refusals.
 - Mutation checks: removing overload failure, the cap or settling fails tests.
 
+**Running it, in Studio and over MCP:** `engine_destruction_2d::runtime` (feature `ecs`) is the one runtime both use.
+- **Standing:** `Destruction2d::build` stands every `engine.destructible` with a transform, at the entity's position. It is cooked from its recipe or read from its structure file. Destructibles that cannot stand are listed with their findings (`skipped`); the session still starts.
+- **Each fixed tick:** `step_destruction` runs after `step_dynamics`. It settles sleeping sections, analyses within budget, fails overloaded joints and drops loose sections. It does nothing without a destructible.
+- **Hits:** `Destruction2d::hit` strikes the structural piece nearest a world pixel position. `prepare` checks the same hit without changing anything.
+  - MCP: `debug_session(op="hit", entity, position, kind, amount)` steps one tick with the hit. It is recorded in the rolling replay, so `scrub` and `debug_pins verify_replay` reproduce it.
+  - Studio: the destruction panel's "Hit in Play" queues the hit. The Play recorder lands it after the tick and journals it as a `hit` intent.
+  - Refusals: `destruction.not_playing`, `destruction.none_standing`, `destruction.unknown_structure`, `destruction.hit_invalid`, and `invalid_arguments` naming a missing field.
+- **Seeing it:**
+  - `debug_session inspect` lists each structure's intact, falling, waiting and rubble counts, skipped destructibles, the journal length and a digest.
+  - `capture` draws every destruction box. Studio's physics gizmos draw the same boxes in the same colours (`PieceState::debug_colour`): intact stone grey, waiting amber, falling orange, rubble brown.
+  - Replay canonical states gain a `destruction` digest only when destructibles exist.
+- **Contacts:** intact pieces and rubble skip contacts with other fixed bodies (`DynamicsWorld::set_fixed_pair_contacts`). A standing wall costs no narrow-phase work; moving bodies still land on it.
+- **Proof:**
+  - `tests/runtime.rs`, native and wasip1, pinned;
+  - the MCP stdio test `a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a_pin`. It also proves Studio's Play gives the same destruction digest mid-fall and settled;
+  - the Studio test `hits_in_play_are_journaled_and_a_fresh_studio_replays_the_wall_coming_down`.
+
 **Not done yet:**
 - falling-debris damage (pancaking onto lower floors, Phase 3 chain reactions);
 - stress cues and sag;
 - rubble as character collision (climbable);
-- the runtime wired into Studio's Play and MCP `debug_session`;
 - rendering, and the save diff for bodies.
 
 ## Command shapes (Studio and MCP)
@@ -183,7 +199,7 @@ Rows marked built exist; the others are planned. They are shared, undoable comma
 | `destruction` `validate` (the issues above, for a structure or a scene), built | read | |
 | `destruction` `report` (supports, load paths, weak points, cost, budget use), built | read | |
 | `destruction` `preview` (hits on a sandbox copy), built | read | Never dirties the scene. |
-| `destruction_damage` (typed damage at a fixed tick) | execute | Journaled; server-validated in multiplayer. |
+| `debug_session` `hit` (typed damage at a fixed tick in an isolated session), built; Studio's "Hit in Play" | execute | Journaled in the rolling replay and Play journal; never dirties the scene. A game-facing `destruction_damage`, server-validated in multiplayer, is planned. |
 | `destruction_reset` (structure back to cooked state) | destructive | Journaled; the inverse restores the diff. |
 
 ## Journal and save diff, model

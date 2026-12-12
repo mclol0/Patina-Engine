@@ -1,0 +1,171 @@
+//! The shared runtime: scene destructibles stand in the solver, a hit through `Destruction2d`
+//! breaks what it reaches, and the fixed-tick system drops and settles what comes loose.
+#![cfg(feature = "ecs")]
+use engine_core::{Resources, Transform, World};
+use engine_destruction::{
+    JournalEvent, MaterialPreset, Preset, Recipe, StructureId, journal::DamageKind,
+};
+use engine_destruction_2d::{
+    PieceState,
+    runtime::{Destruction2d, DestructionEvents, step_destruction},
+};
+use engine_physics_rapier2d::{BodyKind, Collider2d, DynamicsWorld, RigidBody2d, Settings, Shape};
+use engine_scene::destruction::Destructible;
+use std::collections::BTreeMap;
+
+fn wall() -> Destructible {
+    Destructible {
+        preset: Preset::Structural,
+        material: MaterialPreset::Brick,
+        structure: String::new(),
+        recipe: Some(Recipe::BrickWall {
+            size_m: [4.0, 2.0, 0.2],
+            brick_m: [0.4, 0.1],
+        }),
+    }
+}
+
+/// A world with a ground, a wall at (320, 200) as scene entity 5, and an uncooked
+/// destructible as entity 6.
+fn scene() -> (World, BTreeMap<u64, engine_core::Entity>, DynamicsWorld) {
+    let mut world = World::new();
+    let mut ids = BTreeMap::new();
+    ids.insert(5, world.spawn((wall(), Transform::from_xy(320.0, 200.0))));
+    let mut uncooked = wall();
+    uncooked.recipe = None;
+    ids.insert(6, world.spawn((uncooked, Transform::from_xy(0.0, 0.0))));
+    let mut sim = DynamicsWorld::new(Settings::default()).unwrap();
+    let ground = RigidBody2d {
+        id: "ground".into(),
+        kind: BodyKind::Fixed,
+        collider: Collider2d {
+            shape: Shape::Box {
+                half: [400.0, 16.0],
+            },
+            ..Collider2d::default()
+        },
+        ..RigidBody2d::default()
+    };
+    sim.spawn(&ground, [320.0, 216.0], 0.0).unwrap();
+    (world, ids, sim)
+}
+
+fn run(ticks: u32) -> (Destruction2d, DynamicsWorld, Vec<JournalEvent>) {
+    let (mut world, ids, mut sim) = scene();
+    let d = Destruction2d::build(&world, &ids, &mut sim, None);
+    let mut res = Resources::default();
+    res.insert(sim);
+    res.insert(d);
+    let mut journal = Vec::new();
+    for tick in 0..ticks {
+        if tick == 30 || tick == 31 || tick == 32 {
+            // Sledgehammer blows at the wall's middle, 1 m up: pixel (320, 168).
+            let d = res.get_mut::<Destruction2d>().unwrap();
+            journal.extend(
+                d.hit(StructureId(5), DamageKind::Melee, 400.0, [320.0, 168.0], 9)
+                    .unwrap(),
+            );
+        }
+        res.get_mut::<DynamicsWorld>().unwrap().step();
+        step_destruction(&mut world, &mut res);
+        let out = res.remove::<DestructionEvents>().unwrap();
+        assert!(out.issue.is_none(), "{:?}", out.issue);
+        journal.extend(out.events);
+    }
+    (
+        res.remove::<Destruction2d>().unwrap(),
+        res.remove::<DynamicsWorld>().unwrap(),
+        journal,
+    )
+}
+
+#[test]
+fn scene_destructibles_stand_and_unusable_ones_are_listed_not_fatal() {
+    let (world, ids, mut sim) = scene();
+    let d = Destruction2d::build(&world, &ids, &mut sim, None);
+    assert!(!d.is_empty());
+    let view = d.view(StructureId(5)).unwrap();
+    assert_eq!(
+        view.state(engine_destruction::PieceId(1)),
+        Some(PieceState::Intact)
+    );
+    // 210 bricks plus the ground.
+    assert_eq!(sim.ids().count(), 211);
+    assert_eq!(d.skipped().len(), 1);
+    assert_eq!(
+        (d.skipped()[0].entity, d.skipped()[0].code),
+        (6, "destruction.not_cooked")
+    );
+    // The wall is drawn where it stands: its lowest bricks sit on the ground at y = 200.
+    let lowest = d
+        .bodies(&sim)
+        .iter()
+        .map(|b| b.position[1] + b.boxes[0].half[1])
+        .fold(f32::MIN, f32::max);
+    assert!((lowest - 200.0).abs() < 1e-3, "{lowest}");
+}
+
+#[test]
+fn sledgehammer_blows_knock_bricks_out_that_fall_and_settle_as_rubble() {
+    let (d, sim, journal) = run(900);
+    let damage = journal
+        .iter()
+        .filter(|e| matches!(e, JournalEvent::Damage { .. }))
+        .count();
+    assert_eq!(damage, 3);
+    let loose: usize = journal
+        .iter()
+        .map(|e| match e {
+            JournalEvent::Detached { island, .. } => island.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(loose > 0, "{journal:?}");
+    let view = d.view(StructureId(5)).unwrap();
+    assert_eq!((view.active(), view.waiting()), (0, 0));
+    assert!(view.rubble() > 0);
+    // Loose bricks with intact bricks under them settle where they are: the side view's
+    // hammer strikes into the screen, so nothing knocks them out sideways. They are rubble,
+    // no longer part of the wall, and none rose above the wall's top (pixel y 136).
+    for b in d.bodies(&sim) {
+        if b.state == PieceState::Rubble {
+            assert!(
+                b.position[1] > 136.0 && b.position[1] < 200.0,
+                "{} at {:?}",
+                b.id,
+                b.position
+            );
+            assert!(b.rotation.abs() < 0.05, "{} tipped: {}", b.id, b.rotation);
+        }
+    }
+    let (len, _) = d.journal();
+    assert_eq!(len, u64::try_from(journal.len()).unwrap());
+    assert!(d.recent().count() <= 64);
+}
+
+#[test]
+fn hits_on_unknown_destructibles_are_refused_and_the_system_is_free_when_unused() {
+    let (world, ids, mut sim) = scene();
+    let mut d = Destruction2d::build(&world, &ids, &mut sim, None);
+    let e = d
+        .hit(StructureId(6), DamageKind::Melee, 1.0, [0.0, 0.0], 0)
+        .unwrap_err();
+    assert_eq!(e.code, "destruction.unknown_structure");
+    let mut res = Resources::default();
+    res.insert(sim);
+    let mut world = world;
+    step_destruction(&mut world, &mut res);
+    assert!(res.contains::<DynamicsWorld>(), "the solver is left alone");
+    assert!(!res.contains::<DestructionEvents>());
+}
+
+#[test]
+fn the_same_blows_give_the_same_digest_on_every_target() {
+    let (a, sa, ja) = run(600);
+    let (b, sb, jb) = run(600);
+    assert_eq!(ja, jb);
+    assert_eq!(a.digest(&sa), b.digest(&sb));
+    assert_eq!(a.digest(&sa), RUNTIME_DIGEST, "{:#x}", a.digest(&sa));
+}
+/// Pinned from native x86_64; `wasm32-wasip1` must give the same.
+const RUNTIME_DIGEST: u64 = 0x9411_ad0c_fed8_f49b;

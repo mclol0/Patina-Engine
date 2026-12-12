@@ -15,6 +15,8 @@
 //! Everything iterates in ID or journal order, so the same journal gives the same bodies on
 //! every target.
 #![forbid(unsafe_code)]
+#[cfg(feature = "ecs")]
+pub mod runtime;
 use engine_destruction::{
     Budgets, Issue, JournalEvent, PieceId, PieceShape, Role, StructureDef, StructureId,
 };
@@ -39,6 +41,38 @@ pub enum PieceState {
     Rubble,
     /// Loose under a cap of zero (cosmetic presets): no longer collides.
     Gone,
+}
+
+impl PieceState {
+    /// The debug colour Studio's gizmos and MCP's captures both draw: intact pieces stone
+    /// grey, waiting amber, falling orange, rubble brown.
+    #[must_use]
+    pub fn debug_colour(self) -> [u8; 4] {
+        match self {
+            Self::Intact => [168, 168, 160, 255],
+            Self::Waiting => [230, 180, 60, 255],
+            Self::Falling => [250, 120, 40, 255],
+            Self::Rubble | Self::Gone => [130, 96, 64, 255],
+        }
+    }
+}
+
+/// One box of a body, for drawing: half extents and offset from the body, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawBox {
+    pub half: [f32; 2],
+    pub offset: [f32; 2],
+}
+
+/// A body this view spawned, as it is now, for Studio gizmos and MCP captures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawBody {
+    pub id: String,
+    /// Intact, Waiting, Falling or Rubble.
+    pub state: PieceState,
+    pub position: [f32; 2],
+    pub rotation: f32,
+    pub boxes: Vec<DrawBox>,
 }
 
 struct Piece {
@@ -101,6 +135,15 @@ impl SideView2d {
     ) -> Result<Self, Issue> {
         if let Some(first) = def.check().into_iter().next() {
             return Err(first);
+        }
+        if !(def.gravity[0] == 0.0 && def.gravity[2] == 0.0 && def.gravity[1] < 0.0) {
+            return Err(issue(
+                "destruction.not_side_view",
+                "gravity".into(),
+                "gravity along -y, as recipes cook it",
+                format!("{:?}", def.gravity),
+                "A side view stands structures cooked with y up.",
+            ));
         }
         let mut view = Self {
             id: def.id,
@@ -173,6 +216,17 @@ impl SideView2d {
         self.state.get(&piece).copied()
     }
 
+    /// Structural pieces still part of the structure.
+    #[must_use]
+    pub fn intact(&self) -> u32 {
+        let n = self
+            .state
+            .values()
+            .filter(|s| **s == PieceState::Intact)
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
     /// Sections falling now, counted against the cap.
     #[must_use]
     pub fn active(&self) -> u32 {
@@ -197,6 +251,93 @@ impl SideView2d {
             .keys()
             .map(|k| (k.as_str(), BodyKind::Dynamic))
             .chain(self.rubble.keys().map(|k| (k.as_str(), BodyKind::Fixed)))
+    }
+
+    /// `at_px`, a world position in pixels, in this structure's metres (`y` up).
+    #[must_use]
+    pub fn to_metres(&self, at_px: [f32; 2]) -> [f64; 2] {
+        [
+            (f64::from(at_px[0]) - self.origin_px[0]) / self.ppm,
+            -(f64::from(at_px[1]) - self.origin_px[1]) / self.ppm,
+        ]
+    }
+
+    /// `at_m`, in this structure's metres, as a world position in pixels; `None` outside
+    /// the solver's range.
+    #[must_use]
+    pub fn to_px(&self, at_m: [f64; 2]) -> Option<[f32; 2]> {
+        Some([
+            px(self.origin_px[0] + at_m[0] * self.ppm, String::new).ok()?,
+            px(self.origin_px[1] - at_m[1] * self.ppm, String::new).ok()?,
+        ])
+    }
+
+    /// The structural piece whose centre is nearest `at_m`, ties to the lower ID.
+    #[must_use]
+    pub fn nearest_piece(&self, at_m: [f64; 2]) -> Option<PieceId> {
+        self.pieces
+            .iter()
+            .map(|(id, p)| {
+                let d = (p.centre_m[0] - at_m[0]).powi(2) + (p.centre_m[1] - at_m[1]).powi(2);
+                (d, *id)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, id)| id)
+    }
+
+    /// Every body this view has in `world` now, intact pieces first, by ID.
+    #[must_use]
+    pub fn bodies(&self, world: &DynamicsWorld) -> Vec<DrawBody> {
+        let mut out = Vec::new();
+        for (id, state) in &self.state {
+            if !matches!(state, PieceState::Intact | PieceState::Waiting) {
+                continue;
+            }
+            let body = self.piece_body(*id);
+            let (Some(pose), Some(p)) = (world.state(&body), self.pieces.get(id)) else {
+                continue;
+            };
+            let half = [0, 1].map(|a| px(p.half_m[a] * self.ppm, String::new).unwrap_or(0.0));
+            out.push(DrawBody {
+                id: body,
+                state: *state,
+                position: pose.position,
+                rotation: pose.rotation,
+                boxes: vec![DrawBox {
+                    half,
+                    offset: [0.0; 2],
+                }],
+            });
+        }
+        for (sections, state) in [
+            (&self.falling, PieceState::Falling),
+            (&self.rubble, PieceState::Rubble),
+        ] {
+            for (id, (body, _)) in sections {
+                let Some(pose) = world.state(id) else {
+                    continue;
+                };
+                let boxes = body
+                    .parts
+                    .iter()
+                    .filter_map(|part| match &part.collider.shape {
+                        Shape::Box { half } => Some(DrawBox {
+                            half: *half,
+                            offset: part.collider.offset,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                out.push(DrawBody {
+                    id: id.clone(),
+                    state,
+                    position: pose.position,
+                    rotation: pose.rotation,
+                    boxes,
+                });
+            }
+        }
+        out
     }
 
     /// Apply this structure's journal events: each detached island becomes a falling
@@ -269,6 +410,7 @@ impl SideView2d {
             world
                 .spawn_compound(&body, pose.position, pose.rotation)
                 .map_err(|e| solver_refused(&id, e))?;
+            world.set_fixed_pair_contacts(&id, false);
             for p in &pieces {
                 self.state.insert(*p, PieceState::Rubble);
             }
@@ -323,7 +465,10 @@ impl SideView2d {
         ];
         world
             .spawn(&body, position, 0.0)
-            .map_err(|e| solver_refused(&body.id, e))
+            .map_err(|e| solver_refused(&body.id, e))?;
+        // Neighbouring intact pieces touch; only moving bodies need contacts with them.
+        world.set_fixed_pair_contacts(&body.id, false);
+        Ok(())
     }
 
     /// Replace `island`'s fixed bodies with one dynamic section at their centre of mass.
