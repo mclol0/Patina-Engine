@@ -225,6 +225,12 @@ pub const ASSET_TOO_LARGE: &str = "scene.asset_too_large";
 /// export reports it.
 pub const STRUCTURE_UNUSABLE: &str = "scene.structure_unusable";
 
+/// Problem code: a file an entity's component names, or that a material it names names, is in
+/// the project but cannot be opened (for example, no read permission), so export refuses it
+/// before it reads or measures it. `asset_ref` and `asset_kind` are the file's, `material`
+/// names the material when one names it, and the message carries export's reason.
+pub const ASSET_UNREADABLE: &str = "scene.asset_unreadable";
+
 /// Problem code: export refuses the optional loop sidecar (`<sound>.meta.json`) of a sound an
 /// entity's component names: a symlink, not a file, over the import-metadata limit, or
 /// unreadable. A missing sidecar is fine. `asset_ref` is the sidecar, `asset_kind` is

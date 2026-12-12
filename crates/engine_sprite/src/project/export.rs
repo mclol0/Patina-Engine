@@ -977,6 +977,14 @@ pub fn asset_is_file(root: &Path, asset: &str) -> bool {
         .is_ok_and(|root| files::resolve(&root, asset, false).is_ok())
 }
 
+/// Why export cannot open `asset`, a file in the project at `root` export would find
+/// ([`asset_is_file`]), in export's words: every read of a project file opens it first, before it
+/// reads or measures it. `None` when it opens. Opens the file; reads nothing.
+pub fn unreadable(root: &Path, asset: &str) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    files::open(&root, asset).err()
+}
+
 /// A material file's bytes as export reads them: inside the project at `root` (canonical), at
 /// most 64 KiB.
 fn read_material(root: &Path, material: &str) -> Result<Vec<u8>, String> {

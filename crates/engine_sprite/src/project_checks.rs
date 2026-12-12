@@ -13,9 +13,9 @@
 //! until one of the files it read changes, so validating again is cheap.
 use crate::project::export;
 use engine_scene::preview::{
-    ASSET_MISSING, ASSET_TOO_LARGE, MATERIAL_FILE_MISSING, MATERIAL_INVALID, ProblemDiagnostic,
-    ProblemFinding, ProblemSeverity, ProblemSize, SOUND_SIDECAR_UNUSABLE, SceneValidator,
-    ScriptCheck, ValidationProblem, validate_scene,
+    ASSET_MISSING, ASSET_TOO_LARGE, ASSET_UNREADABLE, MATERIAL_FILE_MISSING, MATERIAL_INVALID,
+    ProblemDiagnostic, ProblemFinding, ProblemSeverity, ProblemSize, SOUND_SIDECAR_UNUSABLE,
+    SceneValidator, ScriptCheck, ValidationProblem, validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -402,7 +402,9 @@ pub fn asset_problems(
 /// problem, unless one of the entity's components names the same file and it is reported as
 /// such. A file export would find but refuses as larger than it reads for that kind
 /// ([`export::over_cap`], export's own limits, from the file's metadata) is one
-/// [`ASSET_TOO_LARGE`] problem instead. A sound export would read whose optional sidecar export
+/// [`ASSET_TOO_LARGE`] problem instead. A file export would find but cannot open
+/// ([`export::unreadable`], export's own open and words) is one [`ASSET_UNREADABLE`] problem
+/// first, as export opens a file before it measures it or reads its sidecar. A sound export would read whose optional sidecar export
 /// refuses ([`export::sound_sidecar_refusal`], export's own judgement and words) is one
 /// [`SOUND_SIDECAR_UNUSABLE`] problem; export reads the sidecar only after the sound, so a
 /// missing or oversized sound keeps its own problem alone.
@@ -426,6 +428,10 @@ fn missing_files(
                 continue;
             }
             if export::asset_is_file(root, &path) {
+                if let Some(reason) = export::unreadable(root, &path) {
+                    out.push(unreadable(id, &path, kind, &reason, None));
+                    continue;
+                }
                 if let Some(size) = export::over_cap(root, &path, kind) {
                     out.push(too_large(id, &path, kind, size, None));
                     continue;
@@ -508,6 +514,10 @@ fn missing_files(
             continue;
         }
         if export::asset_is_file(root, &file) {
+            if let Some(reason) = export::unreadable(root, &file) {
+                out.push(unreadable(id, &file, kind, &reason, Some(material)));
+                continue;
+            }
             if let Some(size) = export::over_cap(root, &file, kind) {
                 out.push(too_large(id, &file, kind, size, Some(material)));
             }
@@ -612,6 +622,48 @@ fn structure_file(
         size: None,
         finding: Some(f),
     });
+}
+
+/// One [`ASSET_UNREADABLE`] problem: entity `id`'s `kind` file `path`, named by `material`
+/// when a material names it, cannot be opened, for export's `reason`.
+fn unreadable(
+    id: engine_scene::SceneEntityId,
+    path: &str,
+    kind: &'static str,
+    reason: &str,
+    material: Option<String>,
+) -> ValidationProblem {
+    let what = if kind == export::AUDIO_ASSET {
+        "sound"
+    } else {
+        kind
+    };
+    let (subject, fix) = match &material {
+        Some(m) => (
+            format!("material `{m}` names a {what} `{path}` that"),
+            "fix the material",
+        ),
+        None => (
+            format!("{what} `{path}`"),
+            "choose another in the Inspector",
+        ),
+    };
+    ValidationProblem {
+        severity: ProblemSeverity::Error,
+        message: format!(
+            "Entity #{}'s {subject} cannot be read ({reason}), so export refuses this map. Make the file readable, or {fix}.",
+            id.0
+        ),
+        entity: Some(id),
+        asset_ref: Some(path.to_owned()),
+        code: Some(ASSET_UNREADABLE),
+        diagnostic: None,
+        asset_kind: Some(kind),
+        parameter: None,
+        material,
+        size: None,
+        finding: None,
+    }
 }
 
 /// One [`ASSET_TOO_LARGE`] problem: entity `id`'s `kind` file `path`, named by `material`

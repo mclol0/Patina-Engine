@@ -33,11 +33,16 @@ pub(super) fn resolve(root: &Path, name: &str, may_create: bool) -> Result<PathB
         Err(format!("missing or invalid sprite file: {name}"))
     }
 }
-pub(super) fn read(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, String> {
+/// Opens the project file `name` for reading, as [`read`] does before it reads anything.
+pub(super) fn open(root: &Path, name: &str) -> Result<fs::File, String> {
     let path = resolve(root, name, false)?;
+    fs::File::open(&path).map_err(|e| format!("{name}: {e}"))
+}
+pub(super) fn read(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    fs::File::open(&path)
-        .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
+    open(root, name)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("{name}: {e}"))?;
     if bytes.len() > max {
         return Err(format!("{name} exceeds the {max}-byte sprite import limit"));
