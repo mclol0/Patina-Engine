@@ -14,7 +14,7 @@ use std::path::Path;
 const BROKEN: &str = "object Broken\n  on oops(\nend\n";
 const OTHER: &str = "behaviors/other.pscript";
 
-fn studio(root: &Path) -> StudioState {
+pub(super) fn studio(root: &Path) -> StudioState {
     let mut s = StudioState::new_with_sample();
     s.open_project_directory(root).unwrap();
     s.open_project_file(MAIN);
@@ -22,7 +22,7 @@ fn studio(root: &Path) -> StudioState {
 }
 
 /// Studio's problems as `scene_validate` reports them.
-fn studio_problems(s: &StudioState) -> Vec<Value> {
+pub(super) fn studio_problems(s: &StudioState) -> Vec<Value> {
     s.problems.iter().map(as_json).collect()
 }
 
@@ -40,10 +40,13 @@ fn as_json(p: &ValidationProblem) -> Value {
         out["diagnostic"] =
             json!({"code": d.code, "title": d.title, "line": d.line, "column": d.column});
     }
+    if let Some(kind) = p.asset_kind {
+        out["asset_kind"] = json!(kind);
+    }
     out
 }
 
-fn mcp_problems(c: &mut Client) -> Vec<Value> {
+pub(super) fn mcp_problems(c: &mut Client) -> Vec<Value> {
     c.call("scene_validate", json!({}), true)["problems"]
         .as_array()
         .unwrap()
@@ -70,7 +73,7 @@ fn ps0001() -> Value {
     json!({"code": "PS0001", "title": "Unclosed `object Broken`", "line": 4, "column": 1})
 }
 
-fn export_error(c: &mut Client) -> Option<String> {
+pub(super) fn export_error(c: &mut Client) -> Option<String> {
     let out = c.rpc(
         "tools/call",
         json!({"name":"scene_export","arguments":{"expected_revision":"0","target":"web","dry_run":true}}),
