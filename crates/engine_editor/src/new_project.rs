@@ -1,7 +1,11 @@
 //! Studio's native project folder dialog and shared cold-start creation draft.
 use crate::StudioState;
 use engine_scene::project::{EmptyProject, ProjectDraft, ProjectHistory, check_destination};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::{path::Path, process::Command};
+
+/// What a folder picker returns: the chosen path, `None` if cancelled, or why it failed.
+type PickResult = Result<Option<String>, String>;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -12,9 +16,57 @@ pub(super) struct Panel {
     tile_size: u32,
     draft: ProjectDraft,
     error: Option<String>,
+    /// The folder picker running on its own thread, if one is open.
+    browsing: Option<Receiver<PickResult>>,
 }
 
 impl Panel {
+    /// Run the folder `pick`er on a background thread: the desktop dialogs are separate
+    /// programs that block until the user closes them, which on the UI thread would freeze
+    /// Studio for as long as the dialog is open.
+    fn start_browse(&mut self, pick: impl FnOnce() -> PickResult + Send + 'static) {
+        if self.browsing.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name("patina-folder-picker".into())
+            .spawn(move || {
+                let _ = tx.send(pick());
+            }) {
+            Ok(_) => self.browsing = Some(rx),
+            Err(e) => {
+                self.error = Some(format!(
+                    "Enter the directory path here. The folder picker could not start: {e}"
+                ));
+            }
+        }
+    }
+
+    /// Apply a finished folder picker's result. Returns whether one is still open.
+    fn poll_browse(&mut self) -> bool {
+        let Some(rx) = &self.browsing else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => {
+                Err("The folder picker stopped without an answer. Enter the path here.".into())
+            }
+        };
+        self.browsing = None;
+        match result {
+            Ok(Some(path)) => {
+                self.directory = path;
+                self.error = None;
+            }
+            Ok(None) => {}
+            Err(e) => self.error = Some(e),
+        }
+        false
+    }
+
     pub(super) fn begin(&mut self, create: bool) {
         *self = Self {
             open: true,
@@ -27,6 +79,10 @@ impl Panel {
     pub(super) fn show(&mut self, ctx: &egui::Context, studio: &mut StudioState) {
         if !self.open {
             return;
+        }
+        if self.poll_browse() {
+            // Look again shortly: Studio otherwise sleeps until the next input event.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let mut opened = true;
         let title = if self.create {
@@ -45,15 +101,13 @@ impl Panel {
                 });
                 ui.horizontal(|ui| {
                     ui.text_edit_singleline(&mut self.directory);
-                    if ui.button("Browse…").clicked() {
-                        match choose_directory() {
-                            Ok(Some(path)) => {
-                                self.directory = path;
-                                self.error = None;
-                            }
-                            Ok(None) => {}
-                            Err(e) => self.error = Some(e),
-                        }
+                    let browsing = self.browsing.is_some();
+                    let label = if browsing { "Choosing…" } else { "Browse…" };
+                    if ui
+                        .add_enabled(!browsing, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.start_browse(choose_directory);
                     }
                 });
                 let root = Path::new(self.directory.trim());
@@ -145,7 +199,7 @@ impl StudioState {
     }
 }
 
-fn choose_directory() -> Result<Option<String>, String> {
+fn choose_directory() -> PickResult {
     #[cfg(target_os = "linux")]
     let dialogs: &[(&str, &[&str])] = &[
         (
@@ -198,4 +252,41 @@ fn choose_directory() -> Result<Option<String>, String> {
         }
     }
     Err("Enter the directory path here. The desktop folder picker is unavailable.".into())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_picker_runs_off_the_ui_thread() {
+        let mut panel = Panel::default();
+        panel.begin(false);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        // A picker that stays open until the test closes it, like a real dialog.
+        panel.start_browse(move || {
+            let _ = wait.recv();
+            Ok(Some("/projects/meadow".into()))
+        });
+        // Returned at once; the dialog is still open and the panel knows it.
+        assert!(panel.poll_browse());
+        assert_eq!(panel.directory, "");
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while panel.poll_browse() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "picker result never arrived"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(panel.directory, "/projects/meadow");
+        assert!(panel.error.is_none());
+        // A picker that fails reports why.
+        panel.start_browse(|| Err("no dialog".into()));
+        while panel.poll_browse() {
+            std::thread::yield_now();
+        }
+        assert_eq!(panel.error.as_deref(), Some("no dialog"));
+    }
 }
