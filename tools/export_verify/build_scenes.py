@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -14,13 +14,51 @@ lit:     the starter meadow with a player spawn at (64, 96), a collider-only fen
 material: the starter meadow with a player spawn at (64, 96), a plain signpost at (0, 96) and
          one at (160, 96) bound to testdata's ink material dyed teal
          (tools/export_verify/material.mjs).
+wall:    the starter meadow and a destructible 4 m brick wall (scene entity 1) standing at (160, 120)
+         in its own 128 x 64 brick-and-mortar art, on a 40 m rock slab (entity 2, its top at
+         y = 120) that the rubble settles on; it exports with the destruction player
+         (tools/export_verify/wall.mjs).
 meadowbrook: the bundled template, exported unchanged (tools/export_verify/meadowbrook.mjs).
 """
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
+
+BRICK = (178, 74, 52)
+MORTAR = (214, 204, 180)
+ROCK = (92, 88, 84)
+
+
+def write_png(path, rows):
+    """Write RGB `rows` (lists of (r, g, b)) as an opaque RGBA PNG."""
+    raw = b"".join(b"\0" + b"".join(bytes((*px, 255)) for px in row) for row in rows)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    header = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 6, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw))
+                + chunk(b"IEND", b""))
+
+
+def wall_art():
+    """128 x 64: the wall's 0.4 m x 0.1 m running-bond bricks at 32 px per metre, a pixel of
+    mortar on each brick's right and top."""
+    rows = []
+    for y in range(64):
+        course, in_course = (63 - y) // 3.2, (63 - y) % 3.2
+        row = []
+        for x in range(128):
+            offset = 6.4 if int(course) % 2 else 0.0
+            in_brick = (x + offset) % 12.8
+            row.append(MORTAR if in_brick >= 11.8 or in_course >= 2.2 else BRICK)
+        rows.append(row)
+    return rows
 
 mcp, work, kind, target = sys.argv[1:5]
 root = os.path.join(work, kind)
@@ -80,6 +118,29 @@ elif kind == "material":
                "prefab": "prop.signpost", "components": {"engine.material2d": {
                    "material": "materials/ink.material.json",
                    "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}}}}]
+elif kind == "wall":
+    os.makedirs(os.path.join(root, "art"), exist_ok=True)
+    write_png(os.path.join(root, "art/wall.png"), wall_art())
+    with open(os.path.join(root, "art/wall.sprite.json"), "w") as f:
+        json.dump({"version": 1, "id": "wall", "name": "Wall", "pivot": [64, 64],
+                   "sources": [{"id": "wall", "path": "art/wall.png"}], "layout": {"kind": "images"}}, f)
+    write_png(os.path.join(root, "art/slab.png"), [[ROCK] * 1280 for _ in range(16)])
+    with open(os.path.join(root, "art/slab.sprite.json"), "w") as f:
+        json.dump({"version": 1, "id": "slab", "name": "Slab", "pivot": [640, 16],
+                   "sources": [{"id": "slab", "path": "art/slab.png"}], "layout": {"kind": "images"}}, f)
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [{"op": "entity.spawn", "position": [160.0, 120.0], "name": "Wall", "components": {
+        "engine.destructible": {"preset": "structural", "material": "brick", "structure": "",
+                                "recipe": {"shape": "brick_wall", "size_m": [4.0, 2.0, 0.2],
+                                           "brick_m": [0.4, 0.1]}},
+        "engine.sprite_source": {"source": "art/wall.sprite.json", "sheet": "merged",
+                                 "clip": "default"}}},
+              {"op": "entity.spawn", "position": [160.0, 136.0], "name": "Slab", "components": {
+                  "engine.destructible": {"preset": "structural", "material": "rock", "structure": "",
+                                          "recipe": {"shape": "grid", "size_m": [40.0, 0.5, 0.2],
+                                                     "cells": [40, 1, 1]}},
+                  "engine.sprite_source": {"source": "art/slab.sprite.json", "sheet": "merged",
+                                           "clip": "default"}}}]
 else:
     edits += [paint("Ground", x, y, 3 if y == 6 else 1) for y in range(-2, 14) for x in range(-2, 24)]
     edits += [paint("Collision", 8, y, 8) for y in range(-2, 14)]

@@ -32,6 +32,8 @@ jobs:
             verify: tools/audio_verify/quarry.mjs
           - example: authored_scene
             verify: tools/aseprite_verify/authored.mjs
+          - example: authored_scene_destruction
+            verify: tools/export_verify/wall.mjs
           - example: aseprite_desk
             verify: tools/aseprite_verify/desk.mjs
           - example: polyglot_menu
@@ -106,6 +108,16 @@ jobs:
           sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev
           cargo build --locked -p engine_mcp --bin patina-mcp
           python3 tools/distribution/authored_smoke.py target/debug/patina-mcp target/authored-project testdata/aseprite > target/authored-export-path.txt
+      - name: Export the destructible wall, and break it natively
+        if: matrix.example == 'authored_scene_destruction'
+        run: |
+          sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev
+          cargo build --locked -p engine_mcp --bin patina-mcp
+          cargo build --locked -p engine --example authored_scene_destruction --features "scene aseprite-native sprite-import input tilemap animator script text materials destruction-2d"
+          PATINA_WEB_PLAYER_DESTRUCTION=target/web-dist/authored_scene_destruction python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/wall-web wall web > target/wall-export-path.txt
+          native=$(PATINA_NATIVE_PLAYER_DESTRUCTION=target/debug/examples/authored_scene_destruction python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/wall-linux wall linux)
+          "$native/wall" --smoke-ticks 600 --smoke-hit 1,100,90,explosive,60000 | tee target/wall-native.txt
+          grep -q "destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70" target/wall-native.txt
       - name: Verify primary WebGPU presentation and input
         id: webgpu
         env:

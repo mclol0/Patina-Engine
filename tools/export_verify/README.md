@@ -23,6 +23,11 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
 - `material` / `material.mjs`: the export carries `materials/ink.material.json` and its shader;
   the plain signpost matches the starter art texel for texel, and the one bound to the ink
   material is dyed teal by its shader.
+- `wall` / `wall.mjs`: a destructible brick wall on a rock slab exports with the destruction
+  player (`web-build --example authored_scene_destruction`, `PATINA_WEB_PLAYER_DESTRUCTION`);
+  the wall and slab stand drawn from their own art. Natively (`PATINA_NATIVE_PLAYER_DESTRUCTION`),
+  `--smoke-ticks 600 --smoke-hit 1,100,90,explosive,60000` breaks it and prints
+  `destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70`.
 - `meadowbrook` / `meadowbrook.mjs`: the bundled template exported unchanged; the player walks
   to Rowan, the talk hint shows, **E** runs `behaviors/guide.pscript`, and the greeting shows
   in the dialogue banner.
