@@ -106,8 +106,19 @@ pub struct SdfGlyphQuad2d {
     pub layer: Layer2d,
     /// Painter/Y-sort coordinate.
     pub sort_y: f32,
+    /// Optional render-target pixel scissor rectangle `[x, y, width, height]` (`None` = full viewport).
+    pub clip_rect_px: Option<[u32; 4]>,
     /// Deterministic tie-breaker ID.
     pub stable_id: u64,
+}
+
+impl SdfGlyphQuad2d {
+    /// Assigns an optional hardware scissor clip rectangle `[x, y, width, height]` in target pixels.
+    #[must_use]
+    pub const fn with_clip_rect(mut self, clip_rect_px: Option<[u32; 4]>) -> Self {
+        self.clip_rect_px = clip_rect_px;
+        self
+    }
 }
 
 /// GPU per-instance SDF glyph payload (`96` bytes, `VertexStepMode::Instance`).
@@ -671,6 +682,7 @@ impl SdfFont2d {
                     softness: style.softness,
                     layer: style.layer,
                     sort_y: style.sort_y,
+                    clip_rect_px: None,
                     stable_id: stable_id_base.saturating_add(u64::from(emitted)),
                 });
                 emitted = emitted.saturating_add(1);

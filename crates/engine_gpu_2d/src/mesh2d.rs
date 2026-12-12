@@ -54,6 +54,8 @@ pub struct Mesh2d {
     pub layer: Layer2d,
     /// Painter sort Y coordinate within `layer`.
     pub sort_y: f32,
+    /// Optional render-target pixel scissor rectangle `[x, y, width, height]` (`None` = full viewport).
+    pub clip_rect_px: Option<[u32; 4]>,
     /// Deterministic tie-breaker ID.
     pub stable_id: u64,
 }
@@ -67,6 +69,7 @@ impl Default for Mesh2d {
             blend: BlendMode::AlphaBlend,
             layer: Layer2d::ACTORS,
             sort_y: 0.0,
+            clip_rect_px: None,
             stable_id: 0,
         }
     }
@@ -118,6 +121,7 @@ impl Mesh2d {
             blend: BlendMode::AlphaBlend,
             layer,
             sort_y: center[1],
+            clip_rect_px: None,
             stable_id: 0,
         }
     }
@@ -149,6 +153,7 @@ impl Mesh2d {
             blend: BlendMode::AlphaBlend,
             layer,
             sort_y,
+            clip_rect_px: None,
             stable_id: 0,
         }
     }
@@ -201,8 +206,16 @@ impl Mesh2d {
             blend: BlendMode::AlphaBlend,
             layer,
             sort_y: center_px[1],
+            clip_rect_px: None,
             stable_id: 0,
         }
+    }
+
+    /// Assigns an optional hardware scissor clip rectangle `[x, y, width, height]` in target pixels.
+    #[must_use]
+    pub const fn with_clip_rect(mut self, clip_rect_px: Option<[u32; 4]>) -> Self {
+        self.clip_rect_px = clip_rect_px;
+        self
     }
 
     /// Number of complete triangles in this mesh.
@@ -377,6 +390,7 @@ impl RibbonTrail2d {
             blend: self.blend,
             layer: self.layer,
             sort_y: self.sort_y,
+            clip_rect_px: None,
             stable_id: self.stable_id,
         }
     }
@@ -511,6 +525,7 @@ impl LightningArc2d {
             blend: BlendMode::Additive,
             layer: self.layer,
             sort_y: self.sort_y,
+            clip_rect_px: None,
             stable_id: self.stable_id,
         }
     }

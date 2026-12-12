@@ -188,6 +188,71 @@ impl Palette2d {
     }
 }
 
+/// Intersects two pixel-space scissor rectangles `[x, y, w, h]`.
+///
+/// Returns `[x, y, 0, 0]` when the rectangles do not overlap.
+#[must_use]
+pub fn intersect_clip_rect_2d(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let ax1 = a[0].saturating_add(a[2]);
+    let ay1 = a[1].saturating_add(a[3]);
+    let bx1 = b[0].saturating_add(b[2]);
+    let by1 = b[1].saturating_add(b[3]);
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = ax1.min(bx1);
+    let y1 = ay1.min(by1);
+    if x1 <= x0 || y1 <= y0 {
+        [x0, y0, 0, 0]
+    } else {
+        [x0, y0, x1 - x0, y1 - y0]
+    }
+}
+
+/// Nested hardware scissor-clipping stack for scrollable UI panels, chat windows, and minimaps.
+///
+/// Pushing a child rectangle automatically intersects it with the active parent clip rectangle so
+/// nested containers never escape their parent viewport bounds.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClipStack2d {
+    stack: Vec<[u32; 4]>,
+}
+
+impl ClipStack2d {
+    /// Creates an empty (unclipped) scissor stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { stack: Vec::new() }
+    }
+
+    /// Pushes a new clip rectangle `[x, y, width, height]` intersected with any active parent clip,
+    /// returning the resulting active scissor rectangle.
+    pub fn push_rect(&mut self, rect_px: [u32; 4]) -> [u32; 4] {
+        let effective = match self.stack.last().copied() {
+            Some(parent) => intersect_clip_rect_2d(parent, rect_px),
+            None => rect_px,
+        };
+        self.stack.push(effective);
+        effective
+    }
+
+    /// Pops the most recent clip rectangle, restoring the parent clip (or unclipped if empty).
+    pub fn pop(&mut self) -> Option<[u32; 4]> {
+        self.stack.pop()
+    }
+
+    /// Returns the currently active clip rectangle (`None` when unclipped).
+    #[must_use]
+    pub fn current(&self) -> Option<[u32; 4]> {
+        self.stack.last().copied()
+    }
+
+    /// Returns `true` when the active clip intersection has zero width or zero height.
+    #[must_use]
+    pub fn is_empty_clip(&self) -> bool {
+        self.stack.last().is_some_and(|r| r[2] == 0 || r[3] == 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +300,28 @@ mod tests {
             ],
         );
         assert_eq!(remapped, blue_px);
+    }
+
+    #[test]
+    fn clip_stack_intersects_nested_rects_handles_disjoint_and_pops_cleanly() {
+        let mut stack = ClipStack2d::new();
+        assert_eq!(stack.current(), None);
+        assert!(!stack.is_empty_clip());
+
+        assert_eq!(stack.push_rect([10, 20, 80, 50]), [10, 20, 80, 50]);
+        assert_eq!(stack.push_rect([50, 30, 100, 60]), [50, 30, 40, 40]);
+        assert!(!stack.is_empty_clip());
+
+        // Disjoint nested panel collapses cleanly to zero width/height without underflow.
+        let empty = stack.push_rect([120, 0, 20, 20]);
+        assert_eq!(empty[2], 0);
+        assert!(stack.is_empty_clip());
+
+        stack.pop();
+        assert_eq!(stack.current(), Some([50, 30, 40, 40]));
+        stack.pop();
+        assert_eq!(stack.current(), Some([10, 20, 80, 50]));
+        stack.pop();
+        assert_eq!(stack.current(), None);
     }
 }

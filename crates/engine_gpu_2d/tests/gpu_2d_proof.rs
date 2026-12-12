@@ -3678,3 +3678,288 @@ fn live_2d_skinned_mesh_fabrik_ik_flip_swap_cage_and_lighting() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
+    use engine_gpu_2d::{
+        ClipStack2d, Mesh2d, SdfFont2d, SdfTextStyle2d, VectorShape2d,
+    };
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [10, 14, 24, 255],
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let emerald_tex = renderer
+        .register_rgba8_texture(&mut gpu, "clip_emerald", 2, 2, &make_solid([32, 224, 96, 255]))
+        .unwrap();
+    let magenta_tex = renderer
+        .register_rgba8_texture(&mut gpu, "clip_magenta", 2, 2, &make_solid([255, 24, 220, 255]))
+        .unwrap();
+    let cyan_tex = renderer
+        .register_rgba8_texture(&mut gpu, "clip_cyan", 2, 2, &make_solid([36, 228, 248, 255]))
+        .unwrap();
+    let font = SdfFont2d::upload_builtin(&mut renderer, &mut gpu).unwrap();
+
+    // 1. World-pass sprite clipped to a left minimap portal [8, 12, 48, 56].
+    let world_portal = [8u32, 12, 48, 56];
+    let mut world_sprite = Sprite2d::new(emerald_tex, [0.0, 0.0], [72.0, 90.0])
+        .with_clip_rect(Some(world_portal));
+    world_sprite.layer = Layer2d::ACTORS;
+    world_sprite.sort_y = 20.0;
+    world_sprite.stable_id = 1;
+
+    // 2. Nested ClipStack2d UI scroll panel on the right half:
+    let mut clip_stack = ClipStack2d::new();
+    let outer_ui_clip = clip_stack.push_rect([76, 10, 74, 70]);
+
+    // Oversized royal-blue SDF rounded card extending past all 4 sides of outer_ui_clip.
+    let mut ui_card = VectorShape2d::rounded_rect(
+        [66.0, 2.0],
+        [94.0, 86.0],
+        4.0,
+        [0.14, 0.28, 0.72, 1.0],
+    )
+    .with_clip_rect(clip_stack.current());
+    ui_card.layer = Layer2d::UI;
+    ui_card.sort_y = 10.0;
+    ui_card.stable_id = 2;
+
+    // Oversized bright white SDF text running past the right edge (x = 150) of outer_ui_clip!
+    let mut glyphs = Vec::new();
+    let text_style = SdfTextStyle2d {
+        font_size_px: 14.0,
+        fill_rgba: [1.0, 1.0, 1.0, 1.0],
+        outline_rgba: [0.0, 0.0, 0.0, 0.0],
+        outline_width_sdf: 0.0,
+        shadow_rgba: [0.0, 0.0, 0.0, 0.0],
+        layer: Layer2d::UI,
+        sort_y: 20.0,
+        ..SdfTextStyle2d::default()
+    };
+    font.emit_text("CLIPPING_OVERFLOW", [80.0, 18.0], &text_style, 100, &mut glyphs);
+    for g in &mut glyphs {
+        g.clip_rect_px = clip_stack.current();
+    }
+
+    // Push nested inner child clip [90, 42, 44, 28] (intersected cleanly with outer [76, 10, 74, 70])!
+    let inner_child_clip = clip_stack.push_rect([90, 42, 100, 28]);
+    assert_eq!(inner_child_clip, [90, 42, 60, 28]); // clamped right edge at 76+74 = 150!
+    // Narrow further to [90, 42, 44, 28] so both left AND right margins stay visible inside the blue card!
+    let inner_child_clip = clip_stack.push_rect([90, 42, 44, 28]);
+    assert_eq!(inner_child_clip, [90, 42, 44, 28]);
+
+    // Oversized golden Mesh2d covering [70, 32]..[156, 84], clipped strictly to inner_child_clip!
+    let mut inner_gold_mesh = Mesh2d::solid_polygon(
+        &[[70.0, 32.0], [156.0, 32.0], [156.0, 84.0], [70.0, 84.0]],
+        [0.98, 0.80, 0.12, 1.0],
+        Layer2d::UI,
+    )
+    .with_clip_rect(clip_stack.current());
+    inner_gold_mesh.sort_y = 30.0;
+    inner_gold_mesh.stable_id = 3;
+
+    // 3. Out-of-bounds & zero-area disjoint clips must safely cull sentinel magenta sprites without panicking!
+    let mut oob_sentinel = Sprite2d::new(magenta_tex, [0.0, 0.0], [160.0, 90.0])
+        .with_clip_rect(Some([200, 10, 20, 20]));
+    oob_sentinel.layer = Layer2d::UI;
+    oob_sentinel.sort_y = 40.0;
+    oob_sentinel.stable_id = 4;
+
+    let disjoint = clip_stack.push_rect([0, 0, 10, 10]); // disjoint from [90, 42, 44, 28] -> w=0!
+    assert_eq!(disjoint[2], 0);
+    let mut empty_sentinel = Sprite2d::new(magenta_tex, [0.0, 0.0], [160.0, 90.0])
+        .with_clip_rect(clip_stack.current());
+    empty_sentinel.layer = Layer2d::UI;
+    empty_sentinel.sort_y = 41.0;
+    empty_sentinel.stable_id = 5;
+
+    // Pop everything back to unclipped (None) and draw an unclipped cyan badge at [60, 76, 10, 10]!
+    clip_stack.pop();
+    clip_stack.pop();
+    clip_stack.pop();
+    clip_stack.pop();
+    assert_eq!(clip_stack.current(), None);
+    let mut unclipped_badge = Sprite2d::new(cyan_tex, [60.0, 76.0], [10.0, 10.0])
+        .with_clip_rect(clip_stack.current());
+    unclipped_badge.layer = Layer2d::UI;
+    unclipped_badge.sort_y = 50.0;
+    unclipped_badge.stable_id = 6;
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let lit = Lighting2dSettings {
+        ambient_rgb: [0.9, 0.9, 0.9],
+        lights: Vec::new(),
+        occluders: Vec::new(),
+    };
+    let sprites = [world_sprite, oob_sentinel, empty_sentinel, unclipped_badge];
+    let shapes = [ui_card];
+    let meshes = [inner_gold_mesh];
+
+    let (tex, stats) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &shapes,
+            &glyphs,
+            &meshes,
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    assert!(
+        stats.scissor_changes >= 4,
+        "expected >=4 hardware scissor transitions across world + nested UI passes, got {}",
+        stats.scissor_changes
+    );
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * W + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let in_rect = |r: [u32; 4], x: u32, y: u32| -> bool {
+        x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+    };
+
+    let mut portal_inside_green = 0u32;
+    let mut portal_leaked_green = 0u32;
+    let mut outer_blue_inside = 0u32;
+    let mut outer_leaked_blue = 0u32;
+    let mut text_inside_white = 0u32;
+    let mut text_leaked_white = 0u32;
+    let mut inner_gold_inside = 0u32;
+    let mut inner_gold_leaked = 0u32;
+    let mut magenta_leaked = 0u32;
+    let mut unclipped_cyan = 0u32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let p = px(&rgba, x, y);
+            let is_green = p[1] > 140 && p[1] > p[0].saturating_add(80) && p[1] > p[2].saturating_add(60);
+            let is_gold = p[0] > 200 && p[1] > 150 && p[2] < 70;
+            let is_white = p[0] > 200 && p[1] > 200 && p[2] > 200;
+            let is_blue_card = p[2] > 130 && p[0] < 65 && p[1] < 110;
+            let is_magenta = p[0] > 200 && p[2] > 170 && p[1] < 70;
+            let is_cyan = p[1] > 180 && p[2] > 200 && p[0] < 70;
+
+            if is_green {
+                if in_rect(world_portal, x, y) {
+                    portal_inside_green += 1;
+                } else {
+                    portal_leaked_green += 1;
+                }
+            }
+            if is_blue_card {
+                if in_rect(outer_ui_clip, x, y) {
+                    outer_blue_inside += 1;
+                } else {
+                    outer_leaked_blue += 1;
+                }
+            }
+            if is_white {
+                if in_rect(outer_ui_clip, x, y) {
+                    text_inside_white += 1;
+                } else {
+                    text_leaked_white += 1;
+                }
+            }
+            if is_gold {
+                if in_rect(inner_child_clip, x, y) {
+                    inner_gold_inside += 1;
+                } else {
+                    inner_gold_leaked += 1;
+                }
+            }
+            if is_magenta {
+                magenta_leaked += 1;
+            }
+            if is_cyan && in_rect([60, 76, 10, 10], x, y) {
+                unclipped_cyan += 1;
+            }
+        }
+    }
+
+    assert_eq!(portal_inside_green, 48 * 56, "world portal must fill exact 48x56 scissor box");
+    assert_eq!(portal_leaked_green, 0, "world portal must leak zero pixels outside scissor box");
+    assert!(outer_blue_inside >= 2000, "outer clipped SDF card must fill panel ({outer_blue_inside})");
+    assert_eq!(outer_leaked_blue, 0, "outer clipped SDF card must leak zero pixels outside panel");
+    assert!(text_inside_white >= 120, "clipped SDF text must render crisply inside panel ({text_inside_white})");
+    assert_eq!(text_leaked_white, 0, "clipped SDF text must leak zero overflow pixels past x=150");
+    assert_eq!(inner_gold_inside, 44 * 28, "nested inner Mesh2d must fill exact 44x28 child clip box");
+    assert_eq!(inner_gold_leaked, 0, "nested inner Mesh2d must leak zero pixels outside child clip");
+    assert_eq!(magenta_leaked, 0, "out-of-bounds and disjoint zero-area clips must draw zero pixels");
+    assert_eq!(unclipped_cyan, 10 * 10, "popping ClipStack2d to None must restore full-viewport rendering");
+
+    // 4. Live viewport resize roundtrip keeps hardware scissor clipping bit-identical!
+    renderer.resize(&mut gpu, 128, 72).unwrap();
+    renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &Camera2d {
+                center: [64.0, 36.0],
+                viewport_px: [128, 72],
+                snap_to_texels: true,
+            },
+            &sprites,
+            &shapes,
+            &glyphs,
+            &meshes,
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (tex_after, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &shapes,
+            &glyphs,
+            &meshes,
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    let rgba_after = gpu.readback_rgba8(tex_after).unwrap();
+    assert_eq!(rgba, rgba_after, "hardware scissor clipping must roundtrip resize bit-identically");
+
+    eprintln!(
+        "[gpu_2d_proof] scissor_clip_2d_ok: backend={:?} changes={} portal={portal_inside_green} outer_blue={outer_blue_inside} text={text_inside_white} inner_gold={inner_gold_inside} cyan={unclipped_cyan} leaks=0 resize_exact=true",
+        gpu.capabilities().backend,
+        stats.scissor_changes,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

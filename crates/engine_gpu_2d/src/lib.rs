@@ -111,5 +111,8 @@ pub use ttf_msdf::{
     TtfEdge2d, TtfError, TtfFont2d, TtfGlyphInput2d, TtfGlyphOutline2d, bake_ttf_msdf_atlas,
     encode_minimal_ttf, parse_ttf,
 };
-pub use ui::{IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8};
+pub use ui::{
+    ClipStack2d, IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8,
+    intersect_clip_rect_2d,
+};
 pub use water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};

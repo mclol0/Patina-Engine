@@ -75,6 +75,8 @@ pub struct VectorShape2d {
     pub blend: BlendMode,
     /// Painter/Y-sort coordinate matching [`Sprite2d::sort_y`].
     pub sort_y: f32,
+    /// Optional render-target pixel scissor rectangle `[x, y, width, height]` (`None` = full viewport).
+    pub clip_rect_px: Option<[u32; 4]>,
     /// Deterministic tie-breaker ID.
     pub stable_id: u64,
 }
@@ -106,6 +108,7 @@ impl VectorShape2d {
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
             sort_y: pos_px[1] + size_px[1],
+            clip_rect_px: None,
             stable_id: 0,
         }
     }
@@ -130,6 +133,7 @@ impl VectorShape2d {
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
             sort_y: center_px[1] + r,
+            clip_rect_px: None,
             stable_id: 0,
         }
     }
@@ -160,6 +164,7 @@ impl VectorShape2d {
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
             sort_y: center_px[1] + outer,
+            clip_rect_px: None,
             stable_id: 0,
         }
     }
@@ -194,8 +199,16 @@ impl VectorShape2d {
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
             sort_y: a_px[1].max(b_px[1]) + radius,
+            clip_rect_px: None,
             stable_id: 0,
         }
+    }
+
+    /// Assigns an optional hardware scissor clip rectangle `[x, y, width, height]` in target pixels.
+    #[must_use]
+    pub const fn with_clip_rect(mut self, clip_rect_px: Option<[u32; 4]>) -> Self {
+        self.clip_rect_px = clip_rect_px;
+        self
     }
 
     /// Attaches a crisp anti-aliased border stroke centered on the shape boundary.

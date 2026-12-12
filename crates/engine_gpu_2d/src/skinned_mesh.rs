@@ -435,6 +435,7 @@ impl SkinnedMesh2d {
             blend: self.blend,
             layer: self.layer,
             sort_y: sort_y + self.sort_y_offset,
+            clip_rect_px: None,
             stable_id: self.stable_id,
         }
     }

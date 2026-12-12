@@ -1829,6 +1829,7 @@ impl MsdfFont2d {
                         softness: style.softness,
                         layer: style.layer,
                         sort_y: style.sort_y,
+                        clip_rect_px: None,
                         stable_id: stable_id_base.saturating_add(u64::from(emitted)),
                     });
                     emitted = emitted.saturating_add(1);

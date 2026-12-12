@@ -197,6 +197,8 @@ pub struct Sprite2d {
     pub flip_y: bool,
     /// Per-sprite GPU material effects (hit-flash, pixel-art outline, burn dissolve, desaturate).
     pub fx: SpriteFx2d,
+    /// Optional render-target pixel scissor rectangle `[x, y, width, height]` (`None` = full viewport).
+    pub clip_rect_px: Option<[u32; 4]>,
     /// Stable deterministic tie-breaker ID.
     pub stable_id: u64,
 }
@@ -219,6 +221,7 @@ impl Sprite2d {
             flip_x: false,
             flip_y: false,
             fx: SpriteFx2d::default(),
+            clip_rect_px: None,
             stable_id: 0,
         }
     }
@@ -234,6 +237,13 @@ impl Sprite2d {
     #[must_use]
     pub const fn with_fx(mut self, fx: SpriteFx2d) -> Self {
         self.fx = fx;
+        self
+    }
+
+    /// Assigns an optional hardware scissor clip rectangle `[x, y, width, height]` in target pixels.
+    #[must_use]
+    pub const fn with_clip_rect(mut self, clip_rect_px: Option<[u32; 4]>) -> Self {
+        self.clip_rect_px = clip_rect_px;
         self
     }
 }
@@ -316,6 +326,8 @@ pub struct FrameStats2d {
     pub mesh_count: u32,
     /// Total 2D mesh triangles submitted this frame.
     pub mesh_triangle_count: u32,
+    /// Number of hardware scissor-rectangle transitions issued across world & UI passes (`0` when unclipped).
+    pub scissor_changes: u32,
     /// Active texture-table physical lowering.
     pub table_mode: ResourceTableMode,
     /// Whether the removable 2D lighting feature executed this frame.
@@ -3455,26 +3467,58 @@ impl Renderer2d {
             Sprite {
                 blend: BlendMode,
                 bind_group: BindGroupHandle,
+                scissor: [u32; 4],
                 start: u32,
                 end: u32,
             },
             Shape {
                 blend: BlendMode,
+                scissor: [u32; 4],
                 start: u32,
                 end: u32,
             },
             SdfGlyph {
                 bind_group: BindGroupHandle,
+                scissor: [u32; 4],
                 start: u32,
                 end: u32,
             },
             Mesh {
                 blend: BlendMode,
                 bind_group: BindGroupHandle,
+                scissor: [u32; 4],
                 index_start: u32,
                 index_end: u32,
             },
         }
+        impl DrawOp {
+            const fn scissor(&self) -> [u32; 4] {
+                match *self {
+                    Self::Sprite { scissor, .. }
+                    | Self::Shape { scissor, .. }
+                    | Self::SdfGlyph { scissor, .. }
+                    | Self::Mesh { scissor, .. } => scissor,
+                }
+            }
+        }
+        let target_w = self.config.width;
+        let target_h = self.config.height;
+        let full_scissor = [0u32, 0u32, target_w, target_h];
+        let clamp_scissor = |clip: Option<[u32; 4]>| -> Option<[u32; 4]> {
+            let Some([x, y, w, h]) = clip else {
+                return Some(full_scissor);
+            };
+            if x >= target_w || y >= target_h || w == 0 || h == 0 {
+                return None;
+            }
+            let cw = w.min(target_w.saturating_sub(x));
+            let ch = h.min(target_h.saturating_sub(y));
+            if cw == 0 || ch == 0 {
+                None
+            } else {
+                Some([x, y, cw, ch])
+            }
+        };
 
         self.table.begin_frame(gpu)?;
         self.instance_ring.begin_frame();
@@ -3558,7 +3602,7 @@ impl Renderer2d {
 
         let mut instances = Vec::with_capacity(sprites.len());
         let mut normal_instances: Vec<SpriteInstanceGpu> = Vec::new();
-        let mut normal_batches: Vec<(BindGroupHandle, u32, u32)> = Vec::new();
+        let mut normal_batches: Vec<(BindGroupHandle, [u32; 4], u32, u32)> = Vec::new();
         let mut shape_instances = Vec::with_capacity(shapes.len());
         let mut glyph_instances = Vec::with_capacity(sdf_glyphs.len());
         let mut mesh_vertices: Vec<Vertex2d> = Vec::new();
@@ -3573,6 +3617,9 @@ impl Renderer2d {
         for (_, _, item) in &keyed {
             match item {
                 DrawItem::Sprite(sprite) => {
+                    let Some(scissor) = clamp_scissor(sprite.clip_rect_px) else {
+                        continue;
+                    };
                     let resolved = self.table.resolve_or_error(sprite.texture);
                     let idx = u32::try_from(instances.len()).map_err(|_| {
                         GpuError::ArithmeticOverflow {
@@ -3650,10 +3697,11 @@ impl Renderer2d {
                         });
                         if let Some(last) = normal_batches.last_mut()
                             && last.0 == norm_res.bind_group
+                            && last.1 == scissor
                         {
-                            last.2 += 1;
+                            last.3 += 1;
                         } else {
-                            normal_batches.push((norm_res.bind_group, nidx, nidx + 1));
+                            normal_batches.push((norm_res.bind_group, scissor, nidx, nidx + 1));
                         }
                     }
                     let target_ops = if is_ui_unlit {
@@ -3664,17 +3712,20 @@ impl Renderer2d {
                     if let Some(DrawOp::Sprite {
                         blend,
                         bind_group,
+                        scissor: prev_scissor,
                         end,
                         ..
                     }) = target_ops.last_mut()
                         && *blend == sprite.blend
                         && *bind_group == resolved.bind_group
+                        && *prev_scissor == scissor
                     {
                         *end += 1;
                     } else {
                         target_ops.push(DrawOp::Sprite {
                             blend: sprite.blend,
                             bind_group: resolved.bind_group,
+                            scissor,
                             start: idx,
                             end: idx + 1,
                         });
@@ -3682,6 +3733,9 @@ impl Renderer2d {
                     }
                 }
                 DrawItem::Shape(shape) => {
+                    let Some(scissor) = clamp_scissor(shape.clip_rect_px) else {
+                        continue;
+                    };
                     let idx = u32::try_from(shape_instances.len()).map_err(|_| {
                         GpuError::ArithmeticOverflow {
                             context: "Renderer2d::shape_instance_index",
@@ -3698,13 +3752,20 @@ impl Renderer2d {
                     } else {
                         &mut world_ops
                     };
-                    if let Some(DrawOp::Shape { blend, end, .. }) = target_ops.last_mut()
+                    if let Some(DrawOp::Shape {
+                        blend,
+                        scissor: prev_scissor,
+                        end,
+                        ..
+                    }) = target_ops.last_mut()
                         && *blend == shape_blend
+                        && *prev_scissor == scissor
                     {
                         *end += 1;
                     } else {
                         target_ops.push(DrawOp::Shape {
                             blend: shape_blend,
+                            scissor,
                             start: idx,
                             end: idx + 1,
                         });
@@ -3712,6 +3773,9 @@ impl Renderer2d {
                     }
                 }
                 DrawItem::SdfGlyph(glyph) => {
+                    let Some(scissor) = clamp_scissor(glyph.clip_rect_px) else {
+                        continue;
+                    };
                     let font_idx = usize::try_from(glyph.font.index()).unwrap_or(usize::MAX);
                     let Some(&(_, font_bg)) = self.sdf_font_atlases.get(font_idx) else {
                         continue;
@@ -3728,14 +3792,19 @@ impl Renderer2d {
                         &mut world_ops
                     };
                     if let Some(DrawOp::SdfGlyph {
-                        bind_group, end, ..
+                        bind_group,
+                        scissor: prev_scissor,
+                        end,
+                        ..
                     }) = target_ops.last_mut()
                         && *bind_group == font_bg
+                        && *prev_scissor == scissor
                     {
                         *end += 1;
                     } else {
                         target_ops.push(DrawOp::SdfGlyph {
                             bind_group: font_bg,
+                            scissor,
                             start: idx,
                             end: idx + 1,
                         });
@@ -3743,6 +3812,9 @@ impl Renderer2d {
                     }
                 }
                 DrawItem::Mesh(mesh) => {
+                    let Some(scissor) = clamp_scissor(mesh.clip_rect_px) else {
+                        continue;
+                    };
                     let Some(mres) = self.mesh2d.as_mut() else {
                         continue;
                     };
@@ -3784,11 +3856,13 @@ impl Renderer2d {
                     if let Some(DrawOp::Mesh {
                         blend,
                         bind_group,
+                        scissor: prev_scissor,
                         index_end,
                         ..
                     }) = target_ops.last_mut()
                         && *blend == mesh_blend
                         && *bind_group == mesh_bg
+                        && *prev_scissor == scissor
                         && *index_end == idx_start
                     {
                         *index_end = idx_end;
@@ -3796,6 +3870,7 @@ impl Renderer2d {
                         target_ops.push(DrawOp::Mesh {
                             blend: mesh_blend,
                             bind_group: mesh_bg,
+                            scissor,
                             index_start: idx_start,
                             index_end: idx_end,
                         });
@@ -3927,6 +4002,21 @@ impl Renderer2d {
             .as_ref()
             .map(|m| (m.vtx_buf, m.idx_buf, m.pipe_alpha, m.pipe_additive));
 
+        let count_scissor_changes = |ops: &[DrawOp]| -> u32 {
+            let mut cur = full_scissor;
+            let mut changes = 0u32;
+            for op in ops {
+                let s = op.scissor();
+                if s != cur {
+                    cur = s;
+                    changes = changes.saturating_add(1);
+                }
+            }
+            changes
+        };
+        let scissor_changes =
+            count_scissor_changes(&world_ops).saturating_add(count_scissor_changes(&ui_ops));
+
         let emit_ops = |pass: &mut engine_gpu::RenderPassEncoder<'_>,
                         ops: &[DrawOp]|
          -> Result<(), GpuError> {
@@ -3936,13 +4026,20 @@ impl Renderer2d {
             pass.set_bind_group(0, camera_bg)?;
             pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
             let mut bound_kind: u8 = 0; // 1 = sprite, 2 = sdf shape, 3 = sdf text glyph, 4 = mesh2d
+            let mut current_scissor = full_scissor;
             for op in ops {
+                let s = op.scissor();
+                if s != current_scissor {
+                    pass.set_scissor_rect(s[0], s[1], s[2], s[3]);
+                    current_scissor = s;
+                }
                 match *op {
                     DrawOp::Sprite {
                         blend,
                         bind_group,
                         start,
                         end,
+                        ..
                     } => {
                         if let Some(slice) = instance_slice {
                             if bound_kind == 4 {
@@ -3967,7 +4064,9 @@ impl Renderer2d {
                             pass.draw_indexed(0..6, 0, start..end);
                         }
                     }
-                    DrawOp::Shape { blend, start, end } => {
+                    DrawOp::Shape {
+                        blend, start, end, ..
+                    } => {
                         if let Some(slice) = shape_slice {
                             if bound_kind == 4 {
                                 pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
@@ -3994,6 +4093,7 @@ impl Renderer2d {
                         bind_group,
                         start,
                         end,
+                        ..
                     } => {
                         if let Some(slice) = glyph_slice {
                             if bound_kind == 4 {
@@ -4018,6 +4118,7 @@ impl Renderer2d {
                         bind_group,
                         index_start,
                         index_end,
+                        ..
                     } => {
                         if let Some((vtx_buf, idx_buf, m_alpha, m_add)) = mesh_draw_handles {
                             if bound_kind != 4 {
@@ -4079,7 +4180,12 @@ impl Renderer2d {
                         Some(n_slice.size_bytes),
                     )?;
                     pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
-                    for &(bg, start, end) in &normal_batches {
+                    let mut cur_norm_scissor = full_scissor;
+                    for &(bg, s, start, end) in &normal_batches {
+                        if s != cur_norm_scissor {
+                            pass.set_scissor_rect(s[0], s[1], s[2], s[3]);
+                            cur_norm_scissor = s;
+                        }
                         pass.set_bind_group(1, bg)?;
                         pass.draw_indexed(0..6, 0, start..end);
                     }
@@ -4341,6 +4447,7 @@ impl Renderer2d {
                 distortion_count,
                 mesh_count,
                 mesh_triangle_count,
+                scissor_changes,
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
