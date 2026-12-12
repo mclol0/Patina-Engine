@@ -308,6 +308,15 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     - Security & isolation (bit-identical native & WASI): **`11/11` honest bots converged** (zero
       starvation), **`239` hostile anomalies caught**, **`1,238` flood packets rate-limited**,
       baseline & anomaly caps strictly held.
+- **3-hour two-namespace netem soak (`tools/net_verify/netem_soak.sh`, 2026-12-11, Homebase x86_64):**
+  12 QUIC + 4 WebSocket bots against `patina-net-server` (`fps` preset), cycling clean,
+  broadband, wifi, mobile, bad and a 15 s outage, 10 minutes each:
+  - Server tick **p50/p95/p99 = 118/259/369 µs**, 0 anomalies, journal replay verified.
+  - QUIC state delay p99: clean 169 ms, broadband 406 ms, wifi 333 ms, mobile 783 ms, bad 3.7 s.
+  - WebSocket bots never dropped; after an outage the server still sends the backlog (p99 13.6 s).
+  - **Known problem:** QUIC bots took from about 2 minutes to over 20 minutes to rejoin after
+    an outage, while reconnects closed about once a second and the server's rate-limited count
+    rose. Under investigation.
 - **Multiplayer replay evidence, desync bisection, & integrity seam (`run_replay_evidence_check`):**
   - 30-tick 2-player privacy-redacted version 2 `NetReplayJournal` with embedded per-tick
     telemetry: `10,013 B` JSON bundle, bit-identical SHA-256 `bundle_digest`
