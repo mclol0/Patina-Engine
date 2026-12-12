@@ -6,7 +6,7 @@
 //! - Isolated `PreviewSession` Play-In-Editor simulation (`F5` / `Esc`) with player walk & NPC patrol.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
 use engine_core::{Entity, Transform};
@@ -477,7 +477,7 @@ impl LivePieRuntime {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 impl LivePieRuntime {
     pub(crate) fn patrol_checkpoint(&self) -> BTreeMap<u64, [u32; 3]> {
         self.npc_patrols
@@ -772,7 +772,7 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
 /// Editor-owned state of one open map while a different map occupies the viewport.
 struct MapTabState {
     doc: SceneDocument,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     scene_path: PathBuf,
     undo: UndoStack,
     camera: ViewportCamera,
@@ -789,7 +789,7 @@ struct MapTabState {
 }
 
 impl MapTabState {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn new(doc: SceneDocument, scene_path: PathBuf) -> Self {
         Self {
             scene_path,
@@ -823,7 +823,7 @@ impl MapTabState {
     fn swap_with_active(&mut self, active: &mut StudioState) {
         use std::mem::swap;
         swap(&mut self.doc, &mut active.doc);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         swap(&mut self.scene_path, &mut active.scene_path);
         swap(&mut self.undo, &mut active.undo);
         swap(&mut self.camera, &mut active.camera);
@@ -898,13 +898,13 @@ pub struct StudioState {
     /// Request restoring keyboard focus to the pre-Play widget on the frame after `Stop`.
     pub restore_focus_after_stop: bool,
     /// Target file path on desktop (`scenes/meadowbrook_sample.scene.json`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub scene_path: PathBuf,
     /// Accumulated dirty seconds toward the 60s crash-recovery autosave.
     pub autosave_timer_secs: f32,
     /// Seconds since unsaved script, prefab and loop drafts were last written to their
     /// recovery files.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub draft_autosave_timer_secs: f32,
     /// Optional modal dialog (closing via `cancel_modal` preserves `doc` & `undo`).
     pub modal: Option<StudioModal>,
@@ -940,7 +940,7 @@ pub struct StudioState {
     pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
     pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
     /// Cached import checks for the scene's imported sprites and tilemaps (Problems list).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) import_checks: engine_sprite::project_checks::ImportChecks,
     /// Recent projects & scenes shown on the Start Screen (`studio-workspace.md` §1).
     pub recent_projects: Vec<RecentProjectEntry>,
@@ -1021,10 +1021,10 @@ impl StudioState {
             camera: ViewportCamera::default(),
             pending_fit_to_map: true,
             restore_focus_after_stop: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             scene_path: PathBuf::from("scenes/meadowbrook_sample.scene.json"),
             autosave_timer_secs: 0.0,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             draft_autosave_timer_secs: 0.0,
             modal: None,
             command_palette_open: false,
@@ -1046,7 +1046,7 @@ impl StudioState {
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
             prefab_drafts: BTreeMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             import_checks: Default::default(),
             loop_drafts: BTreeMap::new(),
             recent_projects: vec![
@@ -1115,12 +1115,12 @@ impl StudioState {
     /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             self.problems =
                 engine_scene::validate_scene(&self.doc, &self.registry, &self.prefabs, &refs);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let root = self.files.project_root.clone().or_else(|| {
                 self.scene_path
@@ -1202,7 +1202,7 @@ impl StudioState {
     }
 
     /// Relocates a moved `RecentProjectEntry` to `new_path` and opens it if readable (`Locate…`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn locate_recent_project(
         &mut self,
         index: usize,
@@ -1229,7 +1229,7 @@ impl StudioState {
     }
 
     /// Requests importing an LDtk level (`*.ldtk`), prompting `Save / Discard / Cancel` if dirty.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn request_import_ldtk(
         &mut self,
         path: impl Into<String>,
@@ -1284,7 +1284,7 @@ impl StudioState {
     }
 
     /// Imports an LDtk (`*.ldtk`) file from disk into `self.doc` without overwriting disk until `Save`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn import_ldtk_from(
         &mut self,
         ldtk_path: &Path,
@@ -1429,7 +1429,7 @@ impl StudioState {
     }
 
     /// Requests opening an existing `*.scene.json`, prompting `Save / Discard / Cancel` if dirty (`#166`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn request_open_scene(&mut self, path: impl Into<String>) -> Result<(), SceneSdkError> {
         let path_str = path.into();
         if self.has_any_unsaved_changes() {
@@ -1443,7 +1443,7 @@ impl StudioState {
     }
 
     /// Requests recovering `.autosave.json`, prompting `Save / Discard / Cancel` if newer unsaved edits exist (`#195`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn request_recover_autosave(&mut self) -> Result<(), SceneSdkError> {
         if self.undo.is_dirty() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
@@ -1471,7 +1471,7 @@ impl StudioState {
 
     /// Executes `Save` inside `UnsavedChangesPrompt`.
     /// If saving fails, keeps the current document, selection, camera, and undo history intact (`#166`)!
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn confirm_save_and_continue(&mut self) -> Result<(), SceneSdkError> {
         let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
@@ -1508,14 +1508,14 @@ impl StudioState {
         let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let PendingDestructiveAction::OpenScene { path } = &pending {
             // Validate the replacement before discarding the project drafts named in this prompt.
             self.open_scene_with_decision(Path::new(path.trim()), true)?;
             self.modal = None;
             return Ok(());
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let PendingDestructiveAction::ImportLdtk { path, level } = &pending {
             self.import_ldtk_from(Path::new(path.trim()), level.as_deref())?;
             self.scripts.discard_dirty_drafts();
@@ -1587,33 +1587,33 @@ impl StudioState {
                 Ok(())
             }
             PendingDestructiveAction::OpenScene { path } => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 {
                     self.open_scene_from(Path::new(path.trim()))
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 {
                     let _ = path;
                     Ok(())
                 }
             }
             PendingDestructiveAction::ImportLdtk { path, level } => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 {
                     self.import_ldtk_from(Path::new(path.trim()), level.as_deref())
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 {
                     let _ = (path, level);
                     Ok(())
                 }
             }
             PendingDestructiveAction::RecoverAutosave => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 {
                     self.recover_autosave()
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 {
                     Ok(())
                 }
@@ -1667,9 +1667,9 @@ impl StudioState {
 
     /// Resets `doc` to the `"Meadowbrook Sample"` starter scene (use `request_open_sample` from UI to guard dirty edits).
     pub fn open_sample_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/meadowbrook_sample.scene.json") {
             return;
         }
@@ -1683,7 +1683,7 @@ impl StudioState {
         self.selected_entity = self.doc.entities.keys().nth(1).copied();
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -1694,9 +1694,9 @@ impl StudioState {
 
     /// Loads the `"Trial Courtyard"` creator template scene (`StewardTrial` + `MilestoneLedger`, `0` diagnostics).
     pub fn open_trial_template_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/trial_courtyard.scene.json") {
             return;
         }
@@ -1736,7 +1736,7 @@ impl StudioState {
         self.selected_entity = Some(steward_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -1761,9 +1761,9 @@ impl StudioState {
 
     /// Loads the `"Approach Road"` creator template scene (`ApproachAnchor` + `ApproachSignpost`, `0` diagnostics).
     pub fn open_approach_template_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/approach_road.scene.json") {
             return;
         }
@@ -1803,7 +1803,7 @@ impl StudioState {
         self.selected_entity = Some(anchor_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -1828,9 +1828,9 @@ impl StudioState {
 
     /// Loads the `"Supply Waystation"` creator template scene (`SupplyCounter` + `RestWaystation`, `0` diagnostics).
     pub fn open_supply_template_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/supply_waystation.scene.json") {
             return;
         }
@@ -1870,7 +1870,7 @@ impl StudioState {
         self.selected_entity = Some(clerk_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -1896,9 +1896,9 @@ impl StudioState {
 
     /// Loads the `"Roster Gate"` creator template scene (`RosterGate` + `RestWaystation`, `0` diagnostics).
     pub fn open_roster_template_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/roster_gate.scene.json") {
             return;
         }
@@ -1938,7 +1938,7 @@ impl StudioState {
         self.selected_entity = Some(gate_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -1963,9 +1963,9 @@ impl StudioState {
 
     /// Loads the `"Reconnect Digest"` creator template scene (`ReconnectDigest` + `Guide`, `0` diagnostics).
     pub fn open_digest_template_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/reconnect_digest.scene.json") {
             return;
         }
@@ -2005,7 +2005,7 @@ impl StudioState {
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -2039,9 +2039,9 @@ impl StudioState {
 
     /// Loads the game-agnostic `"Errand / Notice Board"` in-builder recipe scene (`0` diagnostics).
     pub fn open_errand_notice_board_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/errand_notice_board.scene.json") {
             return;
         }
@@ -2081,7 +2081,7 @@ impl StudioState {
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -2106,9 +2106,9 @@ impl StudioState {
 
     /// Loads the game-agnostic `"Practice Trial / Tactical Challenge"` in-builder recipe scene (`0` diagnostics).
     pub fn open_practice_trial_scene(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !self.set_replacement_map_target("scenes/practice_trial.scene.json") {
             return;
         }
@@ -2148,7 +2148,7 @@ impl StudioState {
         self.selected_entity = Some(ring_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -2179,9 +2179,9 @@ impl StudioState {
         } else {
             name.trim().to_owned()
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let slug: String = clean_name
                 .chars()
@@ -2214,7 +2214,7 @@ impl StudioState {
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
@@ -2226,7 +2226,7 @@ impl StudioState {
     }
 
     /// Installs the new/sample target only after checking for a conflicting unsaved document.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn set_replacement_map_target(&mut self, rel: &str) -> bool {
         let target = self
             .files
@@ -2438,7 +2438,7 @@ impl StudioState {
             });
         }
         // Relative to the scene's folder; it may climb to the project folder, not past it.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !path.is_empty()
             && let Some(root) = self.files.project_root.clone()
             && let Some(base) = self
@@ -2926,7 +2926,7 @@ impl StudioState {
         best.map(|(id, _)| id)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn document_history_counts(&self) -> (usize, usize) {
         if self.scripts.surface == WorkspaceSurface::Script {
             return self
@@ -2947,7 +2947,7 @@ impl StudioState {
         }
         (self.undo.undo_len(), self.undo.redo_len())
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn document_history_labels(&self) -> Vec<&str> {
         if self.scripts.surface == WorkspaceSurface::Script {
             return vec!["Edit script"; self.document_history_counts().0];
@@ -3017,7 +3017,7 @@ impl StudioState {
     }
 
     /// Saves `self.doc` to `self.scene_path` (`Ctrl+S`), marking `UndoStack` clean.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn save_scene(&mut self) -> Result<PathBuf, SceneSdkError> {
         let path = self.scene_path.clone();
         self.save_scene_to(&path)?;
@@ -3026,7 +3026,7 @@ impl StudioState {
 
     /// Saves `self.doc` to `path` (`*.scene.json`), clearing `.autosave.json` and marking `UndoStack` clean.
     /// On failure, surfaces `last_error_banner` and keeps any open `SaveSceneAs` modal open (`#195`)!
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
         if let Err(err) = self.ensure_map_target_available(path) {
             self.last_error_banner = Some(err.to_string());
@@ -3071,12 +3071,12 @@ impl StudioState {
 
     /// Loads a `SceneDocument` from `path`, replacing the active scene only if parsing succeeds!
     /// On failure, preserves the existing authoring `SceneDocument` untouched.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn open_scene_from(&mut self, path: &Path) -> Result<(), SceneSdkError> {
         self.open_scene_with_decision(path, false)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn open_scene_with_decision(
         &mut self,
         path: &Path,
@@ -3149,7 +3149,7 @@ impl StudioState {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn referenced_scripts(&self, doc: &SceneDocument) -> Vec<String> {
         doc.entities
             .values()
@@ -3170,14 +3170,14 @@ impl StudioState {
             .collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn load_project_prefabs_under(&mut self, root: &Path) {
         for error in self.prefabs.load_project_prefabs(root) {
             self.log(LogLevel::Warn, error);
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn install_loaded_scene(&mut self, path: &Path, loaded: SceneDocument) {
         if self.pie.is_some() {
             self.stop_play();
@@ -3219,20 +3219,20 @@ impl StudioState {
     }
 
     /// Checks whether a crash-recovery `.autosave.json` exists for `self.scene_path`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn has_autosave_recovery(&self) -> bool {
         engine_scene::document::autosave_path_for(&self.scene_path).exists()
     }
 
     /// Recovers the `<scene>.autosave.json` sidecar into `self.doc` as dirty unsaved state.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn recover_autosave(&mut self) -> Result<(), SceneSdkError> {
         let recovered = self.read_recovery()?;
         self.install_recovery(recovered);
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn read_recovery(&mut self) -> Result<SceneDocument, SceneSdkError> {
         let autosave = engine_scene::document::autosave_path_for(&self.scene_path);
         SceneDocument::load_from_path(&autosave).inspect_err(|err| {
@@ -3242,7 +3242,7 @@ impl StudioState {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn install_recovery(&mut self, recovered: SceneDocument) {
         if self.pie.is_some() {
             self.stop_play();
@@ -3270,7 +3270,7 @@ impl StudioState {
 
     /// Write a crash-recovery file for every unsaved script, prefab and loop draft in the
     /// project at `root`, logging any that could not be written.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn write_draft_recovery(&mut self, root: &std::path::Path) {
         let mut failures = self.scripts.write_recovery_under(root);
         for (rel, draft) in self.prefab_drafts.iter_mut().filter(|(_, d)| d.dirty()) {
@@ -3292,7 +3292,7 @@ impl StudioState {
     }
 
     /// Advances the 60-second background autosave timer while unsaved edits exist.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn tick_autosave(&mut self, dt_secs: f32) {
         for rel in std::mem::take(&mut self.scripts.recovered_drafts) {
             self.log(
@@ -3312,7 +3312,7 @@ impl StudioState {
             );
         // Maps open in other tabs keep their own timers and get their own recovery files, so a
         // dirty map is still protected after switching away from it.
-        #[cfg(not(target_arch = "wasm32"))] // Parked maps carry a scene path only natively.
+        #[cfg(not(target_family = "wasm"))] // Parked maps carry a scene path only natively.
         {
             let mut notes = Vec::new();
             for map in self.parked_maps.values_mut() {
@@ -3341,7 +3341,7 @@ impl StudioState {
         }
         // Unsaved script, prefab and loop drafts get their own recovery files on the same
         // one-minute rhythm.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let dirty = self.scripts.has_dirty_scripts()
                 || self.prefab_drafts.values().any(|d| d.dirty())
@@ -4531,9 +4531,9 @@ end
                 tile_size: 32,
             }),
             CommandAction::OpenSceneModal => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 let default_path = self.scene_path.display().to_string();
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 let default_path = "scenes/meadowbrook_sample.scene.json".to_owned();
                 self.open_modal(StudioModal::OpenScene {
                     input_path: default_path,
@@ -4546,22 +4546,22 @@ end
                 });
             }
             CommandAction::SaveScene => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 if let Some(tab) = self.files.open_tabs.get(self.files.active_tab).cloned() {
                     self.last_error_banner = self.save_document(&tab).err().map(|e| e.to_string());
                 }
             }
             CommandAction::SaveAll =>
             {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 if let Err(e) = self.save_all_documents() {
                     self.last_error_banner = Some(e.to_string());
                 }
             }
             CommandAction::SaveSceneAsModal => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 let default_path = self.scene_path.display().to_string();
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 let default_path = "scenes/meadowbrook_sample.scene.json".to_owned();
                 self.open_modal(StudioModal::SaveSceneAs {
                     input_path: default_path,
@@ -4648,7 +4648,7 @@ end
 
     // ---------------- Project Files & Persistent Document Tabs (`T-35`) ----------------
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn map_key(&self, path: &Path) -> String {
         self.files
             .project_root
@@ -4659,14 +4659,14 @@ end
             .replace('\\', "/")
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn map_change_error(&mut self, message: impl Into<String>) -> SceneSdkError {
         let message = message.into();
         self.last_error_banner = Some(message.clone());
         SceneSdkError::Io(message)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn ensure_map_target_available(&mut self, path: &Path) -> Result<(), SceneSdkError> {
         let key = self.map_key(path);
         if self
@@ -4682,7 +4682,7 @@ end
     }
 
     /// Reconciles the map tab after successfully replacing a document or saving it under a new name.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn retarget_map_tab(&mut self, old_path: &str) {
         let next = self.current_map_path();
         if next == old_path {
@@ -4714,17 +4714,17 @@ end
 
     /// A map's project-relative identity also stays valid while a script or preview is selected.
     pub(crate) fn current_map_path(&self) -> String {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             self.map_key(&self.scene_path)
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             "scenes/meadowbrook_sample.scene.json".to_owned()
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn dirty_map_paths(&self) -> Vec<String> {
         let mut paths: Vec<_> = self
             .parked_maps
@@ -4747,9 +4747,9 @@ end
         let mut next = if let Some(map) = self.parked_maps.remove(rel) {
             map
         } else {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             return Err(SceneSdkError::Io(format!("Map {rel} is unavailable")));
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             {
                 let path = self
                     .files
@@ -4970,7 +4970,7 @@ end
     }
 
     /// Runs a file operation against its named map and restores the prior map view.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn with_map_document(
         &mut self,
         path: &str,
@@ -4986,7 +4986,7 @@ end
         result.and(restore)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn save_map_document(&mut self) -> Result<(), SceneSdkError> {
         self.doc.save_to_path(&self.scene_path).map_err(|err| {
             SceneSdkError::Io(format!(
@@ -5000,7 +5000,7 @@ end
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
         // Reopen only scene data. Loading the whole project would replace sibling script drafts.
         let saved = SceneDocument::load_from_path(&self.scene_path).map_err(|err| {
@@ -5032,7 +5032,7 @@ end
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn save_document(&mut self, tab: &OpenTabKind) -> Result<(), SceneSdkError> {
         match tab {
             OpenTabKind::MapScene { rel_path } => {
@@ -5067,7 +5067,7 @@ end
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
         let active = self.current_map_path();
         for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
@@ -5114,9 +5114,9 @@ end
         let Some(tab) = self.files.open_tabs.get(tab_index).cloned() else {
             return Ok(());
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let result = self.save_document(&tab);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let result: Result<(), SceneSdkError> = Err(SceneSdkError::Io(format!(
             "Storage is unavailable for `{}`.",
             tab.canonical_path()
@@ -5145,14 +5145,14 @@ end
                     self.scripts.recompile_all_package();
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             Some(OpenTabKind::MapScene { rel_path }) => {
                 if let Err(err) = self.with_map_document(&rel_path, Self::discard_map_document) {
                     self.last_error_banner = Some(err.to_string());
                     return;
                 }
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             Some(OpenTabKind::MapScene { .. }) => {
                 self.last_error_banner = Some("No stored map is available to restore.".to_owned());
                 return;
@@ -5196,7 +5196,7 @@ end
     /// Creates a real saved starter project on disk inside `project_dir` containing
     /// `scenes/meadowbrook.scene.json` (with Rowan referencing `"behaviors/guide.pscript"`)
     /// AND `behaviors/guide.pscript`, then opens it cleanly from a cold start (`T-35` §Delivery item 1)!
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn bootstrap_and_open_sample_project(
         &mut self,
         project_dir: &Path,
@@ -5221,7 +5221,7 @@ end
         self.open_project_directory(project_dir)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn clear_project_documents(&mut self) {
         // File undo records name paths in the old project; never replay them in a new one.
         self.files.file_undo_stack.clear();
@@ -5236,7 +5236,7 @@ end
 
     /// Opens an existing project directory on disk (`Maps/*.scene.json` / `scenes/*.scene.json`,
     /// `Behaviors/*.pscript` / `behaviors/*.pscript`, `Prefabs/*.prefab.json`, and optional `patina.project.json`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
         let manifest = crate::project_files::read_project_manifest(project_dir).and_then(|txt| {
             serde_json::from_str::<engine_script::ScriptProjectManifest>(&txt).ok()
@@ -5615,16 +5615,16 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             self.prefab_drafts.insert(new_norm.to_owned(), draft);
         }
         if let Some(draft) = self.loop_drafts.remove(old_norm) {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             let mut draft = draft;
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             if let Some(root) = &self.files.project_root {
                 draft.relocate(&root.join(new_norm));
             }
             self.loop_drafts.insert(new_norm.to_owned(), draft);
         }
         // Update active map path or parked map if a scene was renamed
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if kind == ProjectItemKind::MapScene {
             if self.current_map_path() == old_norm {
                 if let Some(ref root) = self.files.project_root {
@@ -5641,7 +5641,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
                 self.parked_maps.insert(new_norm.to_owned(), parked);
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let _ = kind;
         // Point `patina.behavior.asset` references in the open map at the new path. These are
         // scene edits like any other: one undoable step on the map's undo stack, which leaves
