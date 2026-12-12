@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use engine_script::{
-    BehaviorRegistry, CompileResult, ExecutionLimits, InteractionIntent, MAX_NESTING_DEPTH,
-    ScriptRuntime, compile_pscript,
+    BehaviorRegistry, CompileResult, ExecutionLimits, InteractionIntent, MAX_INHERITANCE_DEPTH,
+    MAX_NESTING_DEPTH, ScriptRuntime, compile_pscript,
 };
 use std::collections::BTreeMap;
 
@@ -172,4 +172,73 @@ fn spans_are_fixed_width_in_saved_scripts() {
     assert!(serde_json::from_str::<engine_script::Span>(&past).is_err());
     // A span from another revision of the file reads as nothing, not a panic.
     assert_eq!(span.text("short"), None);
+}
+
+/// `count` files `C0 <- C1 <- ...`, each declaring one `state`, and `C0` extending the last one
+/// when `cycle` is set.
+fn extends_chain(count: u32, cycle: bool) -> BTreeMap<String, String> {
+    (0..count)
+        .map(|i| {
+            let parent = match i {
+                0 if cycle => format!(" extends C{}", count - 1),
+                0 => String::new(),
+                _ => format!(" extends C{}", i - 1),
+            };
+            (
+                format!("scripts/c{i:05}.pscript"),
+                format!("object C{i}{parent}\n  state s{i}: Int = 0\nend\n"),
+            )
+        })
+        .collect()
+}
+
+fn compile_chain(sources: BTreeMap<String, String>) -> engine_script::PackageCompileResult {
+    on_small_stack(move || {
+        engine_script::compile_package(&sources, &BehaviorRegistry::with_patina_defaults())
+    })
+}
+
+/// Scripting audit P0-2d: every `extends` level copies its ancestors' members, so a long chain
+/// cost quadratic time and memory (2,000 one-state files took 764 MB; 10^4 would take about
+/// 19 GB) and the compile order recursed once per level. Chains are capped at
+/// `MAX_INHERITANCE_DEPTH` levels with one PS0107 naming the first object past the cap.
+#[test]
+fn a_deep_extends_chain_is_refused_with_one_diagnostic() {
+    // At the cap it compiles, and the deepest object has inherited every state.
+    let fits = compile_chain(extends_chain(MAX_INHERITANCE_DEPTH + 1, false));
+    assert!(fits.diagnostics.is_empty(), "{:?}", fits.diagnostics);
+    let deepest = &fits.artifacts["scripts/c00032.pscript"];
+    assert_eq!(
+        deepest.states.len(),
+        usize::try_from(MAX_INHERITANCE_DEPTH + 1).unwrap()
+    );
+
+    // One past it, and a 10^4-file chain: refused once, on a 1 MiB stack, nothing compiled.
+    for count in [MAX_INHERITANCE_DEPTH + 2, 10_000] {
+        let out = compile_chain(extends_chain(count, false));
+        let too_deep: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "PS0107" && d.title == "Inheritance chain too deep")
+            .collect();
+        assert_eq!(too_deep.len(), 1, "{count} files: {:?}", out.diagnostics);
+        assert_eq!(out.diagnostics.len(), 1, "{:?}", out.diagnostics);
+        assert!(
+            too_deep[0]
+                .message
+                .starts_with("`C33` is 33 `extends` levels")
+        );
+        assert!(out.artifacts.is_empty());
+    }
+
+    // A 10^4-file cycle is still a cycle, found in one pass.
+    let cycle = compile_chain(extends_chain(10_000, true));
+    assert!(cycle.artifacts.is_empty());
+    assert_eq!(cycle.diagnostics.len(), 10_000);
+    assert!(
+        cycle
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "PS0107" && d.title == "Inheritance cycle detected")
+    );
 }

@@ -386,6 +386,58 @@ pub fn compile_pscript_with_version(
     }
 }
 
+/// Most `extends` levels an object may sit below its root object. Every level copies its
+/// ancestors' members into the compiled object, so an unbounded chain costs time and memory
+/// quadratic in its length (a 2,000-file chain with one `state` each took 764 MB) and the compile
+/// order recurses once per level. A policy limit: raise it by decision, not to make a project fit.
+pub const MAX_INHERITANCE_DEPTH: u32 = 32;
+
+/// How many `extends` levels each object sits below its root (`0` for a root), or `None` for an
+/// object in an inheritance cycle or extending into one. One pass: each object's chain is walked
+/// once, up to an object already measured.
+fn inheritance_depths<'a>(
+    ids: impl Iterator<Item = &'a String>,
+    parent_of: &BTreeMap<String, String>,
+) -> BTreeMap<String, Option<u32>> {
+    let mut depths: BTreeMap<String, Option<u32>> = BTreeMap::new();
+    for id in ids {
+        let mut path: Vec<&str> = Vec::new();
+        let mut on_path = BTreeSet::new();
+        let mut cur = id.as_str();
+        // The depth of the object above the path's last entry: `Some(None)` for a cycle,
+        // `None` when the last entry is a root.
+        let above = loop {
+            if let Some(known) = depths.get(cur) {
+                break Some(*known);
+            }
+            if !on_path.insert(cur) {
+                break Some(None);
+            }
+            path.push(cur);
+            match parent_of.get(cur) {
+                Some(parent) => cur = parent,
+                None => break None,
+            }
+        };
+        let mut depth = match above {
+            None => None,
+            Some(None) => {
+                for entry in path {
+                    depths.insert(entry.to_owned(), None);
+                }
+                continue;
+            }
+            Some(Some(d)) => Some(d),
+        };
+        for entry in path.into_iter().rev() {
+            let here = depth.map_or(0, |d: u32| d.saturating_add(1));
+            depths.insert(entry.to_owned(), Some(here));
+            depth = Some(here);
+        }
+    }
+    depths
+}
+
 /// Output of compiling a multi-file `.pscript` package with inheritance (`extends`).
 #[derive(Debug, Clone, Default)]
 pub struct PackageCompileResult {
@@ -489,27 +541,36 @@ pub fn compile_package_with_version(
         }
     }
 
-    // Check inheritance cycles
-    for asset_id in res.asts.keys() {
-        let mut seen = BTreeSet::new();
-        let mut cur = asset_id.as_str();
-        while let Some(p) = parent_of.get(cur) {
-            if !seen.insert(cur) || p == asset_id {
-                let sp = res.asts[asset_id].object.name_span;
-                res.diagnostics.push(ScriptDiagnostic {
-                    code: "PS0107".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    title: "Inheritance cycle detected".to_owned(),
-                    message: format!(
-                        "`{}` participates in an `extends` cycle; object inheritance must be acyclic.",
-                        res.asts[asset_id].object.name
-                    ),
-                    span: sp,
-                    quick_fix: None,
-                });
-                break;
-            }
-            cur = p;
+    // Check inheritance cycles and depth in one pass over the parent links.
+    let depths = inheritance_depths(res.asts.keys(), &parent_of);
+    for (asset_id, depth) in &depths {
+        let object = &res.asts[asset_id].object;
+        match depth {
+            None => res.diagnostics.push(ScriptDiagnostic {
+                code: "PS0107".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                title: "Inheritance cycle detected".to_owned(),
+                message: format!(
+                    "`{}` participates in an `extends` cycle; object inheritance must be acyclic.",
+                    object.name
+                ),
+                span: object.name_span,
+                quick_fix: None,
+            }),
+            // Reported once, on the first object past the cap; everything that extends it is
+            // deeper still and named by the message.
+            Some(d) if *d == MAX_INHERITANCE_DEPTH + 1 => res.diagnostics.push(ScriptDiagnostic {
+                code: "PS0107".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                title: "Inheritance chain too deep".to_owned(),
+                message: format!(
+                    "`{}` is {d} `extends` levels below its root object; at most {MAX_INHERITANCE_DEPTH} are allowed, so it and every object that extends it are refused. Flatten the hierarchy.",
+                    object.name
+                ),
+                span: object.extends.as_ref().map_or(object.name_span, |(_, span)| *span),
+                quick_fix: None,
+            }),
+            Some(_) => {}
         }
     }
 
