@@ -5789,34 +5789,52 @@ end
             }
         }
 
-        // Update dependent `patina.behavior.asset` references in `self.doc` (and persist clean map on disk if project_root is set)
+        // Point `patina.behavior.asset` references in the open map at the new path. These are
+        // scene edits like any other: one undoable step on the map's undo stack, which leaves
+        // the map unsaved until the user (or an agent) saves it. Nothing is written behind the
+        // undo stack's back.
+        let targets: Vec<SceneEntityId> = self
+            .doc
+            .entities
+            .iter()
+            .filter(|(eid, _)| restrict_entities.is_none_or(|allowed| allowed.contains(&eid.0)))
+            .filter(|(_, rec)| {
+                rec.components
+                    .get("patina.behavior")
+                    .and_then(|v| v.get("asset"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.replace('\\', "/") == old_norm)
+            })
+            .map(|(eid, _)| *eid)
+            .collect();
         let mut updated_entities = Vec::new();
-        for (&eid, rec) in &mut self.doc.entities {
-            if let Some(allowed) = restrict_entities
-                && !allowed.contains(&eid.0)
-            {
-                continue;
+        if !targets.is_empty() {
+            let group = self.allocate_interaction_group();
+            for eid in targets {
+                let edit = SceneEdit::Set {
+                    entity: eid,
+                    component: "patina.behavior".to_owned(),
+                    field: "asset".to_owned(),
+                    value: Value::String(new_norm.to_owned()),
+                };
+                match edit.execute(
+                    &mut self.undo,
+                    &mut self.doc,
+                    &self.registry,
+                    &self.prefabs,
+                    Some(group),
+                ) {
+                    Ok(()) => updated_entities.push(eid.0),
+                    Err(error) => self.log(
+                        LogLevel::Warn,
+                        format!(
+                            "Entity {} still points at `{old_norm}`: {error}. Set its script by \
+                             hand.",
+                            eid.0
+                        ),
+                    ),
+                }
             }
-            let matches_old = rec
-                .components
-                .get("patina.behavior")
-                .and_then(|v| v.get("asset"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.replace('\\', "/") == old_norm);
-            if matches_old
-                && let Some(Value::Object(beh_obj)) = rec.components.get_mut("patina.behavior")
-            {
-                beh_obj.insert("asset".to_owned(), Value::String(new_norm.to_owned()));
-                updated_entities.push(eid.0);
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if !updated_entities.is_empty()
-            && self.files.project_root.is_some()
-            && !self.undo.is_dirty()
-            && self.scene_path.exists()
-        {
-            let _ = self.doc.save_to_path(&self.scene_path);
         }
         self.refresh_validation();
         Ok((moved_disk, updated_entities))
