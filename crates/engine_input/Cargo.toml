@@ -22,10 +22,10 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 gilrs.workspace = true
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen-futures = { workspace = true, optional = true }
 wasm-bindgen.workspace = true
 js-sys.workspace = true

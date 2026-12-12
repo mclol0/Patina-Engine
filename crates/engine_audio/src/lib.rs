@@ -108,7 +108,7 @@ impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Audio::new(self.settings.clone()));
         let mut asset_reader = EventReader::<AssetEvent<AudioAsset>>::default();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let mut gesture_reader = EventReader::<engine_platform::FirstUserGestureEvent>::default();
         app.add_system(Stage::Update, move |world, res| {
             sync::sync_authored_audio_emitters(world, res);
@@ -116,7 +116,7 @@ impl Plugin for AudioPlugin {
                 return;
             };
             audio.update(res, &mut asset_reader);
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             {
                 if let Some(events) = res.events::<engine_platform::FirstUserGestureEvent>()
                     && gesture_reader.read(events).next().is_some()

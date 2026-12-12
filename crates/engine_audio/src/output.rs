@@ -15,7 +15,7 @@ pub(crate) struct OutputLink {
     status: Arc<Mutex<AudioStatus>>,
     voices: Arc<AtomicU32>,
     /// Native: dropping this sender stops the output thread (and its `cpal` stream).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     _shutdown: Option<Sender<()>>,
 }
 
@@ -26,7 +26,7 @@ impl OutputLink {
             tx: None,
             status: Arc::new(Mutex::new(AudioStatus::Silent)),
             voices: Arc::new(AtomicU32::new(0)),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             _shutdown: None,
         }
     }
@@ -42,11 +42,11 @@ impl OutputLink {
 
     /// Opens the platform's default output.
     pub(crate) fn open(max_voices: u32) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             native::open(max_voices)
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             web::open(max_voices)
         }
@@ -72,7 +72,7 @@ fn set_status(status: &Mutex<AudioStatus>, value: AudioStatus) {
     *status.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod native {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver};
@@ -199,7 +199,7 @@ mod native {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 pub(crate) mod web {
     //! WebAudio output without `cpal` (its WebAudio host needs a feature that is not enabled):
     //! the main thread mixes ahead into `AudioBuffer`s scheduled back to back on the

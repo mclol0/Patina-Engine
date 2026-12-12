@@ -6,9 +6,9 @@ use glam::Vec2;
 use std::collections::BTreeMap;
 use web_time::{Duration, Instant};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod native;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 mod web;
 
 const WATCHDOG_MS: u32 = 160;
@@ -16,7 +16,7 @@ const REFRESH: Duration = Duration::from_millis(90);
 #[derive(Default)]
 pub(crate) struct Output {
     sent: BTreeMap<u32, ([u16; 2], Instant)>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     effects: BTreeMap<u32, gilrs::ff::Effect>,
 }
 impl Output {
@@ -49,15 +49,15 @@ pub(crate) fn poll(
     res: &mut Resources,
     out: &mut Output,
     suspended: bool,
-    #[cfg(not(target_arch = "wasm32"))] mut gilrs: Option<&mut gilrs::Gilrs>,
+    #[cfg(not(target_family = "wasm"))] mut gilrs: Option<&mut gilrs::Gilrs>,
 ) {
     let Some(mut players) = res.remove::<LocalPlayers>() else {
         return;
     };
     let tick = res.get::<Time>().map_or(0, Time::fixed_tick_count);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let pads = gilrs.as_deref().map(native::collect).unwrap_or_default();
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let pads = web::collect();
     let mut wanted = BTreeMap::new();
     if suspended {
@@ -88,11 +88,11 @@ pub(crate) fn poll(
         }
     }
     for (id, levels) in out.commands(Instant::now(), wanted) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some(g) = gilrs.as_deref_mut() {
             native::send(g, &mut out.effects, id, levels);
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         web::send(id, levels);
     }
     res.insert(players);

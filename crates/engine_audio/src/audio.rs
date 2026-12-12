@@ -205,7 +205,7 @@ impl DecodeJob {
 /// (resident clips only; web music is decoded in packets by the WebAudio pump).
 #[derive(Default)]
 struct Decoder {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     worker: Option<(
         std::sync::mpsc::Sender<DecodeJob>,
         std::sync::Mutex<std::sync::mpsc::Receiver<DecodeDone>>,
@@ -214,7 +214,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn submit(&mut self, job: DecodeJob) {
         if self.worker.is_none() {
             let (job_tx, job_rx) = std::sync::mpsc::channel::<DecodeJob>();
@@ -250,15 +250,15 @@ impl Decoder {
         self.done.push(job.run());
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     fn submit(&mut self, job: DecodeJob) {
         self.done.push(job.run());
     }
 
     fn drain(&mut self) -> Vec<DecodeDone> {
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut out = std::mem::take(&mut self.done);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some((_, rx)) = &self.worker
             && let Ok(rx) = rx.lock()
         {
@@ -336,7 +336,7 @@ impl Audio {
             budget: Arc::default(),
             sounds: HashMap::new(),
             vorbis_music: HashMap::new(),
-            stream_vorbis: cfg!(target_arch = "wasm32"),
+            stream_vorbis: cfg!(target_family = "wasm"),
             pending: Vec::new(),
             music_states: HashMap::new(),
             #[cfg(feature = "adaptive")]

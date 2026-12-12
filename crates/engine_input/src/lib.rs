@@ -470,7 +470,7 @@ impl Plugin for InputPlugin {
         #[cfg(feature = "local-players")]
         let (mut focused, mut visible) = (true, true);
         let mut was_debug_paused = false;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let mut gilrs_opt = gilrs::Gilrs::new().ok();
 
         app.add_system(Stage::PreUpdate, move |_world, res: &mut Resources| {
@@ -585,7 +585,7 @@ impl Plugin for InputPlugin {
                     evaluate_virtual_touch_controls(input, &touch_cfg);
                 }
 
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 if let Some(gilrs) = gilrs_opt.as_mut() {
                     if debug_paused {
                         while gilrs.next_event().is_some() {}
@@ -597,7 +597,7 @@ impl Plugin for InputPlugin {
                     }
                 }
 
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 if !debug_paused {
                     if was_debug_paused {
                         input.left_stick = Vec2::ZERO;
@@ -610,7 +610,7 @@ impl Plugin for InputPlugin {
                 res,
                 &mut output,
                 debug_paused || !visible || !focused || focus_lost,
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 gilrs_opt.as_mut(),
             );
             was_debug_paused = debug_paused;
@@ -697,7 +697,7 @@ fn evaluate_virtual_touch_controls(input: &mut InputState, cfg: &VirtualTouchCon
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn resync_native_gamepad_axes(input: &mut InputState, gilrs: &gilrs::Gilrs) {
     use gilrs::Axis;
     input.left_stick = Vec2::ZERO;
@@ -716,7 +716,7 @@ fn resync_native_gamepad_axes(input: &mut InputState, gilrs: &gilrs::Gilrs) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn poll_native_gamepads(input: &mut InputState, gilrs: &mut gilrs::Gilrs) {
     use gilrs::{Axis, Button, EventType};
 
@@ -779,7 +779,7 @@ fn poll_native_gamepads(input: &mut InputState, gilrs: &mut gilrs::Gilrs) {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 const STANDARD_MAP: [(u32, GamepadButtonKind); 12] = [
     (0, GamepadButtonKind::South),
     (1, GamepadButtonKind::East),
@@ -795,7 +795,7 @@ const STANDARD_MAP: [(u32, GamepadButtonKind); 12] = [
     (15, GamepadButtonKind::DPadRight),
 ];
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn poll_web_gamepads(input: &mut InputState) {
     use wasm_bindgen::JsCast;
 

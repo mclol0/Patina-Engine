@@ -1,6 +1,6 @@
 //! Browser driver for tools/audio_verify/webaudio.mjs. Runs the public plugins and
 //! application loop with two separately loaded handles for the same mono Vorbis fixture.
-#![cfg(target_arch = "wasm32")]
+#![cfg(target_family = "wasm")]
 
 use engine_assets::{AssetPlugin, AssetServer};
 use engine_audio::{

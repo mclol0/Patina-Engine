@@ -22,10 +22,10 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 cpal.workspace = true
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(target_family = "wasm")'.dependencies]
 # Only the browser output waits for the first user gesture.
 engine_platform.workspace = true
 wasm-bindgen.workspace = true
