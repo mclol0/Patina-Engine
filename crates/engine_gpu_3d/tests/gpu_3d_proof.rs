@@ -24,16 +24,17 @@ use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat}
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
     BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
-    CullObjectGpu3d, CullObjectTable3d, DebugLines3d, DebugView3d, DirectionalLight3d, DrawItem3d,
-    FabrikIk3d, Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput,
-    Heightfield3d, IndirectBatch3d, InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
+    CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, DebugLines3d, DebugView3d,
+    DirectionalLight3d, DrawItem3d, FabrikIk3d, Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput,
+    GlbSceneNodeInput, HIZ_TOTAL_TEXELS, Heightfield3d, HiZPyramid3d, IndirectBatch3d,
+    InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
     MaterialTexturesHandle3d, MeshCollider3d, MeshData3d, MeshHandle3d, MeshInstance3d,
     MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d, ParticleEmitter3dConfig,
     ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d, PostFx3dSettings,
     PrefilteredEnvMap3d, ProbeCapture3dConfig, Renderer3d,
     Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
     SkinPalette3d, SpotLight3d, TerrainChunkConfig3d, TonemapMode, TrailPoint3d, TwoBoneIk3d,
-    Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
+    Vertex3d, assign_clusters_cpu, cull_objects_cpu, cull_objects_with_hiz_cpu, encode_glb_scene,
     encode_glb_with_morph_targets, encode_glb_with_textures, generate_articulated_pillar,
     generate_box, generate_brushed_stone_textures, generate_ground_plane,
     generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
@@ -429,6 +430,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -1088,6 +1090,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 msaa_samples: 1,
                 force_cpu_clusters: false,
                 force_cpu_culling: false,
+                enable_hiz_occlusion: false,
                 force_table_mode: Some(ResourceTableMode::WebGpuBounded),
                 present_format: None,
             },
@@ -1131,6 +1134,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             msaa_samples: 4,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -1183,6 +1187,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 msaa_samples: 1,
                 force_cpu_clusters: true,
                 force_cpu_culling: true,
+                enable_hiz_occlusion: false,
                 force_table_mode: None,
                 present_format: None,
             },
@@ -1224,6 +1229,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 msaa_samples: 1,
                 force_cpu_clusters: false,
                 force_cpu_culling: false,
+                enable_hiz_occlusion: false,
                 force_table_mode: None,
                 present_format: None,
             },
@@ -1313,6 +1319,7 @@ fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -1547,6 +1554,7 @@ fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_g
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -1806,6 +1814,7 @@ fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invaria
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -1982,6 +1991,7 @@ fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_remo
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -2116,6 +2126,7 @@ fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_remo
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -2187,6 +2198,7 @@ fn picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invari
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -2494,6 +2506,7 @@ fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss()
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -2679,6 +2692,7 @@ fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
             msaa_samples: 4,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -2991,6 +3005,7 @@ fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -3690,6 +3705,355 @@ fn live_3d_environment_probe_captures_offscreen_walls_specular_and_sh_bounce_at_
     );
 
     renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 320u32;
+    let h = 180u32;
+    let cfg_hiz = Renderer3dConfig {
+        width: w,
+        height: h,
+        enable_shadows: false,
+        enable_ssao: true,
+        enable_ssr: false,
+        enable_cel_outlines: true,
+        enable_bloom: false,
+        enable_hiz_occlusion: true,
+        ..Renderer3dConfig::default()
+    };
+    let cfg_plain = Renderer3dConfig {
+        enable_hiz_occlusion: false,
+        ..cfg_hiz.clone()
+    };
+
+    let mut renderer_hiz = Renderer3d::new(&mut gpu, cfg_hiz).unwrap();
+    let mut renderer_plain = Renderer3d::new(&mut gpu, cfg_plain).unwrap();
+
+    let floor_mesh_data = generate_ground_plane(28.0, 4.0);
+    // Half-extents: 4.4 m wide x 3.6 m tall x 0.5 m thick wall.
+    let wall_mesh_data = generate_box([2.2, 1.8, 0.25]);
+    let sphere_mesh_data = generate_uv_sphere(0.85, 24, 16);
+
+    let floor_hiz = renderer_hiz
+        .upload_mesh(&mut gpu, "hiz_floor", &floor_mesh_data)
+        .unwrap();
+    let wall_hiz = renderer_hiz
+        .upload_mesh(&mut gpu, "hiz_wall", &wall_mesh_data)
+        .unwrap();
+    let sphere_hiz = renderer_hiz
+        .upload_mesh(&mut gpu, "hiz_sphere", &sphere_mesh_data)
+        .unwrap();
+
+    let floor_plain = renderer_plain
+        .upload_mesh(&mut gpu, "plain_floor", &floor_mesh_data)
+        .unwrap();
+    let wall_plain = renderer_plain
+        .upload_mesh(&mut gpu, "plain_wall", &wall_mesh_data)
+        .unwrap();
+    let sphere_plain = renderer_plain
+        .upload_mesh(&mut gpu, "plain_sphere", &sphere_mesh_data)
+        .unwrap();
+
+    let build_scene = |offset: [f64; 3],
+                       floor: MeshHandle3d,
+                       wall: MeshHandle3d,
+                       sphere: MeshHandle3d|
+     -> Scene3d {
+        let p = |local: [f64; 3]| {
+            [
+                offset[0] + local[0],
+                offset[1] + local[1],
+                offset[2] + local[2],
+            ]
+        };
+        Scene3d {
+            camera: Camera3d {
+                position_world: p([0.0, 1.5, 6.2]),
+                target_world: p([0.0, 1.5, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.2,
+                far: 50.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.45, 0.85, 0.55],
+                color: [1.0, 0.96, 0.9],
+                intensity: 2.2,
+                ..DirectionalLight3d::default()
+            },
+            items: vec![
+                // 0: Floor plane (touches near frustum -> never occluded)
+                DrawItem3d {
+                    mesh: floor,
+                    position_world: p([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.38, 0.42, 0.48], 0.0, 0.85),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // 1: Tall solid opaque wall right in front of the camera (must NEVER self-occlude)
+                DrawItem3d {
+                    mesh: wall,
+                    position_world: p([0.0, 1.8, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.65, 0.42, 0.28], 0.1, 0.6),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // 2: Bright crimson cel sphere completely hidden BEHIND the wall (MUST BE HI-Z CULLED!)
+                DrawItem3d {
+                    mesh: sphere,
+                    position_world: p([0.0, 1.6, -4.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::cel([0.95, 0.15, 0.15], [1.0, 0.4, 0.4], 0.05),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // 3: Bright emerald cel sphere peeking out to the RIGHT of the wall (MUST STAY VISIBLE!)
+                DrawItem3d {
+                    mesh: sphere,
+                    position_world: p([4.8, 1.6, -4.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::cel([0.15, 0.92, 0.25], [0.4, 1.0, 0.5], 0.05),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // 4: Off-screen sphere behind camera (frustum culled!)
+                DrawItem3d {
+                    mesh: sphere,
+                    position_world: p([0.0, 1.6, 14.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.2, 0.3, 0.95], 0.1, 0.4),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let scene_hiz_origin = build_scene([0.0, 0.0, 0.0], floor_hiz, wall_hiz, sphere_hiz);
+    let scene_plain_origin = build_scene([0.0, 0.0, 0.0], floor_plain, wall_plain, sphere_plain);
+
+    let (stats_hiz, _) = renderer_hiz
+        .render_frame(&mut gpu, &scene_hiz_origin, None)
+        .unwrap();
+    let (stats_plain, _) = renderer_plain
+        .render_frame(&mut gpu, &scene_plain_origin, None)
+        .unwrap();
+
+    let rgba_hiz = gpu.readback_rgba8(renderer_hiz.ldr_output_texture()).unwrap();
+    let rgba_plain = gpu
+        .readback_rgba8(renderer_plain.ldr_output_texture())
+        .unwrap();
+
+    // 1. Hi-Z culling must NEVER corrupt a single rendered pixel vs frustum-only rendering!
+    let max_pixel_diff = rgba_hiz
+        .iter()
+        .zip(rgba_plain.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_pixel_diff, 0,
+        "Hi-Z occlusion culling must render pixel-identically to non-Hi-Z (max_diff={max_pixel_diff})"
+    );
+    let emerald_px = rgba_hiz
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > 140 && px[1] > px[0].saturating_add(50) && px[1] > px[2].saturating_add(40))
+        .count();
+    let crimson_px = rgba_hiz
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 180 && px[1] < 80 && px[2] < 80)
+        .count();
+    assert!(
+        emerald_px > 120,
+        "peeking emerald sphere must visibly render on screen, got {emerald_px} px"
+    );
+    assert_eq!(
+        crimson_px, 0,
+        "hidden crimson sphere behind the wall must not leak onto screen, got {crimson_px} px"
+    );
+
+    let expect_gpu_hiz = gpu.capabilities().has_compute
+        && gpu.capabilities().has_storage_buffers
+        && gpu.capabilities().has_indirect_draw;
+    assert_eq!(stats_hiz.used_gpu_hiz_occlusion, expect_gpu_hiz);
+    assert!(!stats_plain.used_gpu_hiz_occlusion);
+
+    let mut max_pyramid_diff = 0.0f32;
+    let mut hidden_instances = 1u32;
+    let mut peeking_instances = 0u32;
+    if expect_gpu_hiz {
+        // 2. Read back GPU 64x64 prepass + 5,461-float Hi-Z pyramid + IndirectBatch3d!
+        let prepass_tex = renderer_hiz
+            .hiz_prepass_texture()
+            .expect("hiz prepass texture active on Tier1+");
+        let prepass_rgba = gpu.readback_rgba8(prepass_tex).unwrap();
+        let cpu_pyramid = HiZPyramid3d::build_from_packed_depth_64x64(&prepass_rgba).unwrap();
+
+        let hiz_buf = renderer_hiz
+            .hiz_pyramid_buffer()
+            .expect("hiz pyramid buffer active on Tier1+");
+        let gpu_hiz_bytes = gpu.readback_buffer(hiz_buf).unwrap();
+        let gpu_hiz_floats: &[f32] = bytemuck::cast_slice(&gpu_hiz_bytes);
+        assert_eq!(
+            gpu_hiz_floats.len(),
+            usize::try_from(HIZ_TOTAL_TEXELS).unwrap()
+        );
+        for (&g, &c) in gpu_hiz_floats.iter().zip(cpu_pyramid.data.iter()) {
+            max_pyramid_diff = max_pyramid_diff.max((g - c).abs());
+        }
+        assert!(
+            max_pyramid_diff <= 1e-5,
+            "GPU @compute 7-level Hi-Z pyramid must match CPU mirror (max_diff={max_pyramid_diff})"
+        );
+
+        // 3. Reconstruct exact CullObjectTable3d & assert GPU IndirectBatch3d == CPU reference!
+        let aspect = f32::from(u16::try_from(w).unwrap()) / f32::from(u16::try_from(h).unwrap());
+        let view = scene_hiz_origin.camera.view_matrix_camera_relative();
+        let vp = scene_hiz_origin.camera.view_proj_camera_relative(aspect);
+        let frustum = FrustumPlanes3d::from_view_proj(vp);
+        let (tan_x, tan_y) = scene_hiz_origin.camera.frustum_tangents(aspect);
+        let (near, far) = scene_hiz_origin.camera.safe_clip_planes();
+        let proj_params = [1.0 / tan_x, 1.0 / tan_y, near, far];
+
+        let meshes_meta = [
+            &floor_mesh_data,
+            &wall_mesh_data,
+            &sphere_mesh_data,
+            &sphere_mesh_data,
+            &sphere_mesh_data,
+        ];
+        let mut table = CullObjectTable3d::default();
+        for (i, (item, mdata)) in scene_hiz_origin
+            .items
+            .iter()
+            .zip(meshes_meta.iter())
+            .enumerate()
+        {
+            let (lc, lr) = mdata.bounding_sphere();
+            let model = scene_hiz_origin.camera.model_matrix_camera_relative(
+                item.position_world,
+                item.rotation_y_radians,
+                item.scale,
+            );
+            table.items[i] = CullObjectGpu3d {
+                sphere_center_radius: world_bounding_sphere_from_model(lc, lr, model, false),
+                index_count: u32::try_from(mdata.indices.len()).unwrap(),
+                has_outline: u32::from(item.material.outline_width > 0.0),
+                _pad0: 0,
+                _pad1: 0,
+            };
+        }
+        let cpu_indirect = cull_objects_with_hiz_cpu(
+            &frustum,
+            &table,
+            5,
+            Some(&cpu_pyramid),
+            view,
+            proj_params,
+            DEFAULT_HIZ_DEPTH_BIAS,
+        );
+        let gpu_indirect_bytes = gpu
+            .readback_buffer(renderer_hiz.indirect_draws_buffer().unwrap())
+            .unwrap();
+        let gpu_indirect: IndirectBatch3d = *bytemuck::from_bytes(&gpu_indirect_bytes);
+        assert_eq!(
+            gpu_indirect, cpu_indirect,
+            "GPU @compute Hi-Z IndirectBatch3d must match CPU reference bit-for-bit!"
+        );
+
+        assert_eq!(gpu_indirect.forward[0].instance_count, 1, "floor visible");
+        assert_eq!(
+            gpu_indirect.forward[1].instance_count, 1,
+            "occluder wall must never self-cull"
+        );
+        assert_eq!(
+            gpu_indirect.forward[2].instance_count, 0,
+            "hidden sphere behind wall MUST be Hi-Z occluded on GPU!"
+        );
+        assert_eq!(
+            gpu_indirect.outline[2].instance_count, 0,
+            "hidden sphere cel outline MUST also be Hi-Z occluded on GPU!"
+        );
+        assert_eq!(
+            gpu_indirect.forward[3].instance_count, 1,
+            "peeking sphere to the right MUST stay visible!"
+        );
+        assert_eq!(
+            gpu_indirect.outline[3].instance_count, 1,
+            "peeking sphere cel outline MUST stay visible!"
+        );
+        assert_eq!(
+            gpu_indirect.forward[4].instance_count, 0,
+            "behind-camera sphere MUST be frustum-culled!"
+        );
+        hidden_instances = gpu_indirect.forward[2].instance_count;
+        peeking_instances = gpu_indirect.forward[3].instance_count;
+
+        // 4. Verify +100 km camera-relative invariance for GPU Hi-Z culling + rendered pixels!
+        let scene_hiz_far = build_scene(
+            [100_000.0, -4_000.0, 100_000.0],
+            floor_hiz,
+            wall_hiz,
+            sphere_hiz,
+        );
+        renderer_hiz
+            .render_frame(&mut gpu, &scene_hiz_far, None)
+            .unwrap();
+        let rgba_far = gpu.readback_rgba8(renderer_hiz.ldr_output_texture()).unwrap();
+        let far_px_diff = rgba_hiz
+            .iter()
+            .zip(rgba_far.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            far_px_diff, 0,
+            "Hi-Z frame at +100 km must be pixel-identical to origin (max_diff={far_px_diff})"
+        );
+        let gpu_indirect_far_bytes = gpu
+            .readback_buffer(renderer_hiz.indirect_draws_buffer().unwrap())
+            .unwrap();
+        let gpu_indirect_far: IndirectBatch3d = *bytemuck::from_bytes(&gpu_indirect_far_bytes);
+        assert_eq!(
+            gpu_indirect_far, gpu_indirect,
+            "Hi-Z IndirectBatch3d at +100 km must be bit-identical to origin!"
+        );
+    }
+
+    eprintln!(
+        "[gpu_3d_proof] live_hiz_ok: backend={:?} gpu_hiz={} max_px_diff={max_pixel_diff} max_pyramid_diff={max_pyramid_diff:.6} hidden_inst={hidden_instances} peeking_inst={peeking_instances} emerald_px={emerald_px} crimson_px={crimson_px}",
+        gpu.capabilities().backend,
+        stats_hiz.used_gpu_hiz_occlusion,
+    );
+
+    renderer_hiz.destroy(&mut gpu).unwrap();
+    renderer_plain.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");

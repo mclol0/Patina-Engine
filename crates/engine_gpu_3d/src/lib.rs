@@ -61,9 +61,11 @@ pub use cluster::{
     PointLightTable3d, assign_clusters_cpu, cluster_index,
 };
 pub use culling::{
-    CullObjectGpu3d, CullObjectTable3d, FRUSTUM_CULL_COMPUTE_WGSL, FrustumCullUniform3d,
-    FrustumPlanes3d, IndirectBatch3d, MAX_CULL_OBJECTS_3D, cull_objects_cpu,
-    world_bounding_sphere_from_model,
+    CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, FRUSTUM_CULL_COMPUTE_WGSL,
+    FrustumCullUniform3d, FrustumPlanes3d, HIZ_BASE_DIM, HIZ_BUFFER_SIZE_BYTES,
+    HIZ_BUILD_COMPUTE_WGSL, HIZ_LEVEL_COUNT, HIZ_LEVEL_DIMS, HIZ_LEVEL_OFFSETS, HIZ_TOTAL_TEXELS,
+    HiZBuildUniform3d, HiZPyramid3d, IndirectBatch3d, MAX_CULL_OBJECTS_3D, cull_objects_cpu,
+    cull_objects_with_hiz_cpu, world_bounding_sphere_from_model,
 };
 pub use debug_lines::{
     DEBUG_LINES_WGSL, DebugLine3d, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,

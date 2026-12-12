@@ -31,8 +31,10 @@ use crate::cluster::{
     assign_clusters_cpu,
 };
 use crate::culling::{
-    CullObjectGpu3d, CullObjectTable3d, FRUSTUM_CULL_COMPUTE_WGSL, FrustumCullUniform3d,
-    FrustumPlanes3d, IndirectBatch3d, cull_objects_cpu, world_bounding_sphere_from_model,
+    CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, FRUSTUM_CULL_COMPUTE_WGSL,
+    FrustumCullUniform3d, FrustumPlanes3d, HIZ_BASE_DIM, HIZ_BUILD_COMPUTE_WGSL, HIZ_LEVEL_DIMS,
+    HIZ_LEVEL_OFFSETS, HIZ_TOTAL_TEXELS, HiZBuildUniform3d, IndirectBatch3d, cull_objects_cpu,
+    world_bounding_sphere_from_model,
 };
 use crate::debug_lines::{
     DEBUG_LINES_WGSL, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
@@ -762,6 +764,9 @@ pub struct Renderer3dConfig {
     pub force_cpu_clusters: bool,
     /// Force the CPU frustum-culling fallback even on `Tier1+` indirect-draw adapters (for parity testing).
     pub force_cpu_culling: bool,
+    /// Enable same-frame `64x64` 7-level Hierarchical-Z (Hi-Z) GPU `@compute` occlusion culling on `Tier1+`
+    /// adapters (default `false`; safely ignored on `Tier0` fallback adapters).
+    pub enable_hiz_occlusion: bool,
     /// Optional explicit [`ResourceTableMode`] override for material textures (for cross-lowering testing).
     pub force_table_mode: Option<ResourceTableMode>,
     /// Optional swapchain surface format for browser/window presentation.
@@ -782,6 +787,7 @@ impl Default for Renderer3dConfig {
             msaa_samples: 1,
             force_cpu_clusters: false,
             force_cpu_culling: false,
+            enable_hiz_occlusion: false,
             force_table_mode: None,
             present_format: None,
         }
@@ -801,6 +807,8 @@ pub struct Frame3dStats {
     pub used_compute_clusters: bool,
     /// Whether GPU `@compute` frustum culling + `draw_indexed_indirect` ran (`true` on Tier1+, `false` on Tier0).
     pub used_gpu_frustum_culling: bool,
+    /// Whether the 7-level `64x64` GPU `@compute` Hi-Z occlusion pyramid ran (`true` on Tier1+ when enabled).
+    pub used_gpu_hiz_occlusion: bool,
     /// Items culled on the CPU frustum-cull fallback path (`0` when GPU-driven indirect culling runs).
     pub cpu_culled_items: u32,
     /// Whether the `DirectionalShadow3dFeature` depth pass ran.
@@ -2397,10 +2405,27 @@ struct ComputeFrustumCullResources {
     cull_uniform_buf: BufferHandle,
     cull_objects_buf: BufferHandle,
     indirect_draws_buf: BufferHandle,
+    hiz_pyramid_buf: BufferHandle,
     cull_bgl: engine_gpu::BindGroupLayoutHandle,
     cull_bg: BindGroupHandle,
     cull_shader: ShaderHandle,
     cull_pipeline: ComputePipelineHandle,
+}
+
+#[derive(Debug)]
+struct HiZBuildResources {
+    prepass_tex: TextureHandle,
+    prepass_depth_tex: TextureHandle,
+    prepass_frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    prepass_frame_bg: BindGroupHandle,
+    prepass_shader: ShaderHandle,
+    prepass_pipeline: RenderPipelineHandle,
+    prepass_double_sided_pipeline: RenderPipelineHandle,
+    level_ubos: [BufferHandle; 7],
+    build_bgl: engine_gpu::BindGroupLayoutHandle,
+    level_bgs: [BindGroupHandle; 7],
+    build_shader: ShaderHandle,
+    build_pipeline: ComputePipelineHandle,
 }
 
 #[derive(Debug)]
@@ -2598,6 +2623,7 @@ pub struct Renderer3d {
 
     compute_clusters: Option<ComputeClusterResources>,
     compute_frustum_cull: Option<ComputeFrustumCullResources>,
+    hiz_build: Option<HiZBuildResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -4032,7 +4058,7 @@ impl Renderer3d {
                     vertex_entry: "vs_ssr_prepass".to_owned(),
                     fragment_entry: Some("fs_ssr_prepass".to_owned()),
                     bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
-                    vertex_buffers: vec![ssr_vtx_layout, instance_idx_layout],
+                    vertex_buffers: vec![ssr_vtx_layout, instance_idx_layout.clone()],
                     color_targets: ssr_targets,
                     depth: Some(DepthState {
                         format: TextureFormat::Depth24Plus,
@@ -4440,8 +4466,8 @@ impl Renderer3d {
             None
         };
 
-        // 8b. Compute frustum culling + draw_indexed_indirect resources (Tier1+ only)
-        let compute_frustum_cull = if use_gpu_frustum_culling {
+        // 8b. Compute frustum + optional Hi-Z occlusion culling + draw_indexed_indirect (Tier1+ only)
+        let (compute_frustum_cull, hiz_build) = if use_gpu_frustum_culling {
             let cull_uniform_buf = gpu.create_buffer_init(
                 "frustum_cull_uniform_3d",
                 BufferUsage::UNIFORM,
@@ -4459,6 +4485,12 @@ impl Renderer3d {
                     | BufferUsage::COPY_SRC
                     | BufferUsage::COPY_DST,
                 bytemuck::bytes_of(&IndirectBatch3d::default()),
+            )?;
+            let hiz_init = vec![1.0f32; usize::try_from(HIZ_TOTAL_TEXELS).unwrap_or(5461)];
+            let hiz_pyramid_buf = gpu.create_buffer_init(
+                "hiz_pyramid_3d",
+                BufferUsage::STORAGE | BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
+                bytemuck::cast_slice(&hiz_init),
             )?;
             let cull_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
                 label: "frustum_cull_bgl_3d".to_owned(),
@@ -4479,6 +4511,12 @@ impl Renderer3d {
                         binding: 2,
                         visibility: ShaderStages::COMPUTE,
                         kind: BindingKind::StorageBufferReadWrite,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::StorageBufferReadOnly,
                         array_count: None,
                     },
                 ],
@@ -4511,6 +4549,14 @@ impl Renderer3d {
                             size: None,
                         },
                     },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Buffer {
+                            buffer: hiz_pyramid_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
                 ],
             })?;
             let cull_shader = gpu.create_shader(&ShaderDesc {
@@ -4523,17 +4569,259 @@ impl Renderer3d {
                 entry_point: "cs_frustum_cull".to_owned(),
                 bind_group_layouts: vec![cull_bgl],
             })?;
-            Some(ComputeFrustumCullResources {
-                cull_uniform_buf,
-                cull_objects_buf,
-                indirect_draws_buf,
-                cull_bgl,
-                cull_bg,
-                cull_shader,
-                cull_pipeline,
-            })
+
+            let hiz_build = if config.enable_hiz_occlusion {
+                let prepass_tex = gpu.create_texture(&TextureDesc {
+                    label: "hiz_prepass_3d".to_owned(),
+                    width: HIZ_BASE_DIM,
+                    height: HIZ_BASE_DIM,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT
+                        | TextureUsage::SAMPLED
+                        | TextureUsage::COPY_SRC,
+                    ..TextureDesc::default()
+                })?;
+                let prepass_depth_tex = gpu.create_texture(&TextureDesc {
+                    label: "hiz_prepass_depth_3d".to_owned(),
+                    width: HIZ_BASE_DIM,
+                    height: HIZ_BASE_DIM,
+                    format: TextureFormat::Depth24Plus,
+                    usage: TextureUsage::RENDER_ATTACHMENT,
+                    ..TextureDesc::default()
+                })?;
+                let prepass_frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                    label: "hiz_prepass_frame_bgl_3d".to_owned(),
+                    entries: vec![BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::VERTEX_FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    }],
+                })?;
+                let prepass_frame_bg = gpu.create_bind_group(&BindGroupDesc {
+                    label: "hiz_prepass_frame_bg_3d".to_owned(),
+                    layout: prepass_frame_bgl,
+                    entries: vec![BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: frame_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    }],
+                })?;
+                let prepass_shader = gpu.create_shader(&ShaderDesc {
+                    label: "hiz_prepass_3d".to_owned(),
+                    wgsl: SSAO_PREPASS_WGSL.to_owned(),
+                })?;
+                let hiz_vtx_layout = VertexBufferLayout {
+                    array_stride: 56,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            offset: 48,
+                            shader_location: 5,
+                            format: VertexFormat::Uint32,
+                        },
+                        VertexAttribute {
+                            offset: 52,
+                            shader_location: 6,
+                            format: VertexFormat::Unorm8x4,
+                        },
+                    ],
+                };
+                let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                    label: "hiz_prepass_pipeline_3d".to_owned(),
+                    shader: prepass_shader,
+                    vertex_entry: "vs_ssao_prepass".to_owned(),
+                    fragment_entry: Some("fs_ssao_prepass".to_owned()),
+                    bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                    vertex_buffers: vec![hiz_vtx_layout.clone(), instance_idx_layout.clone()],
+                    color_targets: vec![ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: BlendMode::Opaque,
+                    }],
+                    depth: Some(DepthState {
+                        format: TextureFormat::Depth24Plus,
+                        depth_write: true,
+                        depth_compare: CompareOp::LessEqual,
+                        ..DepthState::default()
+                    }),
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::Back,
+                    sample_count: 1,
+                })?;
+                let prepass_double_sided_pipeline =
+                    gpu.create_render_pipeline(&RenderPipelineDesc {
+                        label: "hiz_prepass_double_sided_pipeline_3d".to_owned(),
+                        shader: prepass_shader,
+                        vertex_entry: "vs_ssao_prepass".to_owned(),
+                        fragment_entry: Some("fs_ssao_prepass".to_owned()),
+                        bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                        vertex_buffers: vec![hiz_vtx_layout, instance_idx_layout],
+                        color_targets: vec![ColorTargetState {
+                            format: TextureFormat::Rgba8Unorm,
+                            blend: BlendMode::Opaque,
+                        }],
+                        depth: Some(DepthState {
+                            format: TextureFormat::Depth24Plus,
+                            depth_write: true,
+                            depth_compare: CompareOp::LessEqual,
+                            ..DepthState::default()
+                        }),
+                        topology: PrimitiveTopology::TriangleList,
+                        cull_mode: CullMode::None,
+                        sample_count: 1,
+                    })?;
+
+                let build_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                    label: "hiz_build_bgl_3d".to_owned(),
+                    entries: vec![
+                        BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: ShaderStages::COMPUTE,
+                            kind: BindingKind::UniformBuffer,
+                            array_count: None,
+                        },
+                        BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: ShaderStages::COMPUTE,
+                            kind: BindingKind::Texture2d,
+                            array_count: None,
+                        },
+                        BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: ShaderStages::COMPUTE,
+                            kind: BindingKind::StorageBufferReadWrite,
+                            array_count: None,
+                        },
+                    ],
+                })?;
+                let mut level_ubos_vec = Vec::with_capacity(7);
+                let mut level_bgs_vec = Vec::with_capacity(7);
+                for lvl in 0..7usize {
+                    let u = if lvl == 0 {
+                        HiZBuildUniform3d {
+                            src_dim: HIZ_BASE_DIM,
+                            dst_dim: HIZ_BASE_DIM,
+                            src_offset: 0,
+                            dst_offset: 0,
+                            is_base_level: 1,
+                            _pad0: 0,
+                            _pad1: 0,
+                            _pad2: 0,
+                        }
+                    } else {
+                        HiZBuildUniform3d {
+                            src_dim: HIZ_LEVEL_DIMS[lvl - 1],
+                            dst_dim: HIZ_LEVEL_DIMS[lvl],
+                            src_offset: HIZ_LEVEL_OFFSETS[lvl - 1],
+                            dst_offset: HIZ_LEVEL_OFFSETS[lvl],
+                            is_base_level: 0,
+                            _pad0: 0,
+                            _pad1: 0,
+                            _pad2: 0,
+                        }
+                    };
+                    let ubo = gpu.create_buffer_init(
+                        format!("hiz_build_ubo_lvl{lvl}_3d"),
+                        BufferUsage::UNIFORM,
+                        bytemuck::bytes_of(&u),
+                    )?;
+                    let bg = gpu.create_bind_group(&BindGroupDesc {
+                        label: format!("hiz_build_bg_lvl{lvl}_3d"),
+                        layout: build_bgl,
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Buffer {
+                                    buffer: ubo,
+                                    offset: 0,
+                                    size: None,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Texture(prepass_tex),
+                            },
+                            BindGroupEntry {
+                                binding: 2,
+                                resource: BindingResource::Buffer {
+                                    buffer: hiz_pyramid_buf,
+                                    offset: 0,
+                                    size: None,
+                                },
+                            },
+                        ],
+                    })?;
+                    level_ubos_vec.push(ubo);
+                    level_bgs_vec.push(bg);
+                }
+                let level_ubos: [BufferHandle; 7] = level_ubos_vec.try_into().map_err(|_| {
+                    GpuError::InvalidDescriptor {
+                        field: "hiz_level_ubos",
+                        detail: "expected 7 Hi-Z mip uniform buffers".to_owned(),
+                    }
+                })?;
+                let level_bgs: [BindGroupHandle; 7] = level_bgs_vec.try_into().map_err(|_| {
+                    GpuError::InvalidDescriptor {
+                        field: "hiz_level_bgs",
+                        detail: "expected 7 Hi-Z mip bind groups".to_owned(),
+                    }
+                })?;
+                let build_shader = gpu.create_shader(&ShaderDesc {
+                    label: "hiz_build_compute_3d".to_owned(),
+                    wgsl: HIZ_BUILD_COMPUTE_WGSL.to_owned(),
+                })?;
+                let build_pipeline = gpu.create_compute_pipeline(&ComputePipelineDesc {
+                    label: "hiz_build_pipeline_3d".to_owned(),
+                    shader: build_shader,
+                    entry_point: "cs_hiz_build".to_owned(),
+                    bind_group_layouts: vec![build_bgl],
+                })?;
+                Some(HiZBuildResources {
+                    prepass_tex,
+                    prepass_depth_tex,
+                    prepass_frame_bgl,
+                    prepass_frame_bg,
+                    prepass_shader,
+                    prepass_pipeline,
+                    prepass_double_sided_pipeline,
+                    level_ubos,
+                    build_bgl,
+                    level_bgs,
+                    build_shader,
+                    build_pipeline,
+                })
+            } else {
+                None
+            };
+
+            (
+                Some(ComputeFrustumCullResources {
+                    cull_uniform_buf,
+                    cull_objects_buf,
+                    indirect_draws_buf,
+                    hiz_pyramid_buf,
+                    cull_bgl,
+                    cull_bg,
+                    cull_shader,
+                    cull_pipeline,
+                }),
+                hiz_build,
+            )
         } else {
-            None
+            (None, None)
         };
 
         // 8c. Camera-relative 3D debug line & gizmo pipelines (depth-tested + X-ray overlay)
@@ -5139,6 +5427,7 @@ impl Renderer3d {
             tonemap_present_pipeline,
             compute_clusters,
             compute_frustum_cull,
+            hiz_build,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -6250,6 +6539,23 @@ impl Renderer3d {
             .map(|c| c.indirect_draws_buf)
     }
 
+    /// Returns the GPU 7-level `64x64` Hi-Z max-depth pyramid storage buffer (`5,461` `f32`s)
+    /// when GPU Hi-Z occlusion culling is enabled on `Tier1+`.
+    #[must_use]
+    pub fn hiz_pyramid_buffer(&self) -> Option<BufferHandle> {
+        self.compute_frustum_cull
+            .as_ref()
+            .filter(|_| self.hiz_build.is_some())
+            .map(|c| c.hiz_pyramid_buf)
+    }
+
+    /// Returns the `64x64` `Rgba8Unorm` packed linear-depth Hi-Z prepass texture when GPU Hi-Z
+    /// occlusion culling is enabled on `Tier1+` (for parity readback tests).
+    #[must_use]
+    pub fn hiz_prepass_texture(&self) -> Option<TextureHandle> {
+        self.hiz_build.as_ref().map(|h| h.prepass_tex)
+    }
+
     fn pack_object_uniform(
         &self,
         model: Mat4,
@@ -6847,14 +7153,17 @@ impl Renderer3d {
             gpu.write_buffer(self.cluster_masks_buf, 0, bytemuck::bytes_of(&masks))?;
         }
 
-        // 4b. Frustum culling inputs (Tier1+ GPU @compute -> indirect buffer; Tier0 CPU fallback).
+        // 4b. Frustum + optional Hi-Z occlusion culling inputs (Tier1+ GPU @compute; Tier0 CPU fallback).
+        let used_gpu_hiz_occlusion = self.compute_frustum_cull.is_some() && self.hiz_build.is_some();
         let cpu_cull_batch = if let Some(fcull) = &self.compute_frustum_cull {
             let fcull_u = FrustumCullUniform3d {
                 planes: frustum_planes.planes,
+                view: view.to_cols_array_2d(),
+                proj_params: [1.0 / tan_x.max(1e-4), 1.0 / tan_y.max(1e-4), near, far],
                 item_count: active_items_u32,
+                hiz_enabled: u32::from(used_gpu_hiz_occlusion),
+                hiz_bias: DEFAULT_HIZ_DEPTH_BIAS,
                 _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
             };
             gpu.write_buffer(fcull.cull_uniform_buf, 0, bytemuck::bytes_of(&fcull_u))?;
             gpu.write_buffer(fcull.cull_objects_buf, 0, bytemuck::bytes_of(&cull_objects))?;
@@ -6998,7 +7307,119 @@ impl Renderer3d {
             })?;
         }
 
-        // Pass B2: Tier1+ @compute frustum culling -> IndirectBatch3d (DrawIndexedIndirectArgs)
+        // Pass B1: Tier1+ 64x64 opaque linear-depth prepass + 7-level Hi-Z max-depth pyramid
+        if let Some(hiz) = &self.hiz_build {
+            let hiz_prepass_desc = RenderPassDesc {
+                label: "hiz_prepass_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    hiz.prepass_tex,
+                    ClearColor {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: Some(DepthAttachment::clear(hiz.prepass_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &hiz_prepass_desc, |pass| {
+                let mut hiz_is_ds = false;
+                pass.set_pipeline(hiz.prepass_pipeline)?;
+                pass.set_bind_group(0, hiz.prepass_frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        // Only fully opaque geometry acts as Hi-Z occluders so alpha-cutout foliage
+                        // and transparent glass never falsely occlude objects behind them.
+                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        let sph = cull_objects.items[i].sphere_center_radius;
+                        if !frustum_planes.sphere_visible([sph[0], sph[1], sph[2]], sph[3]) {
+                            continue;
+                        }
+                        if item.material.double_sided != hiz_is_ds {
+                            hiz_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if hiz_is_ds {
+                                hiz.prepass_double_sided_pipeline
+                            } else {
+                                hiz.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "hiz_prepass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
+                        || batch.visible_count == 0
+                    {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != hiz_is_ds {
+                            hiz_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if hiz_is_ds {
+                                hiz.prepass_double_sided_pipeline
+                            } else {
+                                hiz.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                Ok(())
+            })?;
+
+            // Separate compute passes guarantee WebGPU/Vulkan storage read-after-write barriers
+            // between consecutive mip levels (64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1).
+            for (lvl, (&bg, &dim)) in hiz
+                .level_bgs
+                .iter()
+                .zip(HIZ_LEVEL_DIMS.iter())
+                .enumerate()
+            {
+                let wg = dim.div_ceil(8);
+                enc.compute_pass(gpu, &format!("hiz_build_lvl{lvl}_3d"), |cpass| {
+                    cpass.set_pipeline(hiz.build_pipeline)?;
+                    cpass.set_bind_group(0, bg)?;
+                    cpass.dispatch(wg, wg, 1)?;
+                    Ok(())
+                })?;
+            }
+        }
+
+        // Pass B2: Tier1+ @compute frustum + Hi-Z occlusion culling -> IndirectBatch3d
         if let Some(fcull) = &self.compute_frustum_cull {
             enc.compute_pass(gpu, "frustum_cull_3d", |cpass| {
                 cpass.set_pipeline(fcull.cull_pipeline)?;
@@ -7804,6 +8225,7 @@ impl Renderer3d {
                 msaa_samples: self.active_msaa_samples,
                 used_compute_clusters: self.use_compute_clusters,
                 used_gpu_frustum_culling: self.compute_frustum_cull.is_some(),
+                used_gpu_hiz_occlusion,
                 cpu_culled_items,
                 shadows_enabled,
                 ssao_enabled,
@@ -7876,11 +8298,30 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        if let Some(hiz) = self.hiz_build.take() {
+            gpu.destroy_compute_pipeline(hiz.build_pipeline)?;
+            gpu.destroy_shader(hiz.build_shader)?;
+            for bg in hiz.level_bgs {
+                gpu.destroy_bind_group(bg)?;
+            }
+            gpu.destroy_bind_group_layout(hiz.build_bgl)?;
+            for ubo in hiz.level_ubos {
+                gpu.destroy_buffer(ubo)?;
+            }
+            gpu.destroy_render_pipeline(hiz.prepass_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(hiz.prepass_pipeline)?;
+            gpu.destroy_shader(hiz.prepass_shader)?;
+            gpu.destroy_bind_group(hiz.prepass_frame_bg)?;
+            gpu.destroy_bind_group_layout(hiz.prepass_frame_bgl)?;
+            gpu.destroy_texture(hiz.prepass_depth_tex)?;
+            gpu.destroy_texture(hiz.prepass_tex)?;
+        }
         if let Some(fc) = self.compute_frustum_cull.take() {
             gpu.destroy_compute_pipeline(fc.cull_pipeline)?;
             gpu.destroy_shader(fc.cull_shader)?;
             gpu.destroy_bind_group(fc.cull_bg)?;
             gpu.destroy_bind_group_layout(fc.cull_bgl)?;
+            gpu.destroy_buffer(fc.hiz_pyramid_buf)?;
             gpu.destroy_buffer(fc.indirect_draws_buf)?;
             gpu.destroy_buffer(fc.cull_objects_buf)?;
             gpu.destroy_buffer(fc.cull_uniform_buf)?;
@@ -8590,6 +9031,31 @@ mod shader_contract_tests {
             .assert_struct_layout::<ClusterMasks3d>("ClusterMasks3d", cluster_fields)
             .unwrap();
 
+        let hiz_build_val = validate_contract(&ShaderContract {
+            name: "hiz_build_compute_3d".to_owned(),
+            tier: ShaderTier::WebGpuCore,
+            wgsl: HIZ_BUILD_COMPUTE_WGSL.to_owned(),
+            entry_points: vec![EntryPointSpec::new(ShaderStage::Compute, "cs_hiz_build")],
+            fallback_shader: Some("HiZPyramid3d::build_from_packed_depth_64x64".to_owned()),
+            ..ShaderContract::default()
+        })
+        .expect("hiz_build_compute_3d must validate for Tier1+");
+        hiz_build_val
+            .assert_struct_layout::<HiZBuildUniform3d>(
+                "HiZBuildUniform3d",
+                &[
+                    ("src_dim", offset_of!(HiZBuildUniform3d, src_dim)),
+                    ("dst_dim", offset_of!(HiZBuildUniform3d, dst_dim)),
+                    ("src_offset", offset_of!(HiZBuildUniform3d, src_offset)),
+                    ("dst_offset", offset_of!(HiZBuildUniform3d, dst_offset)),
+                    ("is_base_level", offset_of!(HiZBuildUniform3d, is_base_level)),
+                    ("_pad0", offset_of!(HiZBuildUniform3d, _pad0)),
+                    ("_pad1", offset_of!(HiZBuildUniform3d, _pad1)),
+                    ("_pad2", offset_of!(HiZBuildUniform3d, _pad2)),
+                ],
+            )
+            .unwrap();
+
         let frustum_cull_val = validate_contract(&ShaderContract {
             name: "frustum_cull_compute_3d".to_owned(),
             tier: ShaderTier::WebGpuCore,
@@ -8604,10 +9070,12 @@ mod shader_contract_tests {
                 "FrustumCullUniform3d",
                 &[
                     ("planes", offset_of!(FrustumCullUniform3d, planes)),
+                    ("view", offset_of!(FrustumCullUniform3d, view)),
+                    ("proj_params", offset_of!(FrustumCullUniform3d, proj_params)),
                     ("item_count", offset_of!(FrustumCullUniform3d, item_count)),
+                    ("hiz_enabled", offset_of!(FrustumCullUniform3d, hiz_enabled)),
+                    ("hiz_bias", offset_of!(FrustumCullUniform3d, hiz_bias)),
                     ("_pad0", offset_of!(FrustumCullUniform3d, _pad0)),
-                    ("_pad1", offset_of!(FrustumCullUniform3d, _pad1)),
-                    ("_pad2", offset_of!(FrustumCullUniform3d, _pad2)),
                 ],
             )
             .unwrap();

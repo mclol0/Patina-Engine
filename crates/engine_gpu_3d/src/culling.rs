@@ -1,11 +1,16 @@
-//! Dual-tier GPU compute + CPU fallback frustum culling for `engine_gpu_3d`.
+//! Dual-tier GPU compute + CPU fallback frustum and Hierarchical-Z (Hi-Z) occlusion culling
+//! for `engine_gpu_3d`.
 //!
 //! - On `Tier1WebGpuCore+` (with `has_compute && has_storage_buffers && has_indirect_draw`):
-//!   dispatches [`FRUSTUM_CULL_COMPUTE_WGSL`] (`@compute @workgroup_size(64)`) to write
-//!   [`IndirectBatch3d`] (`128 x DrawIndexedIndirectArgs`: 64 Forward+ + 64 CelOutline)
-//!   directly into a GPU `STORAGE | INDIRECT` buffer consumed by `draw_indexed_indirect`.
-//! - On `Tier0WebGl2Compat`: executes the bit-exact CPU reference [`cull_objects_cpu`] and
-//!   skips invisible objects directly without indirect draw calls.
+//!   - Optionally renders a lightweight `64x64` opaque linear-depth prepass and dispatches
+//!     [`HIZ_BUILD_COMPUTE_WGSL`] across 7 mip levels (`64x64 -> 1x1`, `5,461` `f32` max-depth
+//!     texels) into a flat GPU storage pyramid.
+//!   - Dispatches [`FRUSTUM_CULL_COMPUTE_WGSL`] (`@compute @workgroup_size(64)`) to perform
+//!     6-plane frustum culling plus optional conservative Hi-Z occlusion culling and write
+//!     [`IndirectBatch3d`] (`128 x DrawIndexedIndirectArgs`: 64 Forward+ + 64 CelOutline)
+//!     directly into a GPU `STORAGE | INDIRECT` buffer consumed by `draw_indexed_indirect`.
+//! - On `Tier0WebGl2Compat`: executes the bit-exact CPU reference [`cull_objects_cpu`] (and
+//!   [`cull_objects_with_hiz_cpu`] when supplied a [`HiZPyramid3d`]) without indirect draw calls.
 
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::DrawIndexedIndirectArgs;
@@ -13,6 +18,27 @@ use glam::{Mat4, Vec3, Vec4};
 
 /// Maximum cullable draw items matching [`crate::MAX_OBJECTS_3D`].
 pub const MAX_CULL_OBJECTS_3D: u32 = 64;
+
+/// Square base dimension (level 0) of the Hi-Z occlusion depth pyramid in texels (`64x64`).
+pub const HIZ_BASE_DIM: u32 = 64;
+
+/// Number of mip levels in the `64x64 -> 1x1` Hi-Z depth pyramid (`64, 32, 16, 8, 4, 2, 1`).
+pub const HIZ_LEVEL_COUNT: u32 = 7;
+
+/// Total `f32` texels across all 7 mip levels (`4096 + 1024 + 256 + 64 + 16 + 4 + 1`).
+pub const HIZ_TOTAL_TEXELS: u32 = 5461;
+
+/// Byte size (`u64`) of the flat GPU Hi-Z storage buffer (`5,461 * 4 = 21,844` bytes).
+pub const HIZ_BUFFER_SIZE_BYTES: u64 = (HIZ_TOTAL_TEXELS as u64) * 4;
+
+/// Starting element offset for each Hi-Z pyramid mip level `0..7`.
+pub const HIZ_LEVEL_OFFSETS: [u32; 7] = [0, 4096, 5120, 5376, 5440, 5456, 5460];
+
+/// Square texel dimension for each Hi-Z pyramid mip level `0..7`.
+pub const HIZ_LEVEL_DIMS: [u32; 7] = [64, 32, 16, 8, 4, 2, 1];
+
+/// Default conservative normalized linear depth bias (`0.002` of `far`) preventing self-occlusion.
+pub const DEFAULT_HIZ_DEPTH_BIAS: f32 = 0.002;
 
 /// Six inward-facing unit camera frustum planes extracted from a `[0, 1]` Z `view_proj` matrix.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -66,14 +92,40 @@ impl FrustumPlanes3d {
     }
 }
 
-/// Per-frame frustum culling uniform (`112` bytes).
+/// Per-frame frustum + optional Hi-Z occlusion culling uniform (`192` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct FrustumCullUniform3d {
     /// Six normalized frustum planes (`[nx, ny, nz, d]`).
     pub planes: [[f32; 4]; 6],
+    /// Camera-relative right-handed view matrix (column-major).
+    pub view: [[f32; 4]; 4],
+    /// Perspective projection & clip parameters `[P00, P11, near, far]`.
+    pub proj_params: [f32; 4],
     /// Number of active submitted items (`<= 64`).
     pub item_count: u32,
+    /// `1` when conservative Hi-Z occlusion culling is enabled, `0` for frustum-only.
+    pub hiz_enabled: u32,
+    /// Conservative normalized linear depth bias (`0.002` default) preventing self-occlusion.
+    pub hiz_bias: f32,
+    /// Explicit alignment padding.
+    pub _pad0: u32,
+}
+
+/// Per-mip Hi-Z pyramid construction uniform (`32` bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct HiZBuildUniform3d {
+    /// Source mip square dimension in texels (`64` down to `2`).
+    pub src_dim: u32,
+    /// Destination mip square dimension in texels (`64` down to `1`).
+    pub dst_dim: u32,
+    /// Starting element offset of the source mip in `hiz_pyramid`.
+    pub src_offset: u32,
+    /// Starting element offset of the destination mip in `hiz_pyramid`.
+    pub dst_offset: u32,
+    /// `1` for base mip 0 extraction from `prepass_tex`, `0` for 2x2 max downsampling.
+    pub is_base_level: u32,
     /// Explicit alignment padding.
     pub _pad0: u32,
     /// Explicit alignment padding.
@@ -164,11 +216,200 @@ impl IndirectBatch3d {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FrustumCullUniform3d>() == 112);
+    assert!(std::mem::size_of::<FrustumCullUniform3d>() == 192);
+    assert!(std::mem::size_of::<HiZBuildUniform3d>() == 32);
     assert!(std::mem::size_of::<CullObjectGpu3d>() == 32);
     assert!(std::mem::size_of::<CullObjectTable3d>() == 2048);
     assert!(std::mem::size_of::<IndirectBatch3d>() == 2560);
 };
+
+#[inline]
+fn uv_to_hiz_coord(uv: f32, dim: u32) -> u32 {
+    let clamped = uv.clamp(0.0, 1.0);
+    let dim_f = f32::from(u16::try_from(dim.min(HIZ_BASE_DIM)).unwrap_or(1));
+    let scaled = (clamped * dim_f).floor();
+    // Proof of bound: clamped in [0.0, 1.0] and dim_f in [1.0, 64.0], so scaled is an
+    // exact integer in [0.0, 64.0], strictly within u32 range without sign loss or truncation.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = scaled as u32;
+    idx.min(dim.saturating_sub(1))
+}
+
+/// CPU mirror of the 7-level `64x64 -> 1x1` Hierarchical-Z max-depth pyramid (`5,461` `f32`s).
+///
+/// Each texel stores the conservative maximum normalized linear view depth (`z_view / far`,
+/// clamped to `[0.0, 1.0]`, where `1.0` represents sky / unoccluded far plane).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HiZPyramid3d {
+    /// Flat pyramid texel array matching `HIZ_LEVEL_OFFSETS` (`len == 5461`).
+    pub data: Vec<f32>,
+}
+
+impl Default for HiZPyramid3d {
+    fn default() -> Self {
+        Self {
+            data: vec![1.0; usize::try_from(HIZ_TOTAL_TEXELS).unwrap_or(5461)],
+        }
+    }
+}
+
+impl HiZPyramid3d {
+    /// Builds a 7-level max-depth Hi-Z pyramid from a `64x64` `Rgba8Unorm` linear-depth prepass
+    /// image (matching `SSAO_PREPASS_WGSL`, where `B` = high byte and `A` = low byte of `d_norm`).
+    ///
+    /// Returns `Err` if `rgba8.len() != 64 * 64 * 4`.
+    pub fn build_from_packed_depth_64x64(rgba8: &[u8]) -> Result<Self, &'static str> {
+        let base_texels = usize::try_from(HIZ_BASE_DIM * HIZ_BASE_DIM).unwrap_or(4096);
+        let expected_bytes = base_texels.saturating_mul(4);
+        if rgba8.len() != expected_bytes {
+            return Err("Hi-Z base prepass must be exactly 64x64 RGBA8 (16,384 bytes)");
+        }
+        let mut level0 = vec![1.0f32; base_texels];
+        for (dst, px) in level0.iter_mut().zip(rgba8.as_chunks::<4>().0.iter()) {
+            let d_hi = f32::from(px[2]) / 255.0;
+            let d_lo = f32::from(px[3]) / 255.0;
+            *dst = (d_hi + d_lo / 255.0).min(1.0);
+        }
+        Self::build_from_base_depths(&level0)
+    }
+
+    /// Builds a 7-level conservative max-depth Hi-Z pyramid from `64x64` normalized linear depths.
+    ///
+    /// Returns `Err` if `level0.len() != 4096`.
+    pub fn build_from_base_depths(level0: &[f32]) -> Result<Self, &'static str> {
+        let base_texels = usize::try_from(HIZ_BASE_DIM * HIZ_BASE_DIM).unwrap_or(4096);
+        if level0.len() != base_texels {
+            return Err("Hi-Z level 0 must contain exactly 64x64 = 4,096 depth values");
+        }
+        let total = usize::try_from(HIZ_TOTAL_TEXELS).unwrap_or(5461);
+        let mut data = vec![1.0f32; total];
+        for (dst, &src) in data[..base_texels].iter_mut().zip(level0.iter()) {
+            *dst = src.clamp(0.0, 1.0);
+        }
+
+        for level in 1..usize::try_from(HIZ_LEVEL_COUNT).unwrap_or(7) {
+            let src_dim = usize::try_from(HIZ_LEVEL_DIMS[level - 1]).unwrap_or(1);
+            let dst_dim = usize::try_from(HIZ_LEVEL_DIMS[level]).unwrap_or(1);
+            let src_off = usize::try_from(HIZ_LEVEL_OFFSETS[level - 1]).unwrap_or(0);
+            let dst_off = usize::try_from(HIZ_LEVEL_OFFSETS[level]).unwrap_or(0);
+            for y in 0..dst_dim {
+                let sy = y * 2;
+                let sy1 = (sy + 1).min(src_dim - 1);
+                for x in 0..dst_dim {
+                    let sx = x * 2;
+                    let sx1 = (sx + 1).min(src_dim - 1);
+                    let d00 = data[src_off + sy * src_dim + sx];
+                    let d10 = data[src_off + sy * src_dim + sx1];
+                    let d01 = data[src_off + sy1 * src_dim + sx];
+                    let d11 = data[src_off + sy1 * src_dim + sx1];
+                    data[dst_off + y * dst_dim + x] = d00.max(d10).max(d01.max(d11));
+                }
+            }
+        }
+        Ok(Self { data })
+    }
+
+    /// Reads the stored conservative maximum normalized depth at `(mip, x, y)`.
+    #[must_use]
+    pub fn sample(&self, mip: u32, x: u32, y: u32) -> f32 {
+        let m = usize::try_from(mip.min(HIZ_LEVEL_COUNT - 1)).unwrap_or(0);
+        let dim = HIZ_LEVEL_DIMS[m];
+        let cx = x.min(dim - 1);
+        let cy = y.min(dim - 1);
+        let idx = usize::try_from(HIZ_LEVEL_OFFSETS[m] + cy * dim + cx).unwrap_or(0);
+        self.data.get(idx).copied().unwrap_or(1.0)
+    }
+
+    /// Tests whether a camera-relative bounding sphere `(center_rel, radius)` is conservatively
+    /// occluded by this `64x64` max-depth Hi-Z pyramid.
+    ///
+    /// Matches the Hi-Z test inside [`FRUSTUM_CULL_COMPUTE_WGSL`] identically.
+    #[must_use]
+    pub fn sphere_occluded(
+        &self,
+        center_rel: [f32; 3],
+        radius: f32,
+        view: Mat4,
+        proj_params: [f32; 4],
+        hiz_bias: f32,
+    ) -> bool {
+        let r = radius.max(0.0);
+        let view_c = view.transform_point3(Vec3::from_array(center_rel));
+        let cz = -view_c.z;
+        let near = proj_params[2].max(0.01);
+        let far = proj_params[3].max(near + 0.5);
+        let z_near = cz - r;
+        if z_near <= near * 1.15 {
+            return false;
+        }
+
+        let p00 = proj_params[0];
+        let p11 = proj_params[1];
+
+        let cx = view_c.x;
+        let len_xz_sq = cx * cx + cz * cz;
+        let t_x = (len_xz_sq - r * r).max(1e-12).sqrt();
+        let d_left = cz * t_x + r * cx;
+        let d_right = cz * t_x - r * cx;
+        let ndc_min_x = if d_left > 1e-6 {
+            (((cx * t_x - r * cz) / d_left) * p00).clamp(-1.0, 1.0)
+        } else {
+            -1.0
+        };
+        let ndc_max_x = if d_right > 1e-6 {
+            (((cx * t_x + r * cz) / d_right) * p00).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let cy = view_c.y;
+        let len_yz_sq = cy * cy + cz * cz;
+        let t_y = (len_yz_sq - r * r).max(1e-12).sqrt();
+        let d_bot = cz * t_y + r * cy;
+        let d_top = cz * t_y - r * cy;
+        let ndc_min_y = if d_bot > 1e-6 {
+            (((cy * t_y - r * cz) / d_bot) * p11).clamp(-1.0, 1.0)
+        } else {
+            -1.0
+        };
+        let ndc_max_y = if d_top > 1e-6 {
+            (((cy * t_y + r * cz) / d_top) * p11).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let half_texel = 0.5 / 64.0_f32;
+        let u_min = (ndc_min_x * 0.5 + 0.5 - half_texel).clamp(0.0, 1.0);
+        let u_max = (ndc_max_x * 0.5 + 0.5 + half_texel).clamp(0.0, 1.0);
+        let v_min = (0.5 - ndc_max_y * 0.5 - half_texel).clamp(0.0, 1.0);
+        let v_max = (0.5 - ndc_min_y * 0.5 + half_texel).clamp(0.0, 1.0);
+
+        let mut chosen_mip = HIZ_LEVEL_COUNT - 1;
+        let mut x0 = 0u32;
+        let mut x1 = 0u32;
+        let mut y0 = 0u32;
+        let mut y1 = 0u32;
+        for m in 0..HIZ_LEVEL_COUNT {
+            let dim = HIZ_BASE_DIM >> m;
+            x0 = uv_to_hiz_coord(u_min, dim);
+            x1 = uv_to_hiz_coord(u_max, dim);
+            y0 = uv_to_hiz_coord(v_min, dim);
+            y1 = uv_to_hiz_coord(v_max, dim);
+            chosen_mip = m;
+            if x1.saturating_sub(x0) <= 1 && y1.saturating_sub(y0) <= 1 {
+                break;
+            }
+        }
+
+        let d00 = self.sample(chosen_mip, x0, y0);
+        let d10 = self.sample(chosen_mip, x1, y0);
+        let d01 = self.sample(chosen_mip, x0, y1);
+        let d11 = self.sample(chosen_mip, x1, y1);
+        let max_hiz = d00.max(d10).max(d01.max(d11));
+        let sphere_near_norm = z_near / far;
+        sphere_near_norm > max_hiz + hiz_bias.max(0.0)
+    }
+}
 
 /// Transforms a local-space mesh bounding sphere `(center, radius)` by `model` (with extra margin
 /// for skinned meshes whose bone animation can bend beyond the rest-pose bounding sphere).
@@ -190,12 +431,35 @@ pub fn world_bounding_sphere_from_model(
     [world_center.x, world_center.y, world_center.z, world_radius]
 }
 
-/// Bit-exact CPU reference frustum culling matching [`FRUSTUM_CULL_COMPUTE_WGSL`].
+/// Bit-exact CPU reference frustum culling matching [`FRUSTUM_CULL_COMPUTE_WGSL`] with Hi-Z disabled.
 #[must_use]
 pub fn cull_objects_cpu(
     frustum: &FrustumPlanes3d,
     table: &CullObjectTable3d,
     item_count: u32,
+) -> IndirectBatch3d {
+    cull_objects_with_hiz_cpu(
+        frustum,
+        table,
+        item_count,
+        None,
+        Mat4::IDENTITY,
+        [1.0, 1.0, 0.1, 100.0],
+        DEFAULT_HIZ_DEPTH_BIAS,
+    )
+}
+
+/// Bit-exact CPU reference frustum + optional conservative Hi-Z occlusion culling matching
+/// [`FRUSTUM_CULL_COMPUTE_WGSL`].
+#[must_use]
+pub fn cull_objects_with_hiz_cpu(
+    frustum: &FrustumPlanes3d,
+    table: &CullObjectTable3d,
+    item_count: u32,
+    hiz: Option<&HiZPyramid3d>,
+    view: Mat4,
+    proj_params: [f32; 4],
+    hiz_bias: f32,
 ) -> IndirectBatch3d {
     let mut out = IndirectBatch3d::default();
     let active = usize::try_from(item_count.min(MAX_CULL_OBJECTS_3D)).unwrap_or(0);
@@ -207,7 +471,13 @@ pub fn cull_objects_cpu(
             obj.sphere_center_radius[2],
         ];
         let radius = obj.sphere_center_radius[3];
-        let visible = frustum.sphere_visible(center, radius);
+        let mut visible = frustum.sphere_visible(center, radius);
+        if visible
+            && let Some(pyramid) = hiz
+            && pyramid.sphere_occluded(center, radius, view, proj_params, hiz_bias)
+        {
+            visible = false;
+        }
         let fwd_instances = u32::from(visible);
         let out_instances = u32::from(visible && obj.has_outline != 0);
         out.forward[idx] = DrawIndexedIndirectArgs {
@@ -228,15 +498,62 @@ pub fn cull_objects_cpu(
     out
 }
 
-/// `Tier1WebGpuCore+` `@compute` frustum culling shader writing [`IndirectBatch3d`]
-/// (`128 x DrawIndexedIndirectArgs`) directly for `draw_indexed_indirect`.
-pub const FRUSTUM_CULL_COMPUTE_WGSL: &str = r#"
-struct FrustumCullUniform3d {
-    planes: array<vec4<f32>, 6>,
-    item_count: u32,
+/// `Tier1WebGpuCore+` `@compute` shader that builds the 7-level `64x64 -> 1x1` conservative
+/// max-depth Hi-Z storage pyramid (`5,461` `f32` texels) from the `64x64` packed linear-depth
+/// prepass texture (`SSAO_PREPASS_WGSL`).
+pub const HIZ_BUILD_COMPUTE_WGSL: &str = r#"
+struct HiZBuildUniform3d {
+    src_dim: u32,
+    dst_dim: u32,
+    src_offset: u32,
+    dst_offset: u32,
+    is_base_level: u32,
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> hiz_u: HiZBuildUniform3d;
+@group(0) @binding(1) var prepass_tex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> hiz_pyramid: array<f32, 5461>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_hiz_build(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= hiz_u.dst_dim || gid.y >= hiz_u.dst_dim) {
+        return;
+    }
+    var max_d: f32 = 1.0;
+    if (hiz_u.is_base_level != 0u) {
+        let texel = textureLoad(prepass_tex, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+        max_d = min(texel.b + texel.a / 255.0, 1.0);
+    } else {
+        let sx = gid.x * 2u;
+        let sy = gid.y * 2u;
+        let sdim = hiz_u.src_dim;
+        let sx1 = min(sx + 1u, sdim - 1u);
+        let sy1 = min(sy + 1u, sdim - 1u);
+        let base = hiz_u.src_offset;
+        let d00 = hiz_pyramid[base + sy * sdim + sx];
+        let d10 = hiz_pyramid[base + sy * sdim + sx1];
+        let d01 = hiz_pyramid[base + sy1 * sdim + sx];
+        let d11 = hiz_pyramid[base + sy1 * sdim + sx1];
+        max_d = max(max(d00, d10), max(d01, d11));
+    }
+    hiz_pyramid[hiz_u.dst_offset + gid.y * hiz_u.dst_dim + gid.x] = max_d;
+}
+"#;
+
+/// `Tier1WebGpuCore+` `@compute` frustum + optional conservative Hi-Z occlusion culling shader
+/// writing [`IndirectBatch3d`] (`128 x DrawIndexedIndirectArgs`) directly for `draw_indexed_indirect`.
+pub const FRUSTUM_CULL_COMPUTE_WGSL: &str = r#"
+struct FrustumCullUniform3d {
+    planes: array<vec4<f32>, 6>,
+    view: mat4x4<f32>,
+    proj_params: vec4<f32>,
+    item_count: u32,
+    hiz_enabled: u32,
+    hiz_bias: f32,
+    _pad0: u32,
 };
 
 struct CullObjectGpu3d {
@@ -267,6 +584,96 @@ struct IndirectBatch3d {
 @group(0) @binding(0) var<uniform> cull_u: FrustumCullUniform3d;
 @group(0) @binding(1) var<uniform> cull_objects: CullObjectTable3d;
 @group(0) @binding(2) var<storage, read_write> indirect: IndirectBatch3d;
+@group(0) @binding(3) var<storage, read> hiz_pyramid: array<f32, 5461>;
+
+fn hiz_level_offset(mip: u32) -> u32 {
+    switch mip {
+        case 0u: { return 0u; }
+        case 1u: { return 4096u; }
+        case 2u: { return 5120u; }
+        case 3u: { return 5376u; }
+        case 4u: { return 5440u; }
+        case 5u: { return 5456u; }
+        default: { return 5460u; }
+    }
+}
+
+fn sphere_occluded_hiz(center_rel: vec3<f32>, radius: f32) -> bool {
+    let view_c = (cull_u.view * vec4<f32>(center_rel, 1.0)).xyz;
+    let cz = -view_c.z;
+    let near_plane = max(cull_u.proj_params.z, 0.01);
+    let far_plane = max(cull_u.proj_params.w, near_plane + 0.5);
+    let z_near = cz - radius;
+    if (z_near <= near_plane * 1.15) {
+        return false;
+    }
+
+    let p00 = cull_u.proj_params.x;
+    let p11 = cull_u.proj_params.y;
+
+    let cx = view_c.x;
+    let len_xz_sq = cx * cx + cz * cz;
+    let t_x = sqrt(max(len_xz_sq - radius * radius, 1e-12));
+    let d_left = cz * t_x + radius * cx;
+    let d_right = cz * t_x - radius * cx;
+    var ndc_min_x: f32 = -1.0;
+    if (d_left > 1e-6) {
+        ndc_min_x = clamp(((cx * t_x - radius * cz) / d_left) * p00, -1.0, 1.0);
+    }
+    var ndc_max_x: f32 = 1.0;
+    if (d_right > 1e-6) {
+        ndc_max_x = clamp(((cx * t_x + radius * cz) / d_right) * p00, -1.0, 1.0);
+    }
+
+    let cy = view_c.y;
+    let len_yz_sq = cy * cy + cz * cz;
+    let t_y = sqrt(max(len_yz_sq - radius * radius, 1e-12));
+    let d_bot = cz * t_y + radius * cy;
+    let d_top = cz * t_y - radius * cy;
+    var ndc_min_y: f32 = -1.0;
+    if (d_bot > 1e-6) {
+        ndc_min_y = clamp(((cy * t_y - radius * cz) / d_bot) * p11, -1.0, 1.0);
+    }
+    var ndc_max_y: f32 = 1.0;
+    if (d_top > 1e-6) {
+        ndc_max_y = clamp(((cy * t_y + radius * cz) / d_top) * p11, -1.0, 1.0);
+    }
+
+    let half_texel = 0.5 / 64.0;
+    let u_min = clamp(ndc_min_x * 0.5 + 0.5 - half_texel, 0.0, 1.0);
+    let u_max = clamp(ndc_max_x * 0.5 + 0.5 + half_texel, 0.0, 1.0);
+    let v_min = clamp(0.5 - ndc_max_y * 0.5 - half_texel, 0.0, 1.0);
+    let v_max = clamp(0.5 - ndc_min_y * 0.5 + half_texel, 0.0, 1.0);
+
+    var chosen_mip: u32 = 6u;
+    var x0: u32 = 0u;
+    var x1: u32 = 0u;
+    var y0: u32 = 0u;
+    var y1: u32 = 0u;
+    for (var m: u32 = 0u; m < 7u; m = m + 1u) {
+        let dim = 64u >> m;
+        let dim_f = f32(dim);
+        let max_idx = dim - 1u;
+        x0 = min(u32(floor(u_min * dim_f)), max_idx);
+        x1 = min(u32(floor(u_max * dim_f)), max_idx);
+        y0 = min(u32(floor(v_min * dim_f)), max_idx);
+        y1 = min(u32(floor(v_max * dim_f)), max_idx);
+        chosen_mip = m;
+        if ((x1 - x0) <= 1u && (y1 - y0) <= 1u) {
+            break;
+        }
+    }
+
+    let mip_dim = 64u >> chosen_mip;
+    let mip_off = hiz_level_offset(chosen_mip);
+    let d00 = hiz_pyramid[mip_off + y0 * mip_dim + x0];
+    let d10 = hiz_pyramid[mip_off + y0 * mip_dim + x1];
+    let d01 = hiz_pyramid[mip_off + y1 * mip_dim + x0];
+    let d11 = hiz_pyramid[mip_off + y1 * mip_dim + x1];
+    let max_hiz = max(max(d00, d10), max(d01, d11));
+    let sphere_near_norm = z_near / far_plane;
+    return sphere_near_norm > max_hiz + max(cull_u.hiz_bias, 0.0);
+}
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_frustum_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -293,6 +700,11 @@ fn cs_frustum_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
             let pl = cull_u.planes[p];
             let dist = dot(pl.xyz, c) + pl.w;
             if (dist < -r) {
+                visible = false;
+            }
+        }
+        if (visible && cull_u.hiz_enabled != 0u) {
+            if (sphere_occluded_hiz(c, r)) {
                 visible = false;
             }
         }
@@ -373,5 +785,98 @@ mod tests {
         assert_eq!(batch.forward[2].instance_count, 0);
         assert_eq!(batch.forward[3].instance_count, 0);
         assert_eq!(batch.visible_forward_count(4), 1);
+    }
+
+    #[test]
+    fn hiz_pyramid_max_mip_chain_and_conservative_occlusion_work_without_self_culling() {
+        assert!(HiZPyramid3d::build_from_packed_depth_64x64(&[0u8; 16]).is_err());
+        assert!(HiZPyramid3d::build_from_base_depths(&[1.0; 10]).is_err());
+
+        let cam = Camera3d {
+            position_world: [0.0, 1.5, 6.0],
+            target_world: [0.0, 1.5, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.2,
+            far: 50.0,
+        };
+        let aspect = 16.0 / 9.0;
+        let view = cam.view_matrix_camera_relative();
+        let vp = cam.view_proj_camera_relative(aspect);
+        let frustum = FrustumPlanes3d::from_view_proj(vp);
+        let (tan_x, tan_y) = cam.frustum_tangents(aspect);
+        let (near, far) = cam.safe_clip_planes();
+        let proj_params = [1.0 / tan_x, 1.0 / tan_y, near, far];
+
+        // Paint a synthetic solid occluder wall covering the center band u in [16..48), v in [8..56)
+        // at linear depth 5.8 m (d_norm = 5.8 / 50.0 = 0.116), surrounded by sky (1.0).
+        let mut level0 = vec![1.0f32; 64 * 64];
+        let wall_d = 5.8 / far;
+        for y in 8..56 {
+            for x in 16..48 {
+                level0[y * 64 + x] = wall_d;
+            }
+        }
+        let hiz = HiZPyramid3d::build_from_base_depths(&level0).expect("valid 64x64 depth");
+        assert_eq!(hiz.data.len(), 5461);
+        // Root level 6 covers both wall and sky -> max must be 1.0.
+        assert!((hiz.sample(6, 0, 0) - 1.0).abs() < 1e-6);
+        // Interior of wall at mip 2 (16x16, wall covers x in 4..12, y in 2..14) must equal wall_d.
+        assert!((hiz.sample(2, 8, 8) - wall_d).abs() < 1e-6);
+
+        let mut table = CullObjectTable3d::default();
+        // 0: wall itself at z = 0 (z_center = 6.0, R = 2.8) -> z_near = 3.2 < 5.8 -> NEVER self-culls!
+        let wall_rel = cam.relative_position([0.0, 1.5, 0.0]);
+        table.items[0] = CullObjectGpu3d {
+            sphere_center_radius: [wall_rel.x, wall_rel.y, wall_rel.z, 2.8],
+            index_count: 36,
+            has_outline: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        // 1: hidden sphere behind wall at z = -4.0 (z_center = 10.0, R = 0.85, z_near = 9.15 > 5.8) -> OCCLUDED!
+        let hidden_rel = cam.relative_position([0.0, 1.5, -4.0]);
+        table.items[1] = CullObjectGpu3d {
+            sphere_center_radius: [hidden_rel.x, hidden_rel.y, hidden_rel.z, 0.85],
+            index_count: 144,
+            has_outline: 1,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        // 2: peeking sphere off to the right at x = +4.0, z = -4.0 -> projects into sky (1.0) -> VISIBLE!
+        let peek_rel = cam.relative_position([4.0, 1.5, -4.0]);
+        table.items[2] = CullObjectGpu3d {
+            sphere_center_radius: [peek_rel.x, peek_rel.y, peek_rel.z, 0.85],
+            index_count: 144,
+            has_outline: 1,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        // 3: near-plane overlapping sphere in front of camera -> NEVER occluded!
+        let near_rel = cam.relative_position([0.0, 1.5, 5.5]);
+        table.items[3] = CullObjectGpu3d {
+            sphere_center_radius: [near_rel.x, near_rel.y, near_rel.z, 0.6],
+            index_count: 36,
+            has_outline: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+
+        let batch = cull_objects_with_hiz_cpu(
+            &frustum,
+            &table,
+            4,
+            Some(&hiz),
+            view,
+            proj_params,
+            DEFAULT_HIZ_DEPTH_BIAS,
+        );
+        assert_eq!(batch.forward[0].instance_count, 1, "wall must never self-cull");
+        assert_eq!(batch.forward[1].instance_count, 0, "hidden sphere must be Hi-Z occluded");
+        assert_eq!(batch.outline[1].instance_count, 0, "hidden sphere outline must also be culled");
+        assert_eq!(batch.forward[2].instance_count, 1, "peeking sphere must stay visible");
+        assert_eq!(batch.outline[2].instance_count, 1, "peeking sphere outline must stay visible");
+        assert_eq!(batch.forward[3].instance_count, 1, "near-plane sphere must never be culled");
+        assert_eq!(batch.visible_forward_count(4), 3);
     }
 }
