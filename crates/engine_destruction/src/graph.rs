@@ -28,7 +28,7 @@
 //! budgeted steps across ticks, and [`StructureSet`] only analyses structures marked dirty.
 use crate::{
     ids::{BondId, PieceId, StructureId},
-    journal::SaveDiff,
+    journal::{DamageKind, JournalEvent, SaveDiff},
     model::{Issue, Role, StructureDef},
     vector::{V3, add, cross, dot, length, scale, sub},
 };
@@ -36,6 +36,40 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 const UNREACHED: u32 = u32::MAX;
+
+/// A bond breaks after taking damage energy equal to its tensile capacity times this
+/// distance, metres: a game number, so a brick joint takes a few sledgehammer blows and a
+/// concrete column many.
+pub const TOUGHNESS_M: f64 = 1.0e-3;
+
+/// One hit on a structure, as the server accepted it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    /// The piece that was struck.
+    pub piece: PieceId,
+    pub kind: DamageKind,
+    /// Damage energy, joules.
+    pub amount: f32,
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    /// Who or what caused it, chosen by the game.
+    pub source: u64,
+}
+
+impl DamageKind {
+    /// How far from the hit a damage type reaches, metres. Each intact bond within reach
+    /// takes the hit's energy scaled down linearly with distance.
+    #[must_use]
+    pub fn reach_m(self) -> f64 {
+        match self {
+            Self::Bullet => 0.05,
+            Self::Melee | Self::Custom(_) => 0.3,
+            Self::Debris => 0.4,
+            Self::Impact => 0.6,
+            Self::Explosive => 1.5,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Piece {
@@ -57,6 +91,10 @@ struct Bond {
     tension_n: f64,
     shear_n: f64,
     moment_nm: f64,
+    /// Damage energy the bond takes before it breaks, joules.
+    toughness_j: f64,
+    /// Damage energy taken so far, joules.
+    damage_j: f64,
     intact: bool,
 }
 
@@ -76,6 +114,8 @@ pub struct Structure {
     adjacent: Vec<u32>,
     revision: u64,
     cooked_hash: u64,
+    /// Pieces already reported as come loose, by slot.
+    loose: Vec<bool>,
 }
 
 fn index(i: usize) -> u32 {
@@ -147,10 +187,13 @@ impl Structure {
                     tension_n: m.tensile_pa * b.area_m2,
                     shear_n: m.shear_pa * b.area_m2,
                     moment_nm: m.tensile_pa * b.area_m2 * side / 6.0,
+                    toughness_j: m.tensile_pa * b.area_m2 * TOUGHNESS_M,
+                    damage_j: 0.0,
                     intact: true,
                 }
             })
             .collect();
+        let pieces_len = pieces.len();
         let mut lists = vec![Vec::new(); pieces.len()];
         for (i, b) in bonds.iter().enumerate() {
             lists[at(b.a)].push(index(i));
@@ -173,6 +216,7 @@ impl Structure {
             adjacent,
             revision: 0,
             cooked_hash: def.content_hash(),
+            loose: vec![false; pieces_len],
         })
     }
 
@@ -274,6 +318,115 @@ impl Structure {
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(was)
+    }
+
+    /// Apply one hit at fixed tick `tick`. Bonds within the damage type's reach take damage,
+    /// and those past their toughness break. Returns the journal events in order: the damage,
+    /// then each bond broken, by ID. Refuses, changing nothing, a hit on an unknown piece or
+    /// with a non-finite or negative amount or position.
+    pub fn damage(&mut self, tick: u64, hit: &Hit) -> Result<Vec<JournalEvent>, Issue> {
+        if self.piece_slot(hit.piece).is_none() {
+            return Err(Issue::new(
+                "destruction.unknown_piece",
+                format!("hit.piece[id={}]", hit.piece.0),
+                format!("a piece of {}", self.id),
+                "no such piece",
+                "Hit a piece the structure has.",
+            ));
+        }
+        let finite = |v: &[f32; 3]| v.iter().all(|c| c.is_finite());
+        if !(hit.amount.is_finite()
+            && hit.amount >= 0.0
+            && finite(&hit.position)
+            && finite(&hit.direction))
+        {
+            return Err(Issue::new(
+                "destruction.hit_invalid",
+                "hit",
+                "a finite, non-negative amount and finite position and direction",
+                format!("amount {}, position {:?}", hit.amount, hit.position),
+                "The game must send finite damage; check the weapon or impact code.",
+            ));
+        }
+        let mut events = vec![JournalEvent::Damage {
+            tick,
+            structure: self.id,
+            piece: hit.piece,
+            kind: hit.kind,
+            amount: hit.amount,
+            position: hit.position,
+            direction: hit.direction,
+            source: hit.source,
+        }];
+        let at = hit.position.map(f64::from);
+        let reach = hit.kind.reach_m();
+        let amount = f64::from(hit.amount);
+        let mut broke = false;
+        for bond in &mut self.bonds {
+            if !bond.intact {
+                continue;
+            }
+            let d = length(sub(bond.contact, at));
+            if d >= reach {
+                continue;
+            }
+            bond.damage_j += amount * (1.0 - d / reach);
+            if bond.damage_j >= bond.toughness_j {
+                bond.intact = false;
+                broke = true;
+                events.push(JournalEvent::BondBroken {
+                    tick,
+                    structure: self.id,
+                    bond: bond.id,
+                });
+            }
+        }
+        if broke {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(events)
+    }
+
+    /// The islands `analysis` found that have not come loose before, as journal events, and
+    /// marks their pieces loose. `analysis` must be of this structure's current revision;
+    /// otherwise nothing is reported and `None` is returned.
+    pub fn detach(&mut self, tick: u64, analysis: &Analysis) -> Option<Vec<JournalEvent>> {
+        if analysis.structure != self.id || analysis.revision != self.revision {
+            return None;
+        }
+        let mut events = Vec::new();
+        for island in &analysis.islands {
+            let fresh: Vec<PieceId> = island
+                .iter()
+                .copied()
+                .filter(|p| self.piece_slot(*p).is_some_and(|i| !self.loose[i]))
+                .collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            for p in &fresh {
+                if let Some(i) = self.piece_slot(*p) {
+                    self.loose[i] = true;
+                }
+            }
+            events.push(JournalEvent::Detached {
+                tick,
+                structure: self.id,
+                island: fresh,
+            });
+        }
+        Some(events)
+    }
+
+    /// Damage energy `bond` has taken and can take, joules; `None` if there is no such bond.
+    #[must_use]
+    pub fn bond_damage(&self, bond: BondId) -> Option<(f64, f64)> {
+        self.bond_slot(bond)
+            .map(|i| (self.bonds[i].damage_j, self.bonds[i].toughness_j))
+    }
+
+    fn piece_slot(&self, piece: PieceId) -> Option<usize> {
+        self.pieces.binary_search_by_key(&piece, |p| p.id).ok()
     }
 
     /// The whole analysis in one go.

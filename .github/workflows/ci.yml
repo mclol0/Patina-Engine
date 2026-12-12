@@ -265,7 +265,7 @@ jobs:
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib atmosphere
           cargo test --locked -p engine_timeline --target wasm32-wasip1 --test gate_intro
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween
-          cargo test --locked -p engine_destruction --all-features --target wasm32-wasip1 --test support_graph --test journal
+          cargo test --locked -p engine_destruction --all-features --target wasm32-wasip1 --test support_graph --test journal --test breakable
           cargo test --locked -p engine_core --features animator --test animator
           cargo test --locked -p engine_core --features animator --target wasm32-wasip1 --test animator
           cargo test --locked -p engine_script --target wasm32-wasip1 --test tween_scene

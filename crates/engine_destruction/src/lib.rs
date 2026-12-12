@@ -14,13 +14,16 @@
 //! - the support-and-stress graph ([`graph`]): load carried to anchors through bonds in
 //!   compression, tension, shear and bending, analysed incrementally under a work budget, so
 //!   one corner pillar cannot hold a floor the numbers say it cannot;
-//! - the destruction journal and save diff, in a fixed-width binary form ([`journal`]).
+//! - the destruction journal and save diff, in a fixed-width binary form ([`journal`]);
+//! - cook-time pre-fracture recipes for walls, slabs and crates ([`cook`]), and typed damage
+//!   that breaks bonds near a hit, with loose islands reported from budgeted analysis.
 //!
 //! Nothing here simulates rigid bodies, fractures meshes or renders. Those join behind this
 //! core in later phases, through a solver boundary that does not decide the 3D solver.
 //! See `docs/destruction.md`.
 #![forbid(unsafe_code)]
 
+pub mod cook;
 pub mod graph;
 pub mod ids;
 pub mod journal;
@@ -29,7 +32,8 @@ pub mod model;
 pub mod preset;
 mod vector;
 
-pub use graph::{Analysis, Analyzer, BondLoad, LoadMode, Structure, StructureSet};
+pub use cook::{CookSpec, Recipe};
+pub use graph::{Analysis, Analyzer, BondLoad, Hit, LoadMode, Structure, StructureSet};
 pub use ids::{BondId, PieceId, PieceKey, StructureId};
 pub use journal::{DamageKind, JournalEvent, SaveDiff};
 pub use material::{Material, MaterialPreset};
