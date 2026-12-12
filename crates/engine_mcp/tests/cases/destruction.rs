@@ -835,3 +835,312 @@ fn a_cut_dollhouse_sags_over_mcp_before_it_gives_way() {
         "{inspect}"
     );
 }
+
+/// The wall art: 128 by 64, each pixel's red and green telling where in the art it is.
+fn wall_texel(x: u32, y: u32) -> [u8; 4] {
+    let x = u8::try_from(x).unwrap();
+    let y = u8::try_from(y).unwrap();
+    [40 + x, 30 + 2 * y, 200, 255]
+}
+
+/// A project whose brick wall at (160, 120) wears its own 128 by 64 sprite, pivot at the foot
+/// centre, and a second wall turned 30 degrees, which cannot be cut. Returns the scene and the
+/// two walls' IDs.
+fn walled_project(root: &Path) -> (SceneDocument, SceneEntityId, SceneEntityId) {
+    std::fs::create_dir_all(root.join("art")).unwrap();
+    let mut px = Vec::new();
+    for y in 0..64 {
+        for x in 0..128 {
+            px.extend(wall_texel(x, y));
+        }
+    }
+    let mut png_bytes = Vec::new();
+    let mut enc = png::Encoder::new(&mut png_bytes, 128, 64);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&px).unwrap();
+    std::fs::write(root.join("art/wall.png"), png_bytes).unwrap();
+    std::fs::write(
+        root.join("art/wall.sprite.json"),
+        json!({"version":1,"id":"wall","name":"Wall","pivot":[64,64],
+            "sources":[{"id":"wall","path":"art/wall.png"}],"layout":{"kind":"images"}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut doc = SceneDocument::new_template("Yard", 16);
+    let wall = |doc: &mut SceneDocument, xy: [f32; 2], rotation_deg: f32| {
+        let id = doc.allocate_entity_id();
+        let mut components = std::collections::BTreeMap::new();
+        components.insert(
+            "engine.transform".to_owned(),
+            json!({"xy": xy, "rotation_deg": rotation_deg}),
+        );
+        components.insert(
+            "engine.destructible".to_owned(),
+            json!({"preset":"structural","material":"brick","structure":"",
+                "recipe":{"shape":"brick_wall","size_m":[4.0,2.0,0.2],"brick_m":[0.4,0.1]}}),
+        );
+        components.insert(
+            "engine.sprite_source".to_owned(),
+            json!({"source":"art/wall.sprite.json","sheet":"merged","clip":"default"}),
+        );
+        doc.entities.insert(
+            id,
+            EntityRecord {
+                id,
+                prefab: None,
+                components,
+            },
+        );
+        id
+    };
+    let upright = wall(&mut doc, [160.0, 120.0], 0.0);
+    let turned = wall(&mut doc, [900.0, 120.0], 30.0);
+    doc.save_to_path(&root.join("map.scene.json")).unwrap();
+    (doc, upright, turned)
+}
+
+/// A debug capture's pixels.
+fn capture_rgba(cap: &Value) -> Vec<u8> {
+    use base64::Engine as _;
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(cap["image"]["data"].as_str().unwrap())
+        .unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png_bytes))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (320, 180));
+    pixels.truncate(info.buffer_size());
+    pixels
+}
+
+/// Studio's Play destruction drawn from its art the way MCP's capture draws it, on a clear
+/// 320 by 180 canvas centred on `focus`.
+fn studio_art(studio: &StudioState, focus: [f32; 2]) -> Vec<u8> {
+    let (d, sim) = studio.play_destruction().unwrap();
+    let art = studio.play_destruction_art().unwrap();
+    let mut canvas = vec![0u8; 320 * 180 * 4];
+    let origin = [focus[0] - 160.0, focus[1] - 90.0];
+    art.rasterize(&art.quads(d, sim), &mut canvas, 320, 180, origin);
+    canvas
+}
+
+/// Studio's own Play frame, rendered by its GPU viewport at the game camera centred on
+/// `focus`, or `None` on a host with no GPU adapter.
+fn studio_frame(studio: &mut StudioState, focus: [f32; 2]) -> Option<Vec<u8>> {
+    use engine_editor::viewport_gpu::{StudioAtlasData, WgpuViewportRenderer};
+    let gpu = match engine_render::GpuContext::new_headless_blocking(&Default::default()) {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("skipped Studio's GPU frame: {e}");
+            return None;
+        }
+    };
+    studio.camera.center_world = glam::Vec2::from(focus);
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let texture = renderer.render_game_frame_to_texture(&gpu.device, &gpu.queue, studio, 320, 180);
+    Some(engine_render::read_texture_rgba8(&gpu, &texture).unwrap())
+}
+
+/// Every opaque pixel of `art` whose neighbours are opaque too (away from crop edges, where
+/// GPU and CPU rasterizing rules may differ by a pixel), and how many of them `frame` shows
+/// within one pixel and two levels per channel.
+fn interior_matches(art: &[u8], frame: &[u8]) -> (usize, usize) {
+    let px = |img: &[u8], x: i32, y: i32| -> Option<[u8; 4]> {
+        if !(0..320).contains(&x) || !(0..180).contains(&y) {
+            return None;
+        }
+        let i = usize::try_from((y * 320 + x) * 4).unwrap();
+        Some(img[i..i + 4].try_into().unwrap())
+    };
+    let near = |a: [u8; 4], b: [u8; 4]| (0..3).all(|k| a[k].abs_diff(b[k]) <= 2);
+    let (mut interior, mut shown) = (0, 0);
+    for y in 0..180 {
+        for x in 0..320 {
+            let around = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)));
+            if !around
+                .clone()
+                .all(|(ax, ay)| px(art, ax, ay).is_some_and(|p| p[3] == 255))
+            {
+                continue;
+            }
+            interior += 1;
+            let want = px(art, x, y).unwrap();
+            if around
+                .clone()
+                .any(|(ax, ay)| px(frame, ax, ay).is_some_and(|f| near(f, want)))
+            {
+                shown += 1;
+            }
+        }
+    }
+    (interior, shown)
+}
+
+#[test]
+fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
+    let root = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let (doc, wall, turned) = walled_project(root.path());
+    let e = wall.0.to_string();
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data_root.path());
+    let mut c = Client::launch(cmd);
+    c.call("debug_session", json!({"op":"start","hz":60}), true);
+
+    // The turned wall stands, but its art cannot be cut: it is drawn as boxes, and says why.
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    let fallback = &inspect["destruction"]["art_fallback"];
+    assert_eq!(fallback.as_array().unwrap().len(), 1, "{inspect}");
+    assert_eq!(fallback[0]["code"], "destruction.sprite_not_cut");
+    assert_eq!(
+        fallback[0]["path"],
+        format!("entities[{}].engine.sprite_source", turned.0)
+    );
+    assert_eq!(
+        inspect["destruction"]["structures"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Standing, the upright wall is its whole art, every pixel where the art puts it: art
+    // pixel (x, y) at world (96 + x, 56 + y), which this capture shows at (96 + x, 116 + y).
+    let focus = [160.0, 30.0];
+    let capture = |c: &mut Client| {
+        capture_rgba(&c.call(
+            "debug_session",
+            json!({"op":"capture","entity":e,"position":focus}),
+            true,
+        ))
+    };
+    let at = |img: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * 320 + x) * 4).unwrap();
+        img[i..i + 4].try_into().unwrap()
+    };
+    let standing = capture(&mut c);
+    let mut home = 0;
+    for y in 0..64 {
+        for x in 0..128 {
+            if at(&standing, 96 + x, 116 + y) == wall_texel(x, y) {
+                home += 1;
+            }
+        }
+    }
+    assert_eq!(
+        home,
+        128 * 64,
+        "the standing wall is its art, pixel for pixel"
+    );
+
+    // Three blows at the middle, then half a second of falling.
+    let blow = json!({"op":"hit","entity":e,"position":[160.0,88.0],"kind":"melee","amount":400.0});
+    for _ in 0..3 {
+        c.call("debug_session", blow.clone(), true);
+    }
+    c.call("debug_session", json!({"op":"step","ticks":30}), true);
+    let falling = capture(&mut c);
+    // The bricks knocked loose settle as rubble, still drawn from their own art: nothing in
+    // view is drawn as boxes (the turned wall is far out of view).
+    let now = c.call("debug_session", json!({"op":"inspect"}), true);
+    assert!(
+        now["destruction"]["structures"][0]["rubble"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{now}"
+    );
+    let cap = c.call(
+        "debug_session",
+        json!({"op":"capture","entity":e,"position":focus}),
+        true,
+    );
+    for (state, colour) in [
+        ("intact", [168, 168, 160, 255]),
+        ("falling", [250, 120, 40, 255]),
+        ("rubble", [130, 96, 64, 255]),
+    ] {
+        assert_eq!(
+            capture_pixels(&cap, colour),
+            0,
+            "no {state} boxes over the art"
+        );
+    }
+    // Studio's Play, given the same blows on the same ticks, draws exactly the same pieces.
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = doc.clone();
+    studio.files.project_root = Some(root.path().to_owned());
+    studio.start_play().unwrap();
+    assert!(
+        studio
+            .play_destruction_art()
+            .unwrap()
+            .get(engine_destruction::StructureId(wall.0))
+            .is_some()
+    );
+    assert_eq!(
+        studio.play_destruction_art().unwrap().issues()[0].code,
+        "destruction.sprite_not_cut"
+    );
+    let compare = |studio: &mut StudioState, capture: &[u8], when: &str| {
+        let art = studio_art(studio, focus);
+        let mut drawn = 0;
+        for (s, m) in art
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(capture.as_chunks::<4>().0)
+        {
+            if s[3] == 255 {
+                drawn += 1;
+                assert_eq!(s, m, "{when}: MCP's capture shows Studio's pieces");
+            }
+        }
+        assert!(drawn >= 128 * 64 / 2, "{when}: {drawn}");
+        // And Studio's GPU viewport puts the same art in the same places.
+        if let Some(frame) = studio_frame(studio, focus) {
+            let (interior, shown) = interior_matches(&art, &frame);
+            assert!(interior > 4000, "{when}: {interior}");
+            assert!(
+                shown * 100 >= interior * 99,
+                "{when}: {shown} of {interior}"
+            );
+        }
+    };
+    compare(&mut studio, &standing, "standing");
+    let hit = engine_editor::replay::PlayHit {
+        target: wall,
+        kind: engine_destruction::journal::DamageKind::Melee,
+        amount: 400.0,
+        position: [160.0, 88.0],
+    };
+    for _ in 0..3 {
+        studio.hit_in_play(&hit).unwrap();
+        studio.step_play(1.0 / 60.0, glam::Vec2::ZERO);
+    }
+    for _ in 0..30 {
+        studio.step_play(1.0 / 60.0, glam::Vec2::ZERO);
+    }
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    let (d, sim) = studio.play_destruction().unwrap();
+    assert_eq!(
+        format!("{:016x}", d.digest(sim)),
+        inspect["destruction"]["digest"].as_str().unwrap()
+    );
+    compare(&mut studio, &falling, "after the blows");
+    // Every piece, rubble included, is drawn from the art.
+    let (d, sim) = studio.play_destruction().unwrap();
+    let quads = studio.play_destruction_art().unwrap().quads(d, sim);
+    let boxes: usize = d
+        .bodies_of(engine_destruction::StructureId(wall.0), sim)
+        .iter()
+        .map(|b| b.boxes.len())
+        .sum();
+    assert_eq!((quads.len(), boxes), (210, 210));
+    studio.stop_play();
+}

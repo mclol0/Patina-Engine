@@ -53,7 +53,7 @@ wgpu.workspace = true
 winit.workspace = true
 engine_net = { workspace = true, features = ["quic"] }
 engine_physics_rapier2d = { workspace = true, features = ["solver"] }
-engine_destruction_2d = { workspace = true, features = ["ecs"] }
+engine_destruction_2d = { workspace = true, features = ["ecs", "art-files"] }
 
 [dev-dependencies]
 engine_scene = { workspace = true, features = ["save"] }

@@ -51,14 +51,18 @@ pub(crate) struct ScenePhysicsGizmos {
     pub joints: Vec<JointGizmo>,
 }
 
-/// Every destruction box in the running Play session, as a closed world-space outline in
-/// its cue colour: stressed pieces tint red and sagging pieces are drawn lowered.
+/// Every destruction box in the running Play session that is not drawn from its art, as a
+/// closed world-space outline in its cue colour: stressed pieces tint red and sagging pieces
+/// are drawn lowered. Destructibles with art are drawn piece by piece by the viewport.
 pub(crate) fn destruction_outlines(studio: &StudioState) -> Vec<([u8; 4], [Vec2; 5])> {
     let Some((d, sim)) = studio.play_destruction() else {
         return Vec::new();
     };
-    d.bodies(sim)
+    let art = studio.play_destruction_art();
+    d.summary()
         .into_iter()
+        .filter(|s| art.is_none_or(|a| a.get(s.structure).is_none()))
+        .flat_map(|s| d.bodies_of(s.structure, sim))
         .flat_map(|body| {
             let centre = Vec2::from_array(body.position) + Vec2::new(0.0, body.sag_px);
             let colour = body.colour();

@@ -19,7 +19,7 @@ png.workspace = true
 engine_core.workspace = true
 engine_debug.workspace = true
 engine_destruction.workspace = true
-engine_destruction_2d = { workspace = true, features = ["ecs"] }
+engine_destruction_2d = { workspace = true, features = ["ecs", "art-files"] }
 engine_ecs.workspace = true
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import"] }
 engine_ui = { workspace = true, features=["accessibility"] }
@@ -38,4 +38,5 @@ serde_json.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tempfile = "3"
 engine_editor.workspace = true
+engine_render.workspace = true
 engine_sprite_import.workspace = true

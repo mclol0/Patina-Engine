@@ -28,7 +28,7 @@ use engine_debug::{
 };
 use engine_destruction::{StructureId, journal::DamageKind};
 use engine_destruction_2d::runtime::{
-    Destruction2d, DestructionEvents, publish_collision, step_destruction,
+    Destruction2d, DestructionArt, DestructionEvents, publish_collision, step_destruction,
 };
 use engine_ecs::physics2d::{
     Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
@@ -205,6 +205,10 @@ impl IsolatedSim {
                     .map(|(id, e)| (id.0, *e))
                     .collect();
                 let destruction = Destruction2d::build(preview.world(), &ids, &mut sim, root);
+                // Each destructible's own art, drawn piece by piece in `capture` as Studio's
+                // Play view draws it.
+                let art = DestructionArt::load(preview.world(), &ids, &destruction, root);
+                preview.app.resources.insert(art);
                 preview.app.resources.insert(destruction);
             }
             preview.app.resources.insert(sim);
@@ -275,12 +279,26 @@ impl IsolatedSim {
                 })
             })
             .collect();
+        // Destructibles with a sprite that capture draws as boxes, and why.
+        let art_fallback: Vec<Value> = self
+            .preview
+            .app
+            .resources
+            .get::<DestructionArt>()
+            .map(DestructionArt::issues)
+            .unwrap_or_default()
+            .iter()
+            .map(|i| {
+                json!({"code": i.code, "path": i.path, "expected": i.expected, "got": i.got, "hint": i.hint})
+            })
+            .collect();
         let (d, sim) = self.destruction()?;
         let (events, _) = d.journal();
         Some(json!({
             "digest": format!("{:016x}", d.digest(sim)),
             "structures": structures,
             "skipped": skipped,
+            "art_fallback": art_fallback,
             "journal_events": events,
         }))
     }
@@ -720,24 +738,42 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                 }
             }
         }
-        // Destruction bodies, in the colours Studio's gizmos draw: stressed pieces tint red and
-        // sagging ones are drawn lowered.
+        // Destruction, as Studio's Play view draws it: a destructible with art is drawn piece
+        // by piece from it, stressed pieces tinted red and sagging ones lowered. One without
+        // is drawn as boxes in the colours of Studio's gizmos.
         if let Some((d, dynamics)) = sim.destruction() {
-            for body in d.bodies(dynamics) {
-                let color = body.colour();
-                let pos = Vec2::from_array(body.position) + Vec2::new(0.0, body.sag_px);
-                for b in &body.boxes {
-                    let c = pos + rotate_2d(Vec2::from_array(b.offset), body.rotation);
-                    let h = Vec2::from_array(b.half);
-                    let corners = [
-                        Vec2::new(-h.x, -h.y),
-                        Vec2::new(h.x, -h.y),
-                        Vec2::new(h.x, h.y),
-                        Vec2::new(-h.x, h.y),
-                    ]
-                    .map(|k| c + rotate_2d(k, body.rotation) - focus + half);
-                    for i in 0..4 {
-                        draw_line(&mut img, corners[i], corners[(i + 1) % 4], color);
+            let art = sim.preview.app.resources.get::<DestructionArt>();
+            if let Some(art) = art {
+                let quads = art.quads(d, dynamics);
+                let origin = focus - half;
+                art.rasterize(
+                    &quads,
+                    &mut img.rgba8,
+                    PREVIEW_W,
+                    PREVIEW_H,
+                    origin.to_array(),
+                );
+            }
+            for s in d.summary() {
+                if art.is_some_and(|a| a.get(s.structure).is_some()) {
+                    continue;
+                }
+                for body in d.bodies_of(s.structure, dynamics) {
+                    let color = body.colour();
+                    let pos = Vec2::from_array(body.position) + Vec2::new(0.0, body.sag_px);
+                    for b in &body.boxes {
+                        let c = pos + rotate_2d(Vec2::from_array(b.offset), body.rotation);
+                        let h = Vec2::from_array(b.half);
+                        let corners = [
+                            Vec2::new(-h.x, -h.y),
+                            Vec2::new(h.x, -h.y),
+                            Vec2::new(h.x, h.y),
+                            Vec2::new(-h.x, h.y),
+                        ]
+                        .map(|k| c + rotate_2d(k, body.rotation) - focus + half);
+                        for i in 0..4 {
+                            draw_line(&mut img, corners[i], corners[(i + 1) % 4], color);
+                        }
                     }
                 }
             }

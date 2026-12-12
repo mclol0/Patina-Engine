@@ -22,9 +22,11 @@
 //! Everything iterates in ID or journal order, so the same journal gives the same bodies on
 //! every target.
 #![forbid(unsafe_code)]
+pub mod art;
 #[cfg(feature = "ecs")]
 pub mod runtime;
 pub mod save;
+pub use art::{Art, ArtQuad};
 use engine_destruction::{
     Analysis, BondId, Budgets, Hit, Issue, JournalEvent, PieceId, PieceShape, Role, Structure,
     StructureDef, StructureId, journal::DamageKind,

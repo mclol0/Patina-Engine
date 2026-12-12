@@ -93,6 +93,9 @@ jobs:
           cargo test --locked -p engine_destruction --all-features
           cargo clippy --locked -p engine_destruction_2d --all-targets --features ecs -- -D warnings
           cargo test --locked -p engine_destruction_2d --features ecs
+          cargo clippy --locked -p engine_destruction_2d --all-targets --features art-files -- -D warnings
+          cargo test --locked -p engine_destruction_2d --features art-files --lib
+          cargo clippy --locked -p engine_destruction_2d --features art-files --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p engine_physics_rapier3d --all-targets -- -D warnings
           cargo clippy --locked -p engine_physics_rapier3d --all-targets --features solver -- -D warnings
           cargo test --locked -p engine_physics_rapier3d --features solver

@@ -11,12 +11,13 @@ use crate::core::{App, Entity, Plugin, RenderLayer, Resources, Stage, Transform,
 use crate::dynamics::DynamicsWorld;
 use crate::render::{Sprite, SpriteRect};
 use engine_destruction::{Issue, PieceId, StructureId};
+use engine_destruction_2d::art::MAX_ART_SIDE;
 pub use engine_destruction_2d::runtime::{
     Destruction2d, Destruction2dPlugin, DestructionEvents, DestructionSave, Skipped,
     StructureSummary,
 };
 pub use engine_destruction_2d::{DrawBody, PieceState};
-use glam::{Quat, Vec2, Vec3};
+use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -112,6 +113,16 @@ pub fn start(
                 }
             }
         };
+        if frame.width > MAX_ART_SIDE || frame.height > MAX_ART_SIDE {
+            sprites.issues.push(Issue {
+                code: "destruction.sprite_not_cut",
+                path: format!("entities[{id}].engine.sprite.source_rect"),
+                expected: format!("a frame at most {MAX_ART_SIDE} pixels a side"),
+                got: format!("{} by {}", frame.width, frame.height),
+                hint: "Use smaller art; the whole sprite stays drawn.".into(),
+            });
+            continue;
+        }
         let layer = world.get::<&RenderLayer>(e).ok().map(|l| *l);
         // From now on the destructible is drawn piece by piece.
         let _ = world.remove_one::<Sprite>(e);
@@ -220,45 +231,6 @@ impl Plugin for DestructionSpritesPlugin {
     }
 }
 
-/// The crop of `source` for a piece whose intact centre is `centre` and half size `half`,
-/// pixels from the structure origin, and the pivot that puts the piece centre at the
-/// transform. `None` if the piece lies outside the art.
-fn crop(source: &Source, centre: [f32; 2], half: [f32; 2]) -> Option<(SpriteRect, Vec2)> {
-    let f = source.frame;
-    // The piece centre in frame pixels.
-    let c = source.sprite.pivot + Vec2::from(centre);
-    let lo = (c - Vec2::from(half)).round().max(Vec2::ZERO);
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "frame sizes are image sizes, far below 2^24"
-    )]
-    let size = Vec2::new(f.width as f32, f.height as f32);
-    let hi = (c + Vec2::from(half)).round().min(size);
-    if hi.x <= lo.x || hi.y <= lo.y {
-        return None;
-    }
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to 0..=frame size above, whole pixels"
-    )]
-    let (x, y, w, h) = (
-        lo.x as u32,
-        lo.y as u32,
-        (hi.x - lo.x) as u32,
-        (hi.y - lo.y) as u32,
-    );
-    Some((
-        SpriteRect {
-            x: f.x.checked_add(x)?,
-            y: f.y.checked_add(y)?,
-            width: w,
-            height: h,
-        },
-        c - lo,
-    ))
-}
-
 /// Draw every destruction body: spawn, move or remove one sprite per piece so each is where
 /// the solver has it.
 pub fn sync_destruction_sprites(world: &mut World, res: &mut Resources) {
@@ -274,24 +246,30 @@ pub fn sync_destruction_sprites(world: &mut World, res: &mut Resources) {
         let Some(view) = d.view(structure) else {
             continue;
         };
-        for body in d.bodies_of(structure, sim) {
-            let rotate = Quat::from_rotation_z(body.rotation);
-            let at = Vec2::from(body.position) + Vec2::new(0.0, body.sag_px);
-            for b in &body.boxes {
-                let Some((centre, half)) = view.piece_frame_px(b.piece) else {
-                    continue;
-                };
-                let Some((rect, pivot)) = crop(source, centre, half) else {
-                    continue;
-                };
-                let offset = rotate.mul_vec3(Vec3::new(b.offset[0], b.offset[1], 0.0));
-                let mut sprite = source.sprite.clone();
-                sprite.source_rect = Some(rect);
-                sprite.pivot = pivot;
-                let tf = Transform::from_xyz(at.x + offset.x, at.y + offset.y, source.z)
-                    .with_rotation_2d(body.rotation);
-                want.insert((structure, b.piece), (sprite, tf, source.layer));
-            }
+        let quads = view.art_quads(
+            &d.bodies_of(structure, sim),
+            [source.frame.width, source.frame.height],
+            source.sprite.pivot.to_array(),
+        );
+        for q in quads {
+            // The frame is within its image, so its corner plus the crop's offset fits.
+            let (Some(x), Some(y)) = (
+                source.frame.x.checked_add(q.src[0]),
+                source.frame.y.checked_add(q.src[1]),
+            ) else {
+                continue;
+            };
+            let mut sprite = source.sprite.clone();
+            sprite.source_rect = Some(SpriteRect {
+                x,
+                y,
+                width: q.src[2],
+                height: q.src[3],
+            });
+            sprite.pivot = Vec2::from(q.half);
+            let tf = Transform::from_xyz(q.centre[0], q.centre[1], source.z)
+                .with_rotation_2d(q.rotation);
+            want.insert((structure, q.piece), (sprite, tf, source.layer));
         }
     }
     let Some(mut sprites) = res.remove::<DestructionSprites>() else {
@@ -336,50 +314,6 @@ mod tests {
     use crate::dynamics::Settings;
     use crate::scene_sdk::{ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument};
     use engine_destruction::StructureId;
-
-    fn source(pivot: Vec2, frame: SpriteRect) -> Source {
-        Source {
-            sprite: Sprite::new(AssetServer::default().insert(ImageAsset {
-                width: 1,
-                height: 1,
-                rgba8: vec![0; 4],
-            }))
-            .with_pivot(pivot),
-            frame,
-            z: 0.0,
-            layer: None,
-        }
-    }
-
-    #[test]
-    fn a_piece_crops_its_own_part_of_the_frame_and_is_centred_on_its_transform() {
-        let frame = SpriteRect {
-            x: 10,
-            y: 20,
-            width: 128,
-            height: 64,
-        };
-        // Pivot at the foot centre, like a structure origin.
-        let s = source(Vec2::new(64.0, 64.0), frame);
-        // The bottom-left brick: centre 56 px left of and 4 px above the origin.
-        let (rect, pivot) = crop(&s, [-56.0, -4.0], [8.0, 4.0]).unwrap();
-        assert_eq!(
-            rect,
-            SpriteRect {
-                x: 10,
-                y: 76,
-                width: 16,
-                height: 8
-            }
-        );
-        assert_eq!(pivot, Vec2::new(8.0, 4.0));
-        // A piece hanging past the art keeps only the part on the art, still centred.
-        let (rect, pivot) = crop(&s, [-64.0, -4.0], [8.0, 4.0]).unwrap();
-        assert_eq!((rect.x, rect.width), (10, 8));
-        assert_eq!(pivot, Vec2::new(0.0, 4.0));
-        // A piece wholly off the art is not drawn.
-        assert!(crop(&s, [-200.0, -4.0], [8.0, 4.0]).is_none());
-    }
 
     fn wall(rotation: f32) -> (World, Resources, BTreeMap<u64, Entity>, Entity) {
         let mut doc = SceneDocument::new_template("wall", 16);

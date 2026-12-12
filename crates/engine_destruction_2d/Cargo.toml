@@ -13,6 +13,9 @@ workspace = true
 # The runtime Studio's Play and MCP's debug_session share: a resource built from scene
 # destructibles and a fixed-tick system that runs after step_dynamics.
 ecs = ["dep:engine_core", "dep:engine_ecs", "dep:glam", "dep:engine_scene", "engine_scene/destruction"]
+# Read each destructible's sprite still frame from project files (native only), so Studio's
+# Play view and MCP's capture draw pieces from it.
+art-files = ["ecs", "engine_scene/sprite-source", "dep:engine_sprite", "engine_sprite/import-authoring"]
 
 [dependencies]
 engine_destruction = { workspace = true, features = ["side-view-2d"] }
@@ -21,6 +24,9 @@ engine_core = { workspace = true, optional = true }
 engine_ecs = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
 engine_scene = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_sprite = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

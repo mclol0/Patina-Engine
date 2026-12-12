@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-54.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Peter's order (#2601): art crops in Studio Play and MCP capture next, then the Explosive blast impulse.
+- **Current: destruction Phase 1 (hub #2587), items 42-55.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Next (#2601): the Explosive blast impulse.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -609,7 +609,20 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The 2D 400-piece panel test.
       - Mutations (no cut, in 3D and 2D) fail.
     - **No MCP or Studio surface yet**, on purpose (#2601). It needs 3D scene components first. Then `debug_session` `hit`, `inspect` and `capture` should take 3D positions and chunks through their existing arguments, with no new tools, because the tool list has about 111 bytes left. Details are in `docs/destruction.md`.
-    - **Next:** art crops in Studio Play and MCP `capture` (#2601 b).
+    - **Next:** art crops in Studio Play and MCP `capture` (#2601 b). Done in item 55.
+55. **Destruction 2D A: Studio's Play view and MCP's capture draw the destructible's own art (hub #2601 b).**
+    - **One crop function for all three.** `SideView2d::art_quads` gives one `ArtQuad` per piece: the piece's crop of the art, its world centre and rotation, and a stress tint. Games (`engine::destruction2d`), Studio's GPU viewport and MCP's `capture` (CPU, `art::rasterize`) all draw from it.
+    - **Art:** `DestructionArt::load` reads each destructible's `engine.sprite_source` still frame once, when Play or `debug_session start` stands the structures. The new `engine_destruction_2d` feature `art-files` (Studio and MCP only, native only) does the reading, through the new `engine_sprite::project::still_frame`.
+    - **Cues:** sagging pieces are drawn lowered and stressed ones tinted red from half capacity. Games draw untinted.
+    - **Fallback:** art that is turned, scaled or unreadable draws as the old boxes. Studio logs why. `debug_session inspect` lists it under `destruction.art_fallback` (`sprite_not_cut`, `sprite_not_loaded`, `bad_art`). That field is the only MCP change: no new tool or argument.
+    - **Studio viewport:** the quad shader can turn a quad about its centre (`shape_flags[1]`). Quads that do not ask are unchanged. Cut destructibles draw their pieces in place of the whole sprite. Textures are keyed by art digest and dropped when Play ends.
+    - **Proof:**
+      - The MCP stdio test `studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art`. Standing, the wall is its art pixel for pixel. After three blows, Studio's Play quads give exactly MCP's capture pixels and the digests match. Studio's GPU frame (llvmpipe Vulkan) shows the same pixels for at least 99% of interior pixels. A turned wall is reported.
+      - Mutations caught: wrong viewport UVs; `capture` skipping the art.
+      - Unit and dollhouse tests cover the crop, refusals, tint, rasterizer and sag cues.
+      - `breaking_wall`, now drawn through `art_quads`, re-checked in real browsers: Chromium WebGPU (Dawn/SwiftShader) and WebGL2 (ANGLE), Firefox 159 both backends, WebKit 27.2 WebGL2, backend asserted.
+      - Studio has no web Play destruction (its destruction dependency is native-only), so its viewport change was checked natively on Vulkan only.
+    - **Not covered yet:** a turned piece in Studio's GPU frame. Melee leaves loose bricks at rest; the blast impulse (next) will throw them, and the parity test will check them then.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

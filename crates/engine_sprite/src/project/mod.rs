@@ -434,3 +434,79 @@ pub fn place_sprite(
     validate_binding(root, &sprite)?;
     Ok(engine_scene::command_bus::SceneEdit::PlaceSprite { position, sprite })
 }
+
+/// The frame an entity's sprite reference shows before it animates: the first frame of its
+/// clip, cropped from its page.
+#[derive(Debug, Clone)]
+pub struct StillFrame {
+    pub image: engine_assets::ImageAsset,
+    /// The pixel, from the frame's top-left, that sits at the entity's position.
+    pub pivot: [f32; 2],
+    /// Source pixels per world pixel: 1 draws the frame at its own size.
+    pub pixels_per_unit: f64,
+}
+
+/// Read `reference`'s still frame from the project at `root`. Refuses a reference whose sheet
+/// and clip the source does not have, or a frame outside its page.
+pub fn still_frame(
+    root: &Path,
+    reference: &engine_scene::sprite_source::SpriteSource,
+) -> Result<StillFrame, String> {
+    let data = SpriteDocument::open(root, &reference.source)?.preview()?;
+    let clip = data
+        .clips
+        .iter()
+        .position(|c| c["sheet"] == reference.sheet.as_str() && c["id"] == reference.clip.as_str())
+        .ok_or_else(|| {
+            format!(
+                "{} has no clip {} in sheet {}",
+                reference.source, reference.clip, reference.sheet
+            )
+        })?;
+    let index = data
+        .playback(clip)
+        .ok_or("invalid animation sequence")?
+        .at(0);
+    let frame = &data.frames[index];
+    let page = frame["page"]
+        .as_u64()
+        .and_then(|p| usize::try_from(p).ok())
+        .and_then(|p| data.pages.get(p))
+        .ok_or("missing frame texture")?;
+    let [x, y, w, h]: [u32; 4] =
+        serde_json::from_value(frame["rect"].clone()).map_err(|e| e.to_string())?;
+    let inside = |at: u32, len: u32, side: u32| at.checked_add(len).is_some_and(|end| end <= side);
+    if w == 0 || h == 0 || !inside(x, w, page.width) || !inside(y, h, page.height) {
+        return Err(format!(
+            "frame {x},{y} {w}x{h} lies outside its {}x{} page",
+            page.width, page.height
+        ));
+    }
+    let (width, height) = (w, h);
+    let to = |v: u32| usize::try_from(v).map_err(|e| e.to_string());
+    let (x, y, w, h, stride) = (to(x)?, to(y)?, to(w)?, to(h)?, to(page.width)?);
+    let mut rgba8 = Vec::with_capacity(w * h * 4);
+    for row in y..y + h {
+        let start = (row * stride + x) * 4;
+        rgba8.extend_from_slice(&page.rgba8[start..start + w * 4]);
+    }
+    let vector =
+        |key: &str| serde_json::from_value::<[f32; 2]>(frame[key].clone()).unwrap_or_default();
+    let (pivot, trim) = (vector("pivot"), vector("trim_offset"));
+    let pixels_per_unit = if frame["pixels_per_unit"].is_null() {
+        1.0
+    } else {
+        frame["pixels_per_unit"]
+            .as_f64()
+            .ok_or("pixels_per_unit must be a number")?
+    };
+    Ok(StillFrame {
+        image: engine_assets::ImageAsset {
+            width,
+            height,
+            rgba8,
+        },
+        pivot: [pivot[0] - trim[0], pivot[1] - trim[1]],
+        pixels_per_unit,
+    })
+}

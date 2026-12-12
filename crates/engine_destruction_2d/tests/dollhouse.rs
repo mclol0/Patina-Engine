@@ -6,6 +6,7 @@ use engine_destruction::{
     PieceShape, Preset, Recipe, Role, Structure, StructureDef, StructureId, StructureSet,
     journal::{DamageKind, encode_journal},
 };
+use engine_destruction_2d::art::stress_tint;
 use engine_destruction_2d::{PieceState, SideView2d};
 use engine_physics_rapier2d::{BodyKind, Collider2d, DynamicsWorld, RigidBody2d, Settings, Shape};
 
@@ -101,6 +102,19 @@ fn world() -> DynamicsWorld {
     w.spawn(&ground, [ORIGIN[0], ORIGIN[1] + 16.0], 0.0)
         .unwrap();
     w
+}
+
+/// An art frame exactly covering every piece of `def`: its size and the pixel at the origin.
+fn art_frame(view: &SideView2d, def: &StructureDef) -> ([u32; 2], [f32; 2]) {
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (c, h) in def.pieces.iter().filter_map(|p| view.piece_frame_px(p.id)) {
+        for a in 0..2 {
+            lo[a] = lo[a].min(c[a] - h[a]);
+            hi[a] = hi[a].max(c[a] + h[a]);
+        }
+    }
+    let side = |a: usize| u32::try_from((hi[a] - lo[a]).ceil() as i64).unwrap();
+    ([side(0), side(1)], [-lo[0], -lo[1]])
 }
 
 /// A fixed-tick game loop: analyse within budget, settle, hand loose islands to the solver.
@@ -227,6 +241,35 @@ fn the_dollhouse_stands_until_a_support_is_cut_then_fails_and_settles_into_rubbl
     assert_eq!(calm.colour(), PieceState::Intact.debug_colour());
     let before = g.world.state("destruct-42-p12").unwrap().position;
     assert_eq!(joint.position, before, "sag is drawn, never simulated");
+    // Drawn from art, the same cues hold: the creeping joint's crop is lowered by its sag and
+    // tinted red, and the calm column's crop sits on its own part of the art, untinted.
+    let (size, pivot) = art_frame(&g.view, &def);
+    let quads = g.view.art_quads(&bodies, size, pivot);
+    let boxes: usize = bodies.iter().map(|b| b.boxes.len()).sum();
+    assert_eq!(quads.len(), boxes, "every intact piece is drawn");
+    let quad = |p: u32| quads.iter().find(|q| q.piece == PieceId(p)).unwrap();
+    // Where the crop's own art pixels belong when the art is drawn whole at the origin.
+    let home = |p: u32| {
+        let q = quad(p);
+        let at = |a: usize| ORIGIN[a] + q.src[a] as f32 + q.src[a + 2] as f32 / 2.0 - pivot[a];
+        [at(0), at(1)]
+    };
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3;
+    assert!(
+        near(quad(5).centre, home(5)),
+        "{:?} vs {:?}",
+        quad(5),
+        home(5)
+    );
+    assert_eq!(quad(5).tint, [255; 4]);
+    let lowered = quad(12).centre[1] - home(12)[1];
+    assert!(
+        (lowered - joint.sag_px).abs() < 1e-3,
+        "{lowered} vs {}",
+        joint.sag_px
+    );
+    assert_eq!(quad(12).tint, stress_tint(joint.stress));
+    assert!(quad(12).tint[1] < 255, "{:?}", quad(12).tint);
     g.run(1760);
     // Then it gives way, and one joint at a time, the floor's first and then the roof's,
     // and the left side comes loose.

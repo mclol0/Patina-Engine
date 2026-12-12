@@ -295,6 +295,17 @@ struct ViewportUniforms {
     _pad: [f32; 3],
 }
 
+/// One destruction piece drawn from its art: texture, world top-left and size before turning,
+/// rotation about its centre (radians, `y` down), UVs and linear tint.
+struct ArtDraw {
+    key: String,
+    min: Vec2,
+    size: Vec2,
+    rotation: f32,
+    uv: AtlasUv,
+    tint: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct QuadInstance {
@@ -303,7 +314,9 @@ struct QuadInstance {
     uv_min: [f32; 2],
     uv_max: [f32; 2],
     tint: [f32; 4],
-    shape_flags: [f32; 4], // [0] = 1.0 for 2:1 isometric diamond clip, 2.0 for diamond outline
+    // [0] = 1.0 for 2:1 isometric diamond clip, 2.0 for diamond outline; [1] = rotation in
+    // radians about the quad's centre (y down), 0 for none.
+    shape_flags: [f32; 4],
 }
 
 const VIEWPORT_WGSL: &str = r#"
@@ -348,7 +361,17 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
         vec2<f32>(0.0, 1.0),
     );
     let c = corners[vid];
-    let world_pos = inst.world_min + c * inst.world_size;
+    var world_pos = inst.world_min + c * inst.world_size;
+    // Turned quads (destruction pieces) rotate about their centre; every other quad keeps
+    // exactly the corner it had.
+    let turn = inst.shape_flags.y;
+    if (turn != 0.0) {
+        let mid = inst.world_min + 0.5 * inst.world_size;
+        let d = world_pos - mid;
+        let s = sin(turn);
+        let k = cos(turn);
+        world_pos = mid + vec2<f32>(d.x * k - d.y * s, d.x * s + d.y * k);
+    }
     let screen_px = round((world_pos - u_view.camera_center) * u_view.zoom_scale + u_view.viewport_size * 0.5);
     let ndc = vec2<f32>(
         (screen_px.x / u_view.viewport_size.x) * 2.0 - 1.0,
@@ -1304,6 +1327,7 @@ impl WgpuViewportRenderer {
         self.imports.begin(&mut self.external_textures);
         self.instances.clear();
         self.draw_runs.clear();
+        let destruction_art = self.prepare_destruction_art(device, queue, studio);
 
         let vp_size = Vec2::new(target.width as f32, target.height as f32);
         let ts = studio.doc.tile_size.max(1) as f32;
@@ -1741,6 +1765,14 @@ impl WgpuViewportRenderer {
                 color_rgba: [u8; 4],
                 missing_warning: bool,
             },
+            ArtPiece {
+                atlas_key: String,
+                draw_min: Vec2,
+                draw_size: Vec2,
+                rotation: f32,
+                uv: AtlasUv,
+                tint: [f32; 4],
+            },
         }
 
         struct DrawableEntity {
@@ -1977,6 +2009,26 @@ impl WgpuViewportRenderer {
                 continue;
             }
 
+            // A destructible with art is drawn piece by piece in Play, not as its whole sprite.
+            if !is_iso && let Some(pieces) = destruction_art.get(&id.0) {
+                for p in pieces {
+                    drawables.push(DrawableEntity {
+                        scene_id: Some(id),
+                        foot_pos: pos,
+                        layer_pass: 1,
+                        sort_override,
+                        visual: EntityVisual::ArtPiece {
+                            atlas_key: p.key.clone(),
+                            draw_min: p.min,
+                            draw_size: p.size,
+                            rotation: p.rotation,
+                            uv: p.uv,
+                            tint: p.tint,
+                        },
+                    });
+                }
+                continue;
+            }
             if let Some(reference) = imported::Reference::from_components(&resolved) {
                 let view = if is_iso {
                     studio.camera.logical_to_view(pos, ts)
@@ -2528,6 +2580,26 @@ impl WgpuViewportRenderer {
                         selected_gizmo_box = Some((*draw_min, *draw_size, gizmo_foot));
                     }
                 }
+                EntityVisual::ArtPiece {
+                    atlas_key,
+                    draw_min,
+                    draw_size,
+                    rotation,
+                    uv,
+                    tint,
+                } => {
+                    self.push_uv_shaped_with_atlas(
+                        Some(atlas_key),
+                        *draw_min,
+                        *draw_size,
+                        *uv,
+                        *tint,
+                        0.0,
+                    );
+                    if let Some(last) = self.instances.last_mut() {
+                        last.shape_flags[1] = *rotation;
+                    }
+                }
                 EntityVisual::TriggerZone {
                     rect_min,
                     rect_size,
@@ -2925,6 +2997,62 @@ impl WgpuViewportRenderer {
             px_size: [sh_tex.width, sh_tex.height],
         };
         out.push(T::from_shadow_quad(sh_key, pos, sh_min, sh_size, sh_uv));
+    }
+
+    /// Upload each Play destructible's art (once per image), drop art no longer in Play, and
+    /// return the pieces to draw by scene entity: the same quads MCP's capture rasterizes.
+    fn prepare_destruction_art(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        studio: &StudioState,
+    ) -> std::collections::BTreeMap<u64, Vec<ArtDraw>> {
+        let mut out: std::collections::BTreeMap<u64, Vec<ArtDraw>> = Default::default();
+        let mut keep = std::collections::BTreeSet::new();
+        if let (Some((d, sim)), Some(art)) =
+            (studio.play_destruction(), studio.play_destruction_art())
+        {
+            for q in art.quads(d, sim) {
+                let Some(a) = art.get(q.structure) else {
+                    continue;
+                };
+                let key = format!("destruction/{:016x}", a.digest);
+                if !self.external_textures.contains_key(&key) {
+                    let image = engine_assets::ImageAsset {
+                        width: a.width,
+                        height: a.height,
+                        rgba8: a.rgba8.clone(),
+                    };
+                    let tex = self.upload_external(device, queue, image, Vec2::ZERO, None);
+                    self.external_textures.insert(key.clone(), Some(tex));
+                }
+                keep.insert(key.clone());
+                let size = Vec2::new(a.width as f32, a.height as f32);
+                let (lo, wh) = (
+                    Vec2::new(q.src[0] as f32, q.src[1] as f32),
+                    Vec2::new(q.src[2] as f32, q.src[3] as f32),
+                );
+                let uv = AtlasUv {
+                    min: (lo / size).to_array(),
+                    max: ((lo + wh) / size).to_array(),
+                    px_size: [q.src[2], q.src[3]],
+                };
+                let half = Vec2::from(q.half);
+                // The cue tint is a display colour; the shader multiplies in linear light.
+                let tint = srgb_u8_to_linear(q.tint);
+                out.entry(q.structure.0).or_default().push(ArtDraw {
+                    key,
+                    min: Vec2::from(q.centre) - half,
+                    size: half * 2.0,
+                    rotation: q.rotation,
+                    uv,
+                    tint,
+                });
+            }
+        }
+        self.external_textures
+            .retain(|k, _| !k.starts_with("destruction/") || keep.contains(k));
+        out
     }
 
     fn push_uv_shaped(

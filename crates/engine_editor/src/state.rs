@@ -3645,6 +3645,24 @@ impl StudioState {
                             ),
                         );
                     }
+                    // Each destructible's own art: Play draws it piece by piece, as MCP's
+                    // capture does.
+                    let art = engine_destruction_2d::runtime::DestructionArt::load(
+                        session.world(),
+                        &ids,
+                        &destruction,
+                        self.files.project_root.as_deref(),
+                    );
+                    for i in art.issues() {
+                        self.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Destructible art at {} draws as boxes: {} (expected {}, got {}). {}",
+                                i.path, i.code, i.expected, i.got, i.hint
+                            ),
+                        );
+                    }
+                    session.app.resources.insert(art);
                     session.app.resources.insert(destruction);
                 }
                 session.app.resources.insert(engine_core::Time::new(60.0));

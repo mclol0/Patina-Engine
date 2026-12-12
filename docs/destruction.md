@@ -1,6 +1,6 @@
 # Structural destruction (optional)
 
-Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails, drops and settles sections in Studio's Play and MCP's `debug_session`, drawn as debug boxes. It has no game renderer or exported-game wiring yet. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
+Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails, drops and settles sections in Studio's Play and MCP's `debug_session`, drawn from each destructible's own art (boxes where there is none). Games built on the `engine` feature `destruction-2d` run and draw it (the `breaking_wall` sample); Studio's game export does not wire it yet. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
 
 **Section 11, decided** (Matthew approved the recommendations; Peter's ruling, hub #2587):
 1. Rapier 3D behind a Patina-owned rigid-body boundary, for loose pieces only. The support graph stays ours. Rapier 3D is added only after a pinned version, native/WASI/browser determinism and the wasm size pass their gates. See [the 3D rigid-body gates](#3d-rigid-body-gates): as specified, determinism failed, then passed after the fix in our boundary.
@@ -219,7 +219,8 @@ The Phase 0 corner-pillar house is in the tests.
   - Refusals: `destruction.not_playing`, `destruction.none_standing`, `destruction.unknown_structure`, `destruction.hit_invalid`, and `invalid_arguments` naming a missing field.
 - **Seeing it:**
   - `debug_session inspect` lists each structure's intact, falling, waiting and rubble counts, skipped destructibles, the journal length and a digest.
-  - `capture` draws every destruction box. Studio's physics gizmos draw the same boxes in the same colours (`PieceState::debug_colour`): intact stone grey, waiting amber, falling orange, rubble brown.
+  - Destructibles with art (`engine.sprite_source`) are drawn piece by piece from it, below. Studio's Play view and `capture` draw the same pieces.
+  - Destructibles without art, or with art that cannot be cut, are drawn as boxes. `capture` draws them in the colours Studio's physics gizmos use (`PieceState::debug_colour`): intact stone grey, waiting amber, falling orange, rubble brown.
   - Replay canonical states gain a `destruction` digest only when destructibles exist.
 - **Contacts:** intact pieces and rubble skip contacts with other fixed bodies (`DynamicsWorld::set_fixed_pair_contacts`). A standing wall costs no narrow-phase work; moving bodies still land on it.
 - **Proof:**
@@ -237,7 +238,27 @@ The Phase 0 corner-pillar house is in the tests.
   - Space fires a charge in the wall's left end: 22 bricks come loose, are thrown clear and settle as rubble on screen. The rest stands unmoved.
   - Real browsers: `tools/destruction_verify/wall.mjs` checks the whole wall, the clear ground, the thrown rubble, the open hole and the standing remainder on Chromium WebGPU (Dawn) and WebGL2 (ANGLE), asserting which backend wgpu selected. CI runs it in the browser-2d matrix. Firefox 159 (both backends) and WebKit 27.2 (WebGL2; WebKitGTK has no WebGPU) pass locally.
   - Engine unit tests: the crop maths, a rotated destructible keeping its sprite, and the refusal without dynamics.
-- **Studio and MCP:** Play and `debug_session` run this runtime and draw its bodies as coloured boxes (`capture`, physics gizmos). They do not yet draw the art crops.
+- **Studio and MCP:** Play and `debug_session` run this runtime and draw the same crops, below.
+
+**Art crops in Studio's Play view and MCP's `capture`:** the crops games draw, from the same function. `SideView2d::art_quads` turns a structure's bodies into one `ArtQuad` per piece. Each quad holds the piece's crop of the art, its world centre and rotation, and a tint.
+- **Art:** when Play or `debug_session start` stands the destructibles, `DestructionArt::load` reads the still frame of each one's `engine.sprite_source`: the first frame of its clip, from project files. It reads nothing again while the session runs. The `engine_destruction_2d` feature `art-files` (Studio and MCP only, native only) does the reading.
+- **Cues stay readable:** a sagging piece's crop is drawn lowered by its sag, and a stressed piece's crop is tinted toward red from half capacity (`art::stress_tint`, the same ramp as the box colours). Games draw the crops untinted.
+- **Drawing:**
+  - Studio's GPU viewport draws each crop as a textured quad turned about its centre, in place of the destructible's whole sprite. The shader turns only quads that ask for it, so every other quad is drawn exactly as before.
+  - `capture` rasterizes the same quads on the CPU (`art::rasterize`: nearest texel, source-over).
+  - Physics gizmos and `capture` draw boxes only for structures without art.
+- **Falling back to boxes:** a destructible whose art cannot be cut is drawn as boxes and still simulated. Studio logs why. `debug_session inspect` lists it under `destruction.art_fallback`, with a code, path, expected value, actual value and hint:
+  - `destruction.sprite_not_cut`: turned or scaled, or not one source pixel per world pixel;
+  - `destruction.sprite_not_loaded`: no project open, a missing or unreadable sprite, or a build without `art-files`;
+  - `destruction.bad_art`: a frame of zero pixels, more than 4096 pixels a side, or a bad pivot.
+  A destructible with no sprite at all is simply drawn as boxes.
+- **No new MCP tool or argument:** `capture` pixels and one `inspect` field.
+- **Proof:**
+  - The MCP stdio test `studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art` stands a wall whose PNG recipe encodes each pixel's position. `capture` shows the standing wall as its art, pixel for pixel, and no boxes over it after three blows. After the same blows on the same ticks, Studio's Play quads give exactly MCP's capture pixels, and the two digests match. Studio's GPU viewport frame (llvmpipe Vulkan on Homebase) shows those pixels within one pixel and two levels, for at least 99% of interior pixels. A turned wall is reported as `sprite_not_cut`.
+  - Mutations caught: wrong UVs in Studio's viewport, and `capture` skipping the art.
+  - Unit tests cover the crop, `Art` refusals, the tint ramp and the rasterizer (turned a quarter, tinted, clear). The dollhouse test checks that a sagging joint's crop is lowered by its sag and tinted, and that a calm one sits on its own part of the art.
+  - The game's `breaking_wall` sample draws through the same `art_quads`.
+  - Not covered yet: a turned piece in Studio's GPU frame. Melee blows leave the wall's loose bricks at rest. The engine's blast impulse (next) will throw them, and this test will check them then.
 
 **Game saves (`PDR1`):** a running `Destruction2d` saves as one record, `DestructionSave`: the runtime's tick and journal position, then each structure's save diff (`PDS1`) and side-view record (`PDV1`), by ascending structure ID. Fixed-width little-endian, `u32` length prefixes, bounded by the bytes present.
 - **In a game:** `destruction2d::save(res)` gives the record as lowercase hex text. A game stores it in its `engine_save` `WorldSnapshot::state` under `destruction2d::SAVE_KEY` (`"engine.destruction_2d"`). To load, start the same scene, call `destruction2d::start`, then `destruction2d::load(res, text)` before the first tick. Characters collide with the loaded pieces at once.
@@ -254,7 +275,7 @@ The Phase 0 corner-pillar house is in the tests.
 
 **Not done yet:**
 - debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
-- art crops in Studio's Play view and MCP's `capture`.
+- Studio's game export running destruction (games use the `engine` feature directly for now).
 
 ## Command shapes (Studio and MCP)
 

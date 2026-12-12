@@ -63,6 +63,19 @@ impl StudioState {
         Some((res.get::<Destruction2d>()?, res.get::<DynamicsWorld>()?))
     }
 
+    /// The running Play session's destructible art: Play draws each destructible that has
+    /// some piece by piece from it ([`DestructionArt::quads`]), as MCP's capture does.
+    ///
+    /// [`DestructionArt::quads`]: engine_destruction_2d::runtime::DestructionArt::quads
+    pub fn play_destruction_art(&self) -> Option<&engine_destruction_2d::runtime::DestructionArt> {
+        self.pie
+            .as_ref()?
+            .session
+            .app
+            .resources
+            .get::<engine_destruction_2d::runtime::DestructionArt>()
+    }
+
     /// Queue `hit` for the next fixed tick of Play, refused now, changing nothing, when it
     /// could not land: no Play session, no such standing destructible, or bad damage.
     pub fn queue_hit_in_play(&mut self, hit: PlayHit) -> Result<(), Issue> {
