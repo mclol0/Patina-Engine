@@ -1003,7 +1003,7 @@ impl WgpuViewportRenderer {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn infer_project_root(studio: &StudioState) -> Option<PathBuf> {
         studio.files.project_root.clone().or_else(|| {
             studio.scene_path.exists().then(|| {
@@ -1014,7 +1014,7 @@ impl WgpuViewportRenderer {
         })
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     fn infer_project_root(_studio: &StudioState) -> Option<PathBuf> {
         None
     }
@@ -1027,12 +1027,12 @@ impl WgpuViewportRenderer {
         stem_or_rel: &str,
     ) -> Option<String> {
         let root_opt = Self::infer_project_root(studio);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let scope_prefix = root_opt.as_ref().map_or_else(
             || studio.scene_path.display().to_string(),
             |r| r.display().to_string(),
         );
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let scope_prefix = String::from("wasm");
 
         // Textures of a project or scene no longer open would otherwise stay on the GPU (and
@@ -1045,7 +1045,7 @@ impl WgpuViewportRenderer {
         }
         let key = format!("{scope_prefix}::{stem_or_rel}");
         if self.external_needs_load(&key) {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             let resolved_file = {
                 let scene_dir = studio.scene_path.parent().unwrap_or_else(|| Path::new("."));
                 // A path the scene names is relative to its folder and may climb to the
@@ -1073,7 +1073,7 @@ impl WgpuViewportRenderer {
                     None
                 }
             };
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             let resolved_file: Option<PathBuf> = {
                 let _ = &root_opt;
                 None

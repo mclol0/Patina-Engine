@@ -1,4 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 //! Exercise document-local close decisions with native Studio's egui inputs at compact size.
 use egui::accesskit::{Action, ActionRequest, NodeId, Role, TreeId, TreeUpdate};
 use egui::{Context, Event, Key, Modifiers, Pos2, RawInput, Rect, TextureId, vec2};

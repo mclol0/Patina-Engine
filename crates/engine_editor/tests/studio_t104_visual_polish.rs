@@ -6,7 +6,7 @@
 //! (d) Start Screen template icon rects are exact `32.0 x 32.0` (`2x` whole-number integer scale)
 //!     with all 8 `4x2` template cards completely above the status bar at `1440x900` and `1024x640`.
 
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use egui::epaint::{RectShape, Shape, TextShape};
 use egui::{Pos2, RawInput, Rect, TextureOptions, vec2};

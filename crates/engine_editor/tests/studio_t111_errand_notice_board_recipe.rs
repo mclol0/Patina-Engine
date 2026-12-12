@@ -378,7 +378,7 @@ fn t111_pie_loopback_board_read_only_offer_accept_field_turn_in_anti_farm_and_ch
     assert!(!restarted.undo.is_dirty());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn t111_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligatures_or_clipping() {
     use egui::epaint::{Shape, TextShape};

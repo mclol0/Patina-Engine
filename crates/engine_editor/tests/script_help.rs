@@ -1,5 +1,5 @@
 //! Exercise Script Help & Edit-in-Text span selection through the same egui frame and accessibility actions as the desktop editor.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use egui::accesskit::{Action, ActionRequest, NodeId, Role, TreeId, TreeUpdate};
 use egui::text_edit::TextEditState;

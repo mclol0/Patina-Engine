@@ -10,46 +10,46 @@ pub mod sample;
 pub mod script_workspace;
 mod selection;
 pub use selection::TileStamp;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod draft_recovery;
 // Uses the native-only sprite importer, like the viewport renderer.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use engine_sprite::project_checks as import_checks;
 mod loop_draft;
 pub mod state;
 mod triggers;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod comments;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod crash_inspector;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod files_ui;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod lighting_gizmos;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod media_editor;
 #[cfg(not(target_family = "wasm"))]
 mod physics_gizmos;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod replay;
 #[cfg(not(target_family = "wasm"))]
 mod rig_gizmos;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod runner;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod script_ui;
 #[cfg(not(target_family = "wasm"))]
 mod spline_gizmos;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod sprite_author;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod sprite_import;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod theme;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod ui;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod viewport_gpu;
 
 pub use project_files::{
@@ -200,7 +200,7 @@ mod tests {
         assert!(studio.undo.is_dirty());
 
         // 8. Save to disk & Reopen in a fresh StudioState!
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let tmp_dir = std::env::temp_dir().join("patina_studio_t19_test");
             let scene_file = tmp_dir.join("e1_roundtrip.scene.json");
@@ -274,7 +274,7 @@ mod tests {
 
         // 3. Simulate a SAVE FAILURE (pointing scene_path at an existing directory so fs::write fails!):
         //    Document and undo history MUST stay intact for retry!
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let tmp_dir = std::env::temp_dir().join("patina_studio_save_fail_dir");
             let _ = std::fs::create_dir_all(&tmp_dir);
@@ -320,7 +320,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     mod autosave_recovery {
         use super::*;
         use engine_scene::SceneDocument;
@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(studio.scripts.active_doc().unwrap().source, broken);
 
         // Save & Reopen on disk must preserve even an invalid/incomplete `.pscript` draft!
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let dir =
                 std::env::temp_dir().join(format!("patina_s1_broken_draft_{}", std::process::id()));

@@ -398,7 +398,7 @@ fn t115_pie_loopback_prep_gate_staged_bouts_safe_exit_daily_once_bonus_and_check
     assert!(!restarted.undo.is_dirty());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn t115_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligatures_or_clipping() {
     use egui::epaint::{Shape, TextShape};

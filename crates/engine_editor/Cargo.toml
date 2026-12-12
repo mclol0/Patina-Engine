@@ -30,7 +30,7 @@ serde_json.workspace = true
 log.workspace = true
 web-time.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 engine_ui = { workspace = true, features = ["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
 engine_scene = { workspace = true, features = ["material-authoring", "accessibility", "sprite-source"] }
@@ -50,8 +50,6 @@ png.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 winit.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
 engine_net = { workspace = true, features = ["quic"] }
 engine_physics_rapier2d = { workspace = true, features = ["solver"] }
 
