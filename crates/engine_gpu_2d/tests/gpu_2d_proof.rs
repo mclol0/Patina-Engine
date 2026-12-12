@@ -4884,3 +4884,270 @@ fn live_2d_autotile_blob47_animated_tiles_isometric_hex_and_picking() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
+    use engine_gpu_2d::Weather2dSettings;
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [18, 26, 40, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let ui_tex = renderer
+        .register_rgba8_texture(&mut gpu, "weather_ui", 2, 2, &make_solid([250, 250, 250, 255]))
+        .unwrap();
+    let mut ui_badge = Sprite2d::new(ui_tex, [132.0, 6.0], [20.0, 12.0]);
+    ui_badge.layer = Layer2d::UI;
+    ui_badge.stable_id = 1;
+    let sprites = [ui_badge];
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * W + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let count_diff = |a: &[u8], b: &[u8], thresh: u8| -> u32 {
+        let mut c = 0u32;
+        for (pa, pb) in a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0.iter())
+        {
+            let d = pa[0]
+                .abs_diff(pb[0])
+                .max(pa[1].abs_diff(pb[1]))
+                .max(pa[2].abs_diff(pb[2]));
+            if d >= thresh {
+                c += 1;
+            }
+        }
+        c
+    };
+
+    // 1. Default Weather2dSettings is inactive (zero GPU pass)
+    let (base_tex, base_stats) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&Weather2dSettings::default()),
+        )
+        .unwrap();
+    assert!(!base_stats.weather_active);
+    let rgba_base = gpu.readback_rgba8(base_tex).unwrap();
+
+    // 2. Rainstorm animates cleanly across t=0.0 vs t=0.4s and leaves Layer2d::UI untouched!
+    let rain_t0 = Weather2dSettings::rain_storm(0.0);
+    let (r0_tex, r0_stats) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&rain_t0),
+        )
+        .unwrap();
+    assert!(r0_stats.weather_active);
+    let rgba_rain0 = gpu.readback_rgba8(r0_tex).unwrap();
+    let rain_px = count_diff(&rgba_base, &rgba_rain0, 22);
+    assert!(rain_px >= 600, "rainstorm must visibly streak & mist viewport ({rain_px})");
+    assert_eq!(
+        px(&rgba_rain0, 140, 10),
+        [250, 250, 250, 255],
+        "Layer2d::UI must stay crisp on top of rainstorm"
+    );
+
+    let rain_t1 = Weather2dSettings::rain_storm(0.40);
+    let (r1_tex, _) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&rain_t1),
+        )
+        .unwrap();
+    let rgba_rain1 = gpu.readback_rgba8(r1_tex).unwrap();
+    let rain_anim_px = count_diff(&rgba_rain0, &rgba_rain1, 20);
+    assert!(rain_anim_px >= 350, "rain streaks must animate over time ({rain_anim_px})");
+
+    // 3. Snowfall renders crisp bright flakes distinct from rain
+    let snow = Weather2dSettings::snowfall(0.5);
+    let (snow_tex, _) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&snow),
+        )
+        .unwrap();
+    let rgba_snow = gpu.readback_rgba8(snow_tex).unwrap();
+    let snow_px = count_diff(&rgba_base, &rgba_snow, 24);
+    assert!(snow_px >= 400, "snowfall must visibly draw drifting snowflakes ({snow_px})");
+
+    // 4. Forest volumetric sunbeams add warm golden shafts brighter at top than bottom!
+    let sunbeams = Weather2dSettings::forest_sunbeams(0.2);
+    let (sun_tex, _) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&sunbeams),
+        )
+        .unwrap();
+    let rgba_sun = gpu.readback_rgba8(sun_tex).unwrap();
+    let mut top_warm_sum = 0u64;
+    let mut bot_warm_sum = 0u64;
+    for x in 8..120u32 {
+        let pt = px(&rgba_sun, x, 10);
+        let pb = px(&rgba_sun, x, 84);
+        top_warm_sum += u64::from(pt[0].saturating_sub(18));
+        bot_warm_sum += u64::from(pb[0].saturating_sub(18));
+    }
+    assert!(
+        top_warm_sum > bot_warm_sum.saturating_mul(2) && top_warm_sum >= 2_500,
+        "diagonal golden sunbeams must brighten upper canopy strongly over bottom ({top_warm_sum} vs {bot_warm_sum})"
+    );
+
+    // 5. Moonlit ground mist brightens bottom band cleanly over upper sky!
+    let mist = Weather2dSettings {
+        shaft_intensity: 0.0,
+        ..Weather2dSettings::moonlit_mist(0.3)
+    };
+    let (mist_tex, _) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&mist),
+        )
+        .unwrap();
+    let rgba_mist = gpu.readback_rgba8(mist_tex).unwrap();
+    let top_sky = px(&rgba_mist, 60, 12);
+    let bot_mist = px(&rgba_mist, 60, 84);
+    assert!(
+        bot_mist[2] >= top_sky[2].saturating_add(40),
+        "ground mist must lift bottom blue/mist band cleanly over upper sky ({top_sky:?} -> {bot_mist:?})"
+    );
+
+    // 6. Live resize roundtrip + device-loss recovery reproduce rainstorm bit-identically!
+    renderer.resize(&mut gpu, 200, 112).unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (res_tex, _) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&rain_t0),
+        )
+        .unwrap();
+    assert_eq!(rgba_rain0, gpu.readback_rgba8(res_tex).unwrap());
+
+    gpu.recreate_device_blocking()
+        .expect("device loss recovery for 2D weather");
+    let (rec_tex, _) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&rain_t0),
+        )
+        .unwrap();
+    assert_eq!(rgba_rain0, gpu.readback_rgba8(rec_tex).unwrap());
+
+    eprintln!(
+        "[gpu_2d_proof] weather_2d_ok: backend={:?} rain_px={rain_px} rain_anim={rain_anim_px} snow_px={snow_px} sun_top={top_warm_sum} mist_b={}->{} resize_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
+        top_sky[2],
+        bot_mist[2],
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

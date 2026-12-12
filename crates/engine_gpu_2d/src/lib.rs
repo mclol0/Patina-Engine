@@ -37,6 +37,7 @@ pub mod ttf_msdf;
 pub mod ui;
 pub mod visibility2d;
 pub mod water;
+pub mod weather2d;
 
 pub use anim::{
     ClipFrame2d, FrameRect2d, LoopMode2d, SpriteAnimator2d, SpriteClip2d, SpriteSheet2d,
@@ -131,3 +132,4 @@ pub use visibility2d::{
     compute_visibility_polygon_2d,
 };
 pub use water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};
+pub use weather2d::{GpuWeather2dUniform, WEATHER_2D_WGSL, Weather2dSettings};

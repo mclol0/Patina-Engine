@@ -43,6 +43,7 @@ use crate::visibility2d::{
     VisibilityVertex2d,
 };
 use crate::water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};
+use crate::weather2d::{GpuWeather2dUniform, WEATHER_2D_WGSL, Weather2dSettings};
 
 /// Maximum texture slots inside the 2D sprite [`TextureTable`] (slot `0` is reserved error checker).
 pub const SPRITE_TABLE_SLOTS: u32 = 32;
@@ -343,6 +344,8 @@ pub struct FrameStats2d {
     pub postfx_active: bool,
     /// Whether the lazy 2D visibility & Fog-of-War shroud pass executed this frame.
     pub fog_of_war_active: bool,
+    /// Whether the lazy GPU 2D weather / mist / volumetric light shaft pass executed this frame.
+    pub weather_active: bool,
 }
 
 struct CoreSprites2dFeature;
@@ -2692,6 +2695,81 @@ impl FogOfWar2dResources {
     }
 }
 
+struct Weather2dResources {
+    ubo: BufferHandle,
+    bgl: BindGroupLayoutHandle,
+    bg: BindGroupHandle,
+    shader: engine_gpu::ShaderHandle,
+    pipe: RenderPipelineHandle,
+}
+
+impl Weather2dResources {
+    fn new(gpu: &mut GpuDevice, camera_bgl: BindGroupLayoutHandle) -> Result<Self, GpuError> {
+        let ubo = gpu.create_buffer_init(
+            "weather2d_ubo",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&GpuWeather2dUniform::default()),
+        )?;
+        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "weather2d_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "weather2d_bg".to_owned(),
+            layout: bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: ubo,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let shader = gpu.create_shader(&ShaderDesc {
+            label: "weather2d_wgsl".to_owned(),
+            wgsl: WEATHER_2D_WGSL.to_owned(),
+        })?;
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "weather2d_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_weather_2d".to_owned(),
+            fragment_entry: Some("fs_weather_2d".to_owned()),
+            bind_group_layouts: vec![camera_bgl, bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::PremultipliedAlpha,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        Ok(Self {
+            ubo,
+            bgl,
+            bg,
+            shader,
+            pipe,
+        })
+    }
+
+    fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        gpu.destroy_render_pipeline(self.pipe)?;
+        gpu.destroy_shader(self.shader)?;
+        gpu.destroy_bind_group(self.bg)?;
+        gpu.destroy_bind_group_layout(self.bgl)?;
+        gpu.destroy_buffer(self.ubo)?;
+        Ok(())
+    }
+}
+
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
 pub struct Renderer2d {
     config: Renderer2dConfig,
@@ -2730,6 +2808,7 @@ pub struct Renderer2d {
     distortion: Option<Distortion2dResources>,
     mesh2d: Option<Mesh2dResources>,
     fog_of_war: Option<FogOfWar2dResources>,
+    weather: Option<Weather2dResources>,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
 }
@@ -3164,6 +3243,7 @@ impl Renderer2d {
             distortion: None,
             mesh2d: None,
             fog_of_war: None,
+            weather: None,
             present_bgl,
             present_shader,
         })
@@ -3672,6 +3752,7 @@ impl Renderer2d {
             lighting_settings,
             post_fx,
             None,
+            None,
         )
     }
 
@@ -3700,6 +3781,7 @@ impl Renderer2d {
             &[],
             lighting_settings,
             post_fx,
+            None,
             None,
         )
     }
@@ -3731,6 +3813,7 @@ impl Renderer2d {
             lighting_settings,
             post_fx,
             None,
+            None,
         )
     }
 
@@ -3761,6 +3844,7 @@ impl Renderer2d {
             distortions,
             lighting_settings,
             post_fx,
+            None,
             None,
         )
     }
@@ -3795,6 +3879,7 @@ impl Renderer2d {
             lighting_settings,
             post_fx,
             None,
+            None,
         )
     }
 
@@ -3828,6 +3913,42 @@ impl Renderer2d {
             lighting_settings,
             post_fx,
             fog_of_war,
+            None,
+        )
+    }
+
+    /// Renders a complete 2D scene with optional Fog-of-War shroud AND GPU dynamic 2D weather,
+    /// drifting ground mist, and diagonal volumetric sun/moon light shafts ([`Weather2dSettings`]),
+    /// feeding 2D bloom while keeping `Layer2d::UI` overlays crisp on top.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_2d_with_atmosphere(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        meshes: &[Mesh2d],
+        water_regions: &[Water2dRegion],
+        distortions: &[Distortion2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+        fog_of_war: Option<&FogOfWar2dPass<'_>>,
+        weather: Option<&Weather2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            camera.to_uniform(),
+            sprites,
+            shapes,
+            sdf_glyphs,
+            meshes,
+            water_regions,
+            distortions,
+            lighting_settings,
+            post_fx,
+            fog_of_war,
+            weather,
         )
     }
 
@@ -3854,6 +3975,7 @@ impl Renderer2d {
             lighting_settings,
             post_fx,
             None,
+            None,
         )
     }
 
@@ -3871,6 +3993,7 @@ impl Renderer2d {
         lighting_settings: Option<&Lighting2dSettings>,
         post_fx: Option<&PostFx2dSettings>,
         fog_of_war: Option<&FogOfWar2dPass<'_>>,
+        weather: Option<&Weather2dSettings>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
@@ -3963,10 +4086,12 @@ impl Renderer2d {
 
         let postfx_active = post_fx.is_some_and(|p| !p.is_identity());
         let fog_of_war_active = fog_of_war.is_some_and(|f| f.settings.enabled);
+        let weather_active = weather.is_some_and(Weather2dSettings::is_active);
         let defer_ui_overlay = lighting_active
             || !water_regions.is_empty()
             || !distortions.is_empty()
             || fog_of_war_active
+            || weather_active
             || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
 
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
@@ -4397,6 +4522,17 @@ impl Renderer2d {
             }
         }
 
+        // Lazily initialize and upload GPU 2D weather & volumetric light shaft uniform only when active.
+        if weather_active && let Some(w_settings) = weather {
+            if self.weather.is_none() {
+                self.weather = Some(Weather2dResources::new(gpu, self.camera_bgl)?);
+            }
+            if let Some(w_res) = self.weather.as_ref() {
+                let wu = w_settings.to_uniform();
+                gpu.write_buffer(w_res.ubo, 0, bytemuck::bytes_of(&wu))?;
+            }
+        }
+
         // Upload lighting parameters if the removable lighting feature is active.
         if lighting_active && let Some(settings) = lighting_settings {
             let light_z = if normal_slice.is_some() {
@@ -4817,6 +4953,33 @@ impl Renderer2d {
             )?;
         }
 
+        // Optional single-pass GPU 2D weather, mist & diagonal volumetric light shafts (before PostFX & UI).
+        if weather_active && let Some(w_res) = self.weather.as_ref() {
+            let w_pipe = w_res.pipe;
+            let w_bg = w_res.bg;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "weather_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(output_tex),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(w_pipe)?;
+                    pass.set_bind_group(0, camera_bg)?;
+                    pass.set_bind_group(1, w_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+        }
+
         // Run optional 2D Post-FX bloom + color grading + vignette + screen flash/fade!
         if postfx_active && let Some(pfx) = post_fx {
             let from_lit = output_tex == self.lit_color;
@@ -4958,6 +5121,7 @@ impl Renderer2d {
                 used_compute_lighting,
                 postfx_active,
                 fog_of_war_active,
+                weather_active,
             },
         ))
     }
@@ -5041,6 +5205,9 @@ impl Renderer2d {
         }
         if let Some(fow) = self.fog_of_war.take() {
             fow.destroy(gpu)?;
+        }
+        if let Some(weather) = self.weather.take() {
+            weather.destroy(gpu)?;
         }
         self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
@@ -5449,6 +5616,35 @@ mod shader_tests {
                         offset_of!(GpuFogOfWar2dUniform, grid_origin_inv_size),
                     ),
                     ("flags_pad", offset_of!(GpuFogOfWar2dUniform, flags_pad)),
+                ],
+            )
+            .unwrap();
+
+        let weather_val = validate_contract(&ShaderContract {
+            name: "weather_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: WEATHER_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_weather_2d"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_weather_2d"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        weather_val
+            .assert_struct_layout::<GpuWeather2dUniform>(
+                "GpuWeather2dUniform",
+                &[
+                    (
+                        "time_wind_rain_snow",
+                        offset_of!(GpuWeather2dUniform, time_wind_rain_snow),
+                    ),
+                    ("shaft_params", offset_of!(GpuWeather2dUniform, shaft_params)),
+                    ("fog_scales", offset_of!(GpuWeather2dUniform, fog_scales)),
+                    ("rain_rgba", offset_of!(GpuWeather2dUniform, rain_rgba)),
+                    ("snow_rgba", offset_of!(GpuWeather2dUniform, snow_rgba)),
+                    ("shaft_rgba", offset_of!(GpuWeather2dUniform, shaft_rgba)),
+                    ("mist_rgba", offset_of!(GpuWeather2dUniform, mist_rgba)),
                 ],
             )
             .unwrap();
