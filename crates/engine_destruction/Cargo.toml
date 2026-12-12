@@ -1,0 +1,22 @@
+[package]
+name = "engine_destruction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional structural destruction core: stable piece and bond IDs, materials, presets and budgets, and a solver-independent support-and-stress graph."
+
+[lints]
+workspace = true
+
+[features]
+# The shared core (IDs, materials, presets, the support graph) has no features. These name
+# the dimension-specific budget tables; the 2D and 3D runtimes join them later (Phase 1+).
+side-view-2d = []
+structure-3d = []
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

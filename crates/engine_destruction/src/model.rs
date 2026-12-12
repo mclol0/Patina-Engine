@@ -1,0 +1,329 @@
+//! The cooked structure model and its validation.
+//!
+//! A [`StructureDef`] is what cooking produces for one destructible structure: its pieces
+//! (with mass and centre of mass), its anchors, and the bonds between them (contact point,
+//! direction, contact area, material). Validation reports every problem as an [`Issue`] with
+//! a stable code, the path of the offending value, what was expected, what was found and how
+//! to fix it. A structure that would fall down on load is an authoring error, reported the
+//! same way.
+use crate::{
+    ids::{BondId, PieceId, StructureId},
+    material::Material,
+    vector::{finite, length},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Most pieces one structure may hold (policy, raised by decision).
+pub const MAX_PIECES: u32 = 65_536;
+/// Most bonds one structure may hold (policy).
+pub const MAX_BONDS: u32 = 262_144;
+/// Most bonds one piece may have (policy); keeps one piece's analysis cost bounded.
+pub const MAX_BONDS_PER_PIECE: u32 = 64;
+/// Lightest a structural piece may be, kilograms.
+pub const MIN_PIECE_MASS_KG: f64 = 1.0e-3;
+/// Heaviest a structural piece may be, kilograms.
+pub const MAX_PIECE_MASS_KG: f64 = 1.0e9;
+
+/// One cooked destructible structure. Units are metres, kilograms and seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructureDef {
+    pub id: StructureId,
+    /// Gravity, metres per second squared, e.g. `[0, -9.81, 0]`. Any direction: the graph
+    /// does not assume an up axis, so 2D side views and 3D share it.
+    pub gravity: [f64; 3],
+    pub materials: Vec<Material>,
+    pub pieces: Vec<PieceDef>,
+    pub bonds: Vec<BondDef>,
+}
+
+/// What a piece does in the structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Ground, foundation, terrain or explicitly indestructible structure: load ends here.
+    Anchor,
+    /// A piece that has to be held up.
+    Structural,
+}
+
+/// One cooked piece.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PieceDef {
+    pub id: PieceId,
+    pub role: Role,
+    /// Index into [`StructureDef::materials`].
+    pub material: u16,
+    /// Ignored for anchors.
+    pub mass_kg: f64,
+    pub centre_of_mass: [f64; 3],
+}
+
+/// One bond between two pieces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BondDef {
+    pub id: BondId,
+    pub a: PieceId,
+    pub b: PieceId,
+    /// Centre of the contact, metres.
+    pub contact: [f64; 3],
+    /// Unit direction across the contact, from `a` toward `b`.
+    pub normal: [f64; 3],
+    /// Contact area, square metres.
+    pub area_m2: f64,
+    /// Index into [`StructureDef::materials`]: what the joint is made of (usually the
+    /// weaker of the two pieces).
+    pub material: u16,
+}
+
+/// A validation problem, structured for agents: stable code, path, expected, got, fix hint.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Issue {
+    /// Stable error code, `destruction.*`.
+    pub code: &'static str,
+    /// Path of the offending value, e.g. `bonds[3].area_m2`.
+    pub path: String,
+    pub expected: String,
+    pub got: String,
+    pub hint: String,
+}
+
+impl Issue {
+    pub(crate) fn new(
+        code: &'static str,
+        path: impl Into<String>,
+        expected: impl Into<String>,
+        got: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            path: path.into(),
+            expected: expected.into(),
+            got: got.into(),
+            hint: hint.into(),
+        }
+    }
+}
+
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+impl StructureDef {
+    /// Problems with the data itself: limits, unknown references, non-finite or impossible
+    /// numbers. Empty when the structure can be built; [`Self::validate`] adds load checks.
+    #[must_use]
+    pub fn check(&self) -> Vec<Issue> {
+        let mut out = Vec::new();
+        if !finite(self.gravity) || length(self.gravity) <= 0.0 {
+            out.push(Issue::new(
+                "destruction.bad_gravity",
+                "gravity",
+                "a finite, non-zero vector",
+                format!("{:?}", self.gravity),
+                "Set gravity to the world's, e.g. [0, -9.81, 0].",
+            ));
+        }
+        if count(self.pieces.len()) > u64::from(MAX_PIECES) {
+            out.push(Issue::new(
+                "destruction.too_many_pieces",
+                "pieces",
+                format!("at most {MAX_PIECES}"),
+                self.pieces.len().to_string(),
+                "Split the structure, or cook it with coarser pieces.",
+            ));
+        }
+        if count(self.bonds.len()) > u64::from(MAX_BONDS) {
+            out.push(Issue::new(
+                "destruction.too_many_bonds",
+                "bonds",
+                format!("at most {MAX_BONDS}"),
+                self.bonds.len().to_string(),
+                "Split the structure, or cook it with coarser pieces.",
+            ));
+        }
+        for (i, m) in self.materials.iter().enumerate() {
+            for (field, v) in [
+                ("density_kg_m3", m.density_kg_m3),
+                ("compressive_pa", m.compressive_pa),
+                ("tensile_pa", m.tensile_pa),
+                ("shear_pa", m.shear_pa),
+            ] {
+                if !(v.is_finite() && v > 0.0) {
+                    out.push(Issue::new(
+                        "destruction.bad_material",
+                        format!("materials[{i}].{field}"),
+                        "a finite number above zero",
+                        v.to_string(),
+                        "Start from a material preset and adjust it.",
+                    ));
+                }
+            }
+        }
+        let material_ok = |m: u16| usize::from(m) < self.materials.len();
+        let mut ids = BTreeSet::new();
+        for (i, p) in self.pieces.iter().enumerate() {
+            if !ids.insert(p.id) {
+                out.push(Issue::new(
+                    "destruction.duplicate_piece",
+                    format!("pieces[{i}].id"),
+                    "an ID no other piece has",
+                    p.id.0.to_string(),
+                    "Recook the structure; piece IDs are assigned at cook time.",
+                ));
+            }
+            if !material_ok(p.material) {
+                out.push(Issue::new(
+                    "destruction.unknown_material",
+                    format!("pieces[{i}].material"),
+                    format!("below {}", self.materials.len()),
+                    p.material.to_string(),
+                    "Add the material, or pick one of the structure's materials.",
+                ));
+            }
+            if !finite(p.centre_of_mass) {
+                out.push(Issue::new(
+                    "destruction.non_finite",
+                    format!("pieces[{i}].centre_of_mass"),
+                    "finite coordinates",
+                    format!("{:?}", p.centre_of_mass),
+                    "Recook the piece.",
+                ));
+            }
+            if p.role == Role::Structural
+                && !(p.mass_kg.is_finite()
+                    && (MIN_PIECE_MASS_KG..=MAX_PIECE_MASS_KG).contains(&p.mass_kg))
+            {
+                out.push(Issue::new(
+                    "destruction.absurd_mass",
+                    format!("pieces[{i}].mass_kg"),
+                    format!("{MIN_PIECE_MASS_KG} to {MAX_PIECE_MASS_KG} kg"),
+                    p.mass_kg.to_string(),
+                    "Check the piece's scale and material density.",
+                ));
+            }
+        }
+        let mut bond_ids = BTreeSet::new();
+        let mut degree = std::collections::BTreeMap::<PieceId, u32>::new();
+        for (i, b) in self.bonds.iter().enumerate() {
+            if !bond_ids.insert(b.id) {
+                out.push(Issue::new(
+                    "destruction.duplicate_bond",
+                    format!("bonds[{i}].id"),
+                    "an ID no other bond has",
+                    b.id.0.to_string(),
+                    "Recook the structure; bond IDs are assigned at cook time.",
+                ));
+            }
+            for (field, piece) in [("a", b.a), ("b", b.b)] {
+                if !ids.contains(&piece) {
+                    out.push(Issue::new(
+                        "destruction.unknown_piece",
+                        format!("bonds[{i}].{field}"),
+                        "the ID of a piece in this structure",
+                        piece.0.to_string(),
+                        "Bond only pieces of the same structure.",
+                    ));
+                }
+                let d = degree.entry(piece).or_default();
+                *d = d.saturating_add(1);
+            }
+            if b.a == b.b {
+                out.push(Issue::new(
+                    "destruction.self_bond",
+                    format!("bonds[{i}]"),
+                    "two different pieces",
+                    format!("{} to itself", b.a),
+                    "Remove the bond.",
+                ));
+            }
+            if !material_ok(b.material) {
+                out.push(Issue::new(
+                    "destruction.unknown_material",
+                    format!("bonds[{i}].material"),
+                    format!("below {}", self.materials.len()),
+                    b.material.to_string(),
+                    "Add the material, or pick one of the structure's materials.",
+                ));
+            }
+            if !(b.area_m2.is_finite() && b.area_m2 > 0.0) {
+                out.push(Issue::new(
+                    "destruction.bad_area",
+                    format!("bonds[{i}].area_m2"),
+                    "a finite area above zero",
+                    b.area_m2.to_string(),
+                    "Recook the bond from the pieces' touching faces.",
+                ));
+            }
+            let n = length(b.normal);
+            if !finite(b.contact) || !n.is_finite() || (n - 1.0).abs() > 1.0e-6 {
+                out.push(Issue::new(
+                    "destruction.bad_bond_geometry",
+                    format!("bonds[{i}]"),
+                    "a finite contact point and a unit normal",
+                    format!("contact {:?}, normal length {n}", b.contact),
+                    "Recook the bond from the pieces' touching faces.",
+                ));
+            }
+        }
+        for (piece, d) in degree {
+            if d > MAX_BONDS_PER_PIECE {
+                out.push(Issue::new(
+                    "destruction.too_many_bonds_on_piece",
+                    format!("pieces[id={}]", piece.0),
+                    format!("at most {MAX_BONDS_PER_PIECE} bonds"),
+                    d.to_string(),
+                    "Merge small neighbours, or cook the piece coarser.",
+                ));
+            }
+        }
+        out
+    }
+
+    /// Every problem, the data's and the load's: no anchor, pieces nothing holds up, and
+    /// bonds already overloaded at rest (the structure would fall down on load).
+    #[must_use]
+    pub fn validate(&self) -> Vec<Issue> {
+        let mut out = self.check();
+        if !out.is_empty() {
+            return out;
+        }
+        if !self.pieces.iter().any(|p| p.role == Role::Anchor) {
+            out.push(Issue::new(
+                "destruction.no_anchor",
+                "pieces",
+                "at least one anchor (ground, foundation or indestructible piece)",
+                "none",
+                "Mark the pieces that rest on the ground as anchors, or add a ground anchor.",
+            ));
+            return out;
+        }
+        let Ok(structure) = crate::graph::Structure::new(self) else {
+            return out;
+        };
+        let analysis = structure.analyze();
+        for piece in &analysis.unsupported {
+            out.push(Issue::new(
+                "destruction.unsupported_piece",
+                format!("pieces[id={}]", piece.0),
+                "a path of bonds to an anchor",
+                "none",
+                "Bond the piece to something that is held up, or remove it.",
+            ));
+        }
+        for load in analysis.overloaded() {
+            out.push(Issue::new(
+                "destruction.overloaded_at_rest",
+                format!("bonds[id={}]", load.bond.0),
+                "utilisation at most 1 under the structure's own weight",
+                format!("{:.3} ({:?})", load.utilisation, load.mode),
+                "Add a support under the load, widen the contact, or use a stronger material.",
+            ));
+        }
+        out
+    }
+}

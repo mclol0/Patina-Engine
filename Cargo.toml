@@ -26,6 +26,7 @@ all = { level = "warn", priority = -1 }
 # Core engine crates
 engine_core = { version = "0.1.0", path = "crates/engine_core" }
 engine_physics_rapier2d = { version = "0.1.0", path = "crates/engine_physics_rapier2d" }
+engine_destruction = { version = "0.1.0", path = "crates/engine_destruction" }
 engine_ecs = { version = "0.1.0", path = "crates/engine_ecs" }
 engine_platform = { version = "0.1.0", path = "crates/engine_platform" }
 engine_aseprite = { version = "0.1.0", path = "crates/engine_aseprite" }
