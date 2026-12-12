@@ -20,7 +20,8 @@ use engine_gpu_2d::{
     SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteFx2d,
     SpriteSwapOverride2d,
     SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
-    VectorShape2d, emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite,
+    VectorShape2d, Water2dRegion, emit_psd_layer_sprites, emit_spline_terrain_sprites,
+    encode_aseprite,
     encode_psd, generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d,
     generate_ui_frame_rgba8, parse_aseprite, parse_psd, pick_top_shape_2d, pick_top_sprite_2d,
     solve_fabrik_ik_2d, solve_two_bone_ik_2d,
@@ -2419,6 +2420,176 @@ fn sprite_material_fx_outline_hit_flash_dissolve_grayscale_and_single_draw_batch
         mode,
     );
 
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[ignore = "requires live Vulkan (lavapipe) or GL (llvmpipe) GPU adapter"]
+fn reflective_2d_water_mirrors_scene_ripples_over_time_shows_foam_and_survives_resize() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [14, 20, 34, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let red_tex = renderer
+        .register_rgba8_texture(&mut gpu, "water_red", 2, 2, &make_solid([248, 38, 46, 255]))
+        .unwrap();
+    let green_tex = renderer
+        .register_rgba8_texture(&mut gpu, "water_green", 2, 2, &make_solid([34, 236, 92, 255]))
+        .unwrap();
+    let gold_tex = renderer
+        .register_rgba8_texture(&mut gpu, "water_gold", 2, 2, &make_solid([255, 224, 42, 255]))
+        .unwrap();
+    let hud_tex = renderer
+        .register_rgba8_texture(&mut gpu, "water_hud", 2, 2, &make_solid([250, 250, 255, 255]))
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // Bank sprites ABOVE shoreline (y = 50):
+    // - Bright crimson beacon on LEFT (x=24..44, y=22..48)
+    // - Bright emerald pine on RIGHT (x=108..128, y=22..48)
+    // Submerged riverbed sprite BELOW shoreline:
+    // - Bright gold sunken chest in center (x=68..88, y=64..78)
+    // UI sprite OVER the water (must stay crisp & un-rippled!):
+    // - White HUD pip at (x=140..150, y=66..76) on Layer2d::UI
+    let mut red_tower = Sprite2d::new(red_tex, [24.0, 22.0], [20.0, 26.0]);
+    red_tower.stable_id = 1;
+    let mut green_tree = Sprite2d::new(green_tex, [108.0, 22.0], [20.0, 26.0]);
+    green_tree.stable_id = 2;
+    let mut gold_chest = Sprite2d::new(gold_tex, [68.0, 64.0], [20.0, 14.0]);
+    gold_chest.layer = Layer2d::GROUND;
+    gold_chest.stable_id = 3;
+    let mut ui_pip = Sprite2d::new(hud_tex, [140.0, 66.0], [10.0, 10.0]);
+    ui_pip.layer = Layer2d::UI;
+    ui_pip.stable_id = 4;
+    let sprites = [red_tower, green_tree, gold_chest, ui_pip];
+
+    let mut water_t0 = Water2dRegion::new([0.0, 50.0], [160.0, 40.0], 0.0);
+    water_t0.tint_rgba = [0.06, 0.22, 0.36, 0.48];
+    water_t0.reflection_strength = 0.72;
+    water_t0.wave_amplitude_px = 3.5;
+    water_t0.foam_thickness_px = 2.4;
+
+    // Note: pass PostFx2dSettings::default() or None? With None and no lighting, UI stays deferred
+    // only when lighting/postfx is active; verify water runs cleanly BEFORE UI too by passing
+    // a tiny non-identity postfx OR testing water directly. First test without lighting/postfx:
+    let (tex_t0, stats_t0) = renderer
+        .render_scene_2d_with_water(&mut gpu, &cam, &sprites, &[], &[], &[water_t0], None, None)
+        .unwrap();
+    assert_eq!(stats_t0.water_region_count, 1);
+    let rgba_t0 = gpu.readback_rgba8(tex_t0).unwrap();
+
+    // 1. Planar mirror reflection: crimson tower at (x=34, y=34) reflects upside-down at (x=34, y=66)!
+    let refl_red = pixel(&rgba_t0, 34, 66);
+    assert!(
+        refl_red[0] > 140 && refl_red[0] > refl_red[1].saturating_add(65),
+        "water must reflect crimson bank tower at (34, 66), got {refl_red:?}"
+    );
+    // Emerald tree at (x=118, y=34) reflects upside-down at (x=118, y=66)!
+    let refl_green = pixel(&rgba_t0, 118, 66);
+    assert!(
+        refl_green[1] > 140 && refl_green[1] > refl_green[0].saturating_add(65),
+        "water must reflect emerald bank tree at (118, 66), got {refl_green:?}"
+    );
+    // 2. Shoreline foam crest along y=50 (e.g. x=80, y=50) is bright white/seafoam!
+    let foam_px = pixel(&rgba_t0, 80, 50);
+    assert!(
+        foam_px[0] > 180 && foam_px[1] > 205 && foam_px[2] > 215,
+        "shoreline foam crest must be bright seafoam at (80, 50), got {foam_px:?}"
+    );
+    // 3. Submerged gold chest at (x=78, y=70) shines through water body (warmer than empty water at x=56, y=70)!
+    let chest_sub = pixel(&rgba_t0, 78, 70);
+    let empty_water = pixel(&rgba_t0, 56, 70);
+    assert!(
+        chest_sub[0] > empty_water[0].saturating_add(25)
+            && chest_sub[1] > empty_water[1].saturating_add(20),
+        "submerged gold chest must show through water: chest={chest_sub:?} empty={empty_water:?}"
+    );
+
+    // 3b. Layer2d::UI HUD pip over the water stays crisp, un-tinted, and un-rippled!
+    assert_eq!(
+        pixel(&rgba_t0, 145, 71),
+        [250, 250, 255, 255],
+        "Layer2d::UI HUD pip over water must stay crisp and un-rippled"
+    );
+
+    // 4. Advancing time_sec ripples water pixels while keeping EVERY pixel above shoreline identical!
+    let mut water_t1 = water_t0;
+    water_t1.time_sec = 1.15;
+    let (tex_t1, _) = renderer
+        .render_scene_2d_with_water(&mut gpu, &cam, &sprites, &[], &[], &[water_t1], None, None)
+        .unwrap();
+    let rgba_t1 = gpu.readback_rgba8(tex_t1).unwrap();
+
+    let mut above_diff = 0u32;
+    let mut ripple_diff = 0u32;
+    for y in 0..H {
+        for x in 0..W {
+            let p0 = pixel(&rgba_t0, x, y);
+            let p1 = pixel(&rgba_t1, x, y);
+            if p0 != p1 {
+                if y < 50 {
+                    above_diff += 1;
+                } else {
+                    ripple_diff += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        above_diff, 0,
+        "advancing water ripple time must NEVER modify pixels above shoreline, got {above_diff}"
+    );
+    assert!(
+        ripple_diff >= 120,
+        "advancing water ripple time must visibly animate waves/reflections, got {ripple_diff} px"
+    );
+
+    // 5. Live viewport resize roundtrip keeps water snapshot + bind group valid with bit-exact output!
+    renderer.resize(&mut gpu, 128, 72).unwrap();
+    let cam_small = Camera2d {
+        center: [64.0, 36.0],
+        viewport_px: [128, 72],
+        snap_to_texels: true,
+    };
+    renderer
+        .render_scene_2d_with_water(&mut gpu, &cam_small, &sprites, &[], &[], &[water_t0], None, None)
+        .unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (tex_after, _) = renderer
+        .render_scene_2d_with_water(&mut gpu, &cam, &sprites, &[], &[], &[water_t0], None, None)
+        .unwrap();
+    let rgba_after = gpu.readback_rgba8(tex_after).unwrap();
+    assert_eq!(
+        rgba_after, rgba_t0,
+        "reflective 2D water must roundtrip viewport resize bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] water_2d_ok: backend={:?} refl_red={refl_red:?} refl_green={refl_green:?} foam={foam_px:?} chest_sub={chest_sub:?} ripple_diff_px={ripple_diff} resize_exact=true",
+        gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");

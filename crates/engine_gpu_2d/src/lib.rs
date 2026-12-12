@@ -31,6 +31,7 @@ pub mod spline;
 pub mod text;
 pub mod tilemap;
 pub mod ui;
+pub mod water;
 
 pub use anim::{
     ClipFrame2d, FrameRect2d, LoopMode2d, SpriteAnimator2d, SpriteClip2d, SpriteSheet2d,
@@ -91,3 +92,4 @@ pub use text::{
 };
 pub use tilemap::{TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK, TilemapChunk2d};
 pub use ui::{IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8};
+pub use water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};

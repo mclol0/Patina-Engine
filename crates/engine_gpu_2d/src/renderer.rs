@@ -31,6 +31,7 @@ use crate::sdf_font::{
 };
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, SortKey2d};
+use crate::water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};
 
 /// Maximum texture slots inside the 2D sprite [`TextureTable`] (slot `0` is reserved error checker).
 pub const SPRITE_TABLE_SLOTS: u32 = 32;
@@ -301,6 +302,8 @@ pub struct FrameStats2d {
     pub sdf_glyph_count: u32,
     /// Number of instanced SDF vector text draw calls issued across the 2D passes.
     pub sdf_glyph_draw_calls: u32,
+    /// Total reflective 2D water regions rendered this frame.
+    pub water_region_count: u32,
     /// Active texture-table physical lowering.
     pub table_mode: ResourceTableMode,
     /// Whether the removable 2D lighting feature executed this frame.
@@ -1775,6 +1778,187 @@ impl PostFx2dResources {
     }
 }
 
+struct Water2dResources {
+    snapshot_tex: TextureHandle,
+    linear_sampler: SamplerHandle,
+    inst_buf: BufferHandle,
+    bgl: BindGroupLayoutHandle,
+    bg: BindGroupHandle,
+    shader: engine_gpu::ShaderHandle,
+    pipe: RenderPipelineHandle,
+}
+
+impl Water2dResources {
+    fn new(
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+        camera_bgl: BindGroupLayoutHandle,
+    ) -> Result<Self, GpuError> {
+        let snapshot_tex = gpu.create_texture(&TextureDesc {
+            label: "water2d_world_snapshot".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let linear_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "water2d_linear".to_owned(),
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let cap_bytes = u64::from(MAX_WATER_REGIONS_2D)
+            * u64::try_from(std::mem::size_of::<GpuWater2d>()).unwrap_or(96);
+        let inst_buf = gpu.create_buffer(&BufferDesc {
+            label: "water2d_instances".to_owned(),
+            size_bytes: cap_bytes,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "water2d_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "water2d_bg".to_owned(),
+            layout: bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(snapshot_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })?;
+        let shader = gpu.create_shader(&ShaderDesc {
+            label: "water2d_wgsl".to_owned(),
+            wgsl: WATER_2D_WGSL.to_owned(),
+        })?;
+        let inst_layout = VertexBufferLayout {
+            array_stride: u64::try_from(std::mem::size_of::<GpuWater2d>()).unwrap_or(96),
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 4,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 5,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "water2d_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: vec![camera_bgl, bgl],
+            vertex_buffers: vec![inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        Ok(Self {
+            snapshot_tex,
+            linear_sampler,
+            inst_buf,
+            bgl,
+            bg,
+            shader,
+            pipe,
+        })
+    }
+
+    fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
+        let new_snap = gpu.create_texture(&TextureDesc {
+            label: "water2d_world_snapshot".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let new_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "water2d_bg".to_owned(),
+            layout: self.bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(new_snap),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+            ],
+        })?;
+        let old_bg = std::mem::replace(&mut self.bg, new_bg);
+        let old_snap = std::mem::replace(&mut self.snapshot_tex, new_snap);
+        gpu.destroy_bind_group(old_bg)?;
+        gpu.destroy_texture(old_snap)?;
+        Ok(())
+    }
+
+    fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        gpu.destroy_render_pipeline(self.pipe)?;
+        gpu.destroy_shader(self.shader)?;
+        gpu.destroy_bind_group(self.bg)?;
+        gpu.destroy_bind_group_layout(self.bgl)?;
+        gpu.destroy_buffer(self.inst_buf)?;
+        gpu.destroy_sampler(self.linear_sampler)?;
+        gpu.destroy_texture(self.snapshot_tex)?;
+        Ok(())
+    }
+}
+
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
 pub struct Renderer2d {
     config: Renderer2dConfig,
@@ -1809,6 +1993,7 @@ pub struct Renderer2d {
     lighting: Option<LightingResources>,
     retired_lighting: Vec<LightingResources>,
     postfx: PostFx2dResources,
+    water: Option<Water2dResources>,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
 }
@@ -2239,6 +2424,7 @@ impl Renderer2d {
             lighting,
             retired_lighting: Vec::new(),
             postfx,
+            water: None,
             present_bgl,
             present_shader,
         })
@@ -2628,6 +2814,9 @@ impl Renderer2d {
             lighting.rebind_scene_textures(gpu, new_scene, new_normal, self.nearest_sampler)?;
         }
         self.postfx.resize(gpu, new_w, new_h, new_scene, new_lit)?;
+        if let Some(water) = self.water.as_mut() {
+            water.resize(gpu, new_w, new_h)?;
+        }
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
         let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
         let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
@@ -2710,6 +2899,7 @@ impl Renderer2d {
             sprites,
             shapes,
             &[],
+            &[],
             lighting_settings,
             post_fx,
         )
@@ -2735,6 +2925,34 @@ impl Renderer2d {
             sprites,
             shapes,
             sdf_glyphs,
+            &[],
+            lighting_settings,
+            post_fx,
+        )
+    }
+
+    /// Renders a complete 2D scene with interleaved sprites, SDF vector shapes, GPU SDF vector text,
+    /// screen-space planar reflective 2D water regions (`Water2dRegion`), optional dynamic 2D
+    /// lighting, and optional 2D post-FX.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_2d_with_water(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        water_regions: &[Water2dRegion],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            camera.to_uniform(),
+            sprites,
+            shapes,
+            sdf_glyphs,
+            water_regions,
             lighting_settings,
             post_fx,
         )
@@ -2757,6 +2975,7 @@ impl Renderer2d {
             sprites,
             shapes,
             &[],
+            &[],
             lighting_settings,
             post_fx,
         )
@@ -2770,6 +2989,7 @@ impl Renderer2d {
         sprites: &[Sprite2d],
         shapes: &[VectorShape2d],
         sdf_glyphs: &[SdfGlyphQuad2d],
+        water_regions: &[Water2dRegion],
         lighting_settings: Option<&Lighting2dSettings>,
         post_fx: Option<&PostFx2dSettings>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
@@ -2824,8 +3044,9 @@ impl Renderer2d {
                 .any(|p| p == "lighting_2d_compute_prep");
 
         let postfx_active = post_fx.is_some_and(|p| !p.is_identity());
-        let defer_ui_overlay =
-            lighting_active || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
+        let defer_ui_overlay = lighting_active
+            || !water_regions.is_empty()
+            || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
 
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
 
@@ -3064,6 +3285,28 @@ impl Renderer2d {
             Some(self.sdf_text_ring.write_slice(gpu, &glyph_instances)?)
         };
 
+        // Lazily initialize and upload reflective 2D water regions only when submitted.
+        let water_cap = usize::try_from(MAX_WATER_REGIONS_2D).unwrap_or(64);
+        let water_count_usize = water_regions.len().min(water_cap);
+        let water_region_count = u32::try_from(water_count_usize).unwrap_or(0);
+        if water_region_count > 0 {
+            if self.water.is_none() {
+                self.water = Some(Water2dResources::new(
+                    gpu,
+                    self.config.width,
+                    self.config.height,
+                    self.camera_bgl,
+                )?);
+            }
+            if let Some(water) = self.water.as_ref() {
+                let water_gpu: Vec<GpuWater2d> = water_regions[..water_count_usize]
+                    .iter()
+                    .map(Water2dRegion::to_gpu)
+                    .collect();
+                gpu.write_buffer(water.inst_buf, 0, bytemuck::cast_slice(&water_gpu))?;
+            }
+        }
+
         // Upload lighting parameters if the removable lighting feature is active.
         if lighting_active && let Some(settings) = lighting_settings {
             let light_z = if normal_slice.is_some() {
@@ -3276,6 +3519,47 @@ impl Renderer2d {
             self.scene_color
         };
 
+        // Run optional screen-space planar reflective 2D water pass right after lighting (before bloom & UI).
+        if water_region_count > 0
+            && let Some(water) = self.water.as_ref()
+        {
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                output_tex,
+                0,
+                water.snapshot_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            let w_pipe = water.pipe;
+            let w_bg = water.bg;
+            let w_buf = water.inst_buf;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "water_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(output_tex),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(w_pipe)?;
+                    pass.set_bind_group(0, camera_bg)?;
+                    pass.set_bind_group(1, w_bg)?;
+                    pass.set_vertex_buffer(0, w_buf)?;
+                    pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                    pass.draw_indexed(0..6, 0, 0..water_region_count);
+                    Ok(())
+                },
+            )?;
+        }
+
         // Run optional 2D Post-FX bloom + color grading + vignette + screen flash/fade!
         if postfx_active && let Some(pfx) = post_fx {
             let from_lit = output_tex == self.lit_color;
@@ -3407,6 +3691,7 @@ impl Renderer2d {
                 shape_draw_calls,
                 sdf_glyph_count: u32::try_from(glyph_instances.len()).unwrap_or(u32::MAX),
                 sdf_glyph_draw_calls,
+                water_region_count,
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
@@ -3482,6 +3767,9 @@ impl Renderer2d {
         }
         for retired in self.retired_lighting.drain(..) {
             retired.destroy(gpu)?;
+        }
+        if let Some(water) = self.water.take() {
+            water.destroy(gpu)?;
         }
         self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
@@ -3769,6 +4057,27 @@ mod shader_tests {
         })
         .unwrap();
         sdf_txt
+            .assert_struct_layout::<Camera2dUniform>(
+                "Camera2dUniform",
+                &[(
+                    "origin_inv_size",
+                    offset_of!(Camera2dUniform, origin_inv_size),
+                )],
+            )
+            .unwrap();
+
+        let water_val = validate_contract(&ShaderContract {
+            name: "water_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: WATER_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        water_val
             .assert_struct_layout::<Camera2dUniform>(
                 "Camera2dUniform",
                 &[(
