@@ -8,7 +8,7 @@ use engine_destruction::{
 };
 use engine_destruction_2d::{
     DrawBody, SideViewSave,
-    runtime::{Destruction2d, DestructionEvents, DestructionSave, step_destruction},
+    runtime::{Destruction2d, DestructionEvents, DestructionSave, PendingBlast, step_destruction},
 };
 use engine_physics_rapier2d::{BodyKind, Collider2d, DynamicsWorld, RigidBody2d, Settings, Shape};
 use engine_scene::destruction::Destructible;
@@ -158,11 +158,20 @@ fn a_wall_saved_mid_collapse_loads_into_a_fresh_world_and_comes_down_the_same_wa
     assert_eq!(counts(&r1), unsaved);
     assert_eq!(save(&r1), save(&r2));
     // And the same bytes on every target.
-    assert_eq!(fnv(&save(&r1)), LOADED_PIN, "{:#018x}", fnv(&save(&r1)));
+    let settled = save(&r1);
+    assert_eq!(fnv(&settled), LOADED_PIN, "{:#018x}", fnv(&settled));
+    // Version 2 only adds the waiting blasts, none here: as version 1 the record is byte for
+    // byte what it was before blasts existed.
+    let mut v1 = settled[..settled.len() - 4].to_vec();
+    v1[4] = 1;
+    assert_eq!(&settled[settled.len() - 4..], &[0; 4]);
+    assert_eq!(fnv(&v1), LOADED_PIN_V1, "{:#018x}", fnv(&v1));
 }
 
 /// FNV-1a of the loaded game's save once it has settled, pinned on native and `wasm32`.
-const LOADED_PIN: u64 = 0x06e5_6598_ce15_8917;
+const LOADED_PIN: u64 = 0x0eba_7811_aaf1_09e6;
+/// The same record as version 1, as pinned before blasts.
+const LOADED_PIN_V1: u64 = 0x06e5_6598_ce15_8917;
 
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
@@ -198,7 +207,7 @@ fn malformed_or_mismatched_saves_are_refused_and_change_nothing() {
     trailing.push(0);
     assert_eq!(code(&trailing), "destruction.bad_save");
     let mut version = bytes.clone();
-    version[4] = 2;
+    version[4] = 3;
     assert_eq!(code(&version), "destruction.bad_save");
     let mut count = bytes.clone();
     count[29..33].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -265,10 +274,15 @@ fn the_record_layout_is_fixed_width_on_every_target() {
         journal_len: 2,
         journal_digest: 0x0102_0304_0506_0708,
         structures: vec![(diff.clone(), view.clone())],
+        blasts: vec![PendingBlast {
+            structure: StructureId(5),
+            position_m: [1.5, -0.25, 0.0],
+            amount_j: 60_000.0,
+        }],
     };
     let bytes = save.encode().unwrap();
     let head = "50445231\
-        01\
+        02\
         0100000000000000\
         0200000000000000\
         0807060504030201\
@@ -281,6 +295,43 @@ fn the_record_layout_is_fixed_width_on_every_target() {
         rest.extend_from_slice(&u32::try_from(part.len()).unwrap().to_le_bytes());
         rest.extend_from_slice(part);
     }
+    // Then the one waiting blast: structure 5 at (1.5, -0.25, 0) m with 60 kJ.
+    let blasts = "01000000\
+        0500000000000000\
+        0000c03f000080be0000000000606a47";
+    let tail: String = blasts.split_whitespace().collect();
+    for b in hex_bytes(&tail) {
+        rest.push(b);
+    }
     assert_eq!(&bytes[33..], &rest[..]);
     assert_eq!(DestructionSave::decode(&bytes).unwrap(), save);
+    // A version 1 record (before blasts) still loads, with none waiting.
+    let mut v1 = bytes[..bytes.len() - 28].to_vec();
+    v1[4] = 1;
+    let old = DestructionSave::decode(&v1).unwrap();
+    assert!(old.blasts.is_empty());
+    assert_eq!(old.structures, save.structures);
+    // Version 1 with blast bytes after it, or version 3, is refused.
+    let mut trailing = bytes.clone();
+    trailing[4] = 1;
+    assert_eq!(
+        DestructionSave::decode(&trailing).unwrap_err().code,
+        "destruction.bad_save"
+    );
+    let mut v3 = bytes.clone();
+    v3[4] = 3;
+    let e = DestructionSave::decode(&v3).unwrap_err();
+    assert_eq!(
+        (e.code, e.path.as_str()),
+        ("destruction.bad_save", "save.version")
+    );
+}
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+        .collect()
 }

@@ -125,6 +125,109 @@ impl Preset {
     }
 }
 
+/// How hard an explosion throws the sections it frees. A preset-level push, in metres and
+/// joules, so 2D and 3D share it.
+///
+/// A section of mass `m` whose centre is `d` from the charge takes the kinetic energy
+/// `fraction * amount * (1 - d / radius_m)`, so its speed is `sqrt(2 E / m)`, at most
+/// `max_speed_mps`. It is thrown away from the charge, tipped up by `lift`. Only
+/// [`DamageKind::Explosive`](crate::DamageKind::Explosive) hits push. Each section is
+/// pushed once, as it comes loose.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BlastPush {
+    /// Share of the charge's energy that becomes motion of a section at the charge.
+    pub fraction: f32,
+    /// Distance from the charge at which the push falls to nothing, metres.
+    pub radius_m: f32,
+    /// Upward share added to the outward direction before it is normalised.
+    pub lift: f32,
+    /// Fastest a push throws a section, metres per second. A policy cap.
+    pub max_speed_mps: f32,
+}
+
+/// The push every preset with gameplay bodies uses until presets are tuned on measured scenes.
+pub const DEFAULT_BLAST_PUSH: BlastPush = BlastPush {
+    fraction: 0.01,
+    radius_m: 3.0,
+    lift: 0.3,
+    max_speed_mps: MAX_BLAST_SPEED_MPS,
+};
+
+/// Fastest any blast push throws a section, metres per second: a policy cap, so a huge
+/// charge throws debris hard but never at solver-breaking speed.
+pub const MAX_BLAST_SPEED_MPS: f32 = 30.0;
+
+impl BlastPush {
+    /// The speed this push gives a section of `mass_kg` whose centre is `distance_m` from a
+    /// charge of `amount_j`, metres per second: zero at or past `radius_m`, for a section
+    /// without mass, or for anything not finite.
+    #[must_use]
+    pub fn speed_mps(&self, amount_j: f64, distance_m: f64, mass_kg: f64) -> f64 {
+        let radius = f64::from(self.radius_m);
+        let falloff = 1.0 - distance_m / radius;
+        if !(falloff > 0.0 && mass_kg > 0.0 && amount_j > 0.0 && radius > 0.0) {
+            return 0.0;
+        }
+        let energy = f64::from(self.fraction) * amount_j * falloff;
+        let speed = (2.0 * energy / mass_kg).sqrt();
+        if speed.is_finite() {
+            speed.min(f64::from(self.max_speed_mps))
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Preset {
+    /// The preset's blast push: none for Cosmetic, which has no gameplay bodies.
+    #[must_use]
+    pub fn blast_push(self) -> Option<BlastPush> {
+        match self {
+            Self::Cosmetic => None,
+            Self::Cover
+            | Self::Structural
+            | Self::FullCollapse
+            | Self::MultiplayerSafe
+            | Self::Custom => Some(DEFAULT_BLAST_PUSH),
+        }
+    }
+}
+
+#[cfg(test)]
+mod blast_tests {
+    use super::*;
+
+    #[test]
+    fn a_blast_pushes_near_sections_hardest_and_never_past_its_cap() {
+        let p = DEFAULT_BLAST_PUSH;
+        // 60 kJ at the charge into a 45 kg brick: 1% is 600 J, so about 5.2 m/s.
+        let near = p.speed_mps(60_000.0, 0.0, 45.0);
+        assert!(
+            (near - (2.0 * 600.0 / 45.0_f64).sqrt()).abs() < 1e-6,
+            "{near}"
+        );
+        let mid = p.speed_mps(60_000.0, 1.5, 45.0);
+        assert!(mid < near && mid > 0.0);
+        assert_eq!(
+            p.speed_mps(60_000.0, 3.0, 45.0),
+            0.0,
+            "nothing at the radius"
+        );
+        assert_eq!(p.speed_mps(60_000.0, 9.0, 45.0), 0.0);
+        assert_eq!(
+            p.speed_mps(1.0e30, 0.0, 45.0),
+            f64::from(MAX_BLAST_SPEED_MPS)
+        );
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            assert_eq!(p.speed_mps(bad, 0.0, 45.0), 0.0, "{bad}");
+            assert_eq!(p.speed_mps(60_000.0, 0.0, bad), 0.0, "{bad}");
+        }
+        assert_eq!(p.speed_mps(60_000.0, f64::NAN, 45.0), 0.0);
+        assert_eq!(Preset::Cosmetic.blast_push(), None);
+        assert_eq!(Preset::Structural.blast_push(), Some(DEFAULT_BLAST_PUSH));
+    }
+}
+
 /// The plan's target gates (sections 7, 8 and 9). These are what reference scenes are
 /// measured against on named hardware; they are targets, not claims about current Patina.
 pub mod gates {

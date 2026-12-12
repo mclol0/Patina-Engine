@@ -232,10 +232,10 @@ The Phase 0 corner-pillar house is in the tests.
 - **Setup:** add `DynamicsPlugin`, then `destruction2d::Destruction2dPlugin` (`destruction.step` after `dynamics.step` each fixed tick), then `DestructionSpritesPlugin`. After instantiating the scene, call `destruction2d::start(world, res, &ids, root)` with the scene-to-live entity map. Recipes cook without files, so `root` is `None` on the web. Without a `DynamicsWorld` it is refused (`destruction.no_dynamics`).
 - **Drawing:** each standing destructible's `Sprite` is taken over. Every standing piece, falling section part and piece of rubble becomes its own sprite: the crop of that art where the piece stood when the structure was whole (`SideView2d::piece_frame_px`), at the solver's pose, lowered by its sag. Sprites are synced in `Update` and never feed the simulation.
 - **Art that cannot be cut:** a rotated, scaled or flipped sprite, or an image not loaded yet, is listed in `DestructionSprites::issues` (`destruction.sprite_not_cut`, `destruction.sprite_not_loaded`). It keeps its whole sprite and is still simulated.
-- **Explosives push nothing:** a hit decides what breaks. How hard an explosion throws the freed pieces is the game's choice: a fixed-tick system calls `DynamicsWorld::apply_impulse` on the bodies `Destruction2d::bodies_of` reports, as the sample does. Without a push, a dry-stacked wall's loose bricks rest where they are, which is correct.
+- **Blast push:** described in the next part. Games that throw pieces themselves call `Destruction2d::set_blast_push(false)`.
 - **Proof:** the `breaking_wall` sample.
   - A 4 m brick wall is drawn as 68 bricks cropped from one 128 by 64 image.
-  - Space fires a charge in the wall's left end: 22 bricks come loose, are thrown clear and settle as rubble on screen. The rest stands unmoved.
+  - Space fires a charge in the wall's left end. The engine's blast push throws the bricks it frees clear, and they settle as rubble on screen. The rest stands unmoved. The sample has no push code of its own.
   - Real browsers: `tools/destruction_verify/wall.mjs` checks the whole wall, the clear ground, the thrown rubble, the open hole and the standing remainder on Chromium WebGPU (Dawn) and WebGL2 (ANGLE), asserting which backend wgpu selected. CI runs it in the browser-2d matrix. Firefox 159 (both backends) and WebKit 27.2 (WebGL2; WebKitGTK has no WebGPU) pass locally.
   - Engine unit tests: the crop maths, a rotated destructible keeping its sprite, and the refusal without dynamics.
 - **Studio and MCP:** Play and `debug_session` run this runtime and draw the same crops, below.
@@ -258,12 +258,32 @@ The Phase 0 corner-pillar house is in the tests.
   - Mutations caught: wrong UVs in Studio's viewport, and `capture` skipping the art.
   - Unit tests cover the crop, `Art` refusals, the tint ramp and the rasterizer (turned a quarter, tinted, clear). The dollhouse test checks that a sagging joint's crop is lowered by its sag and tinted, and that a calm one sits on its own part of the art.
   - The game's `breaking_wall` sample draws through the same `art_quads`.
-  - Not covered yet: a turned piece in Studio's GPU frame. Melee blows leave the wall's loose bricks at rest. The engine's blast impulse (next) will throw them, and this test will check them then.
+  - With the blast push, the same test fires a charge: thrown bricks turn in flight, both draw them the same, and Studio's GPU frame turns them as MCP's capture does (see Blast push).
 
-**Game saves (`PDR1`):** a running `Destruction2d` saves as one record, `DestructionSave`: the runtime's tick and journal position, then each structure's save diff (`PDS1`) and side-view record (`PDV1`), by ascending structure ID. Fixed-width little-endian, `u32` length prefixes, bounded by the bytes present.
+**Blast push (`BlastPush`, preset-level):** an explosive hit throws the sections it frees. Melee, bullet, impact and debris hits never push.
+- **Which hits:** a `Destruction2d::hit` of kind `Explosive` that breaks at least one bond, on a structure whose preset has a push (`Preset::blast_push`). Every preset except Cosmetic has one. The hit waits on its structure (`pending_blasts`).
+- **When:** the step in which that structure next settles: its analysis is done for the revision that includes the broken bonds (`StructureSet::is_settled`). Then every falling section holding a piece that came loose in that step is pushed once, in body-ID order, and the blast is dropped. Analysis budgets change when that step comes, but not what is pushed. Sections still waiting for a slot are not pushed.
+- **How hard:** a section of mass `m` whose centre is `d` from the charge takes `fraction * energy * (1 - d / radius_m)` of kinetic energy, so `speed = sqrt(2 E / m)`. It is thrown outward from the charge, tipped up by `lift`. The default (`DEFAULT_BLAST_PUSH`) is 1% of the charge's energy, out to 3 m, lift 0.3, provisional until presets are tuned on measured scenes. Speed is capped at `MAX_BLAST_SPEED_MPS` (30 m/s), a named policy cap; non-finite values push nothing.
+- **Off:** `Destruction2d::set_blast_push(false)`, for a game that pushes pieces itself, so nothing is pushed twice. It also drops blasts not yet applied. This is a game-code switch. Studio's Play and MCP's `debug_session` always use the preset's push, so explosive hits land the same in both.
+- **State:** blasts still waiting are part of the runtime digest (hashed only when there are some, so runs without explosives keep their digests) and of the game save (`PDR1` version 2).
+- **Proof:**
+  - `tests/blast.rs`, native and wasip1, final digest pinned and identical on both:
+    - a charge throws the freed sections outward, and with the push off the same sections barely move;
+    - rubble lands clear of the wall only with the push;
+    - melee and harmless charges push nothing;
+    - a 1e30 J charge stays under the cap;
+    - a save with a blast waiting loads and lands the same way;
+    - bad blasts in a save are refused and change nothing.
+  - Evidence the change is only this impulse: the melee runtime pin (`RUNTIME_DIGEST`) and every dollhouse pin are unchanged. The settled save pin changed only by the version byte and an empty blast count; written as version 1, the same record hashes to the old pin, and the test checks that.
+  - The Studio/MCP art test fires a charge in both. Their digests match mid-flight, MCP's capture shows Studio's turned pieces exactly, and Studio's GPU frame turns them the same way. Reversing the shader's rotation fails it.
+  - Mutation: a restore that drops waiting blasts fails.
+  - Turned pieces save exactly. A turning body's rotation is not always one a spawn can make, so the side-view save stores `DynamicsWorld::savable_angle` and restore spawns at `DynamicsWorld::angle_to_restore`. A loaded game therefore saves back byte for byte, which the solver's compound test checks over 2000 angles and a spinning body.
+  - `breaking_wall` in real browsers: the charge site keeps at most 0.7 of its brick (0.63 measured natively). Bricks freed to the right of the charge are pushed into the standing wall and settle in the breach.
+
+**Game saves (`PDR1`):** a running `Destruction2d` saves as one record, `DestructionSave`: the runtime's tick and journal position, then each structure's save diff (`PDS1`) and side-view record (`PDV1`), by ascending structure ID. Version 2 then adds the blasts still waiting: a `u32` count, then per blast its structure `u64`, position `3 x f32` and energy `f32`. Version 1 records still load, with none waiting. Fixed-width little-endian, `u32` length prefixes, bounded by the bytes present.
 - **In a game:** `destruction2d::save(res)` gives the record as lowercase hex text. A game stores it in its `engine_save` `WorldSnapshot::state` under `destruction2d::SAVE_KEY` (`"engine.destruction_2d"`). To load, start the same scene, call `destruction2d::start`, then `destruction2d::load(res, text)` before the first tick. Characters collide with the loaded pieces at once.
 - **All or nothing:** every structure's diff is applied to a copy and every view record is checked before anything changes. Refusals:
-  - `destruction.bad_save`: a runtime that has stepped or been hit, an unknown, repeated or mismatched structure, a malformed, truncated or trailing record, another version, or text that is not lowercase hex;
+  - `destruction.bad_save`: a runtime that has stepped or been hit, an unknown, repeated or mismatched structure, a waiting blast that is not finite, out of order or on a structure that does not push, a malformed, truncated or trailing record, a version other than 1 or 2, or text that is not lowercase hex;
   - each diff's and view's own codes (`destruction.diff_mismatch`, `destruction.bad_view_save`, `destruction.out_of_range_2d`, ...).
 - **What is not saved:** the recent-events list for inspectors, and solver contact caches. A section saved mid-fall continues deterministically but not bit for bit as the unsaved run; settled rubble and standing pieces are exact. Stress cues return with the first analysis after loading, on the next tick, and a sagging joint gives way on the tick it would have.
 - **Proof:**

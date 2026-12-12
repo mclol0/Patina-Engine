@@ -41,5 +41,5 @@ pub use ids::{BondId, PieceId, PieceKey, StructureId};
 pub use journal::{BondWear, DIFF_VERSION, DamageKind, JournalEvent, SaveDiff};
 pub use material::{Material, MaterialPreset};
 pub use model::{BondDef, Issue, PieceDef, PieceShape, Role, StructureDef};
-pub use preset::{Budgets, Preset};
+pub use preset::{BlastPush, Budgets, Preset};
 pub use sections::split_island;

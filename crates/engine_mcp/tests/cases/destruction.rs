@@ -1142,5 +1142,80 @@ fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
         .map(|b| b.boxes.len())
         .sum();
     assert_eq!((quads.len(), boxes), (210, 210));
+
+    // A charge in the wall's left end: the engine's blast push throws the bricks it frees,
+    // turning as they fly. Mid-flight, both still draw the same pieces, turned the same way.
+    let charge =
+        json!({"op":"hit","entity":e,"position":[104.0,104.0],"kind":"explosive","amount":60000.0});
+    c.call("debug_session", charge, true);
+    c.call("debug_session", json!({"op":"step","ticks":12}), true);
+    let flying = capture(&mut c);
+    studio
+        .hit_in_play(&engine_editor::replay::PlayHit {
+            target: wall,
+            kind: engine_destruction::journal::DamageKind::Explosive,
+            amount: 60000.0,
+            position: [104.0, 104.0],
+        })
+        .unwrap();
+    for _ in 0..13 {
+        studio.step_play(1.0 / 60.0, glam::Vec2::ZERO);
+    }
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    let (d, sim) = studio.play_destruction().unwrap();
+    assert_eq!(
+        format!("{:016x}", d.digest(sim)),
+        inspect["destruction"]["digest"].as_str().unwrap(),
+        "the same push in Studio and over MCP"
+    );
+    let quads = studio.play_destruction_art().unwrap().quads(d, sim);
+    let turned = quads.iter().filter(|q| q.rotation.abs() > 0.05).count();
+    assert!(turned > 0, "thrown bricks turn as they fly");
+    let mut moved = 0;
+    for y in 0..180 {
+        for x in 0..320 {
+            let p = at(&flying, x, y);
+            if p[2] == 200 && p[3] == 255 && (40..168).contains(&p[0]) {
+                let (tx, ty) = (u32::from(p[0] - 40), u32::from(p[1].saturating_sub(30) / 2));
+                moved += u32::from((96 + tx, 116 + ty) != (x, y));
+            }
+        }
+    }
+    assert!(
+        moved > 100,
+        "thrown bricks are drawn from their own art: {moved}"
+    );
+    compare(&mut studio, &flying, "mid-flight");
+    // The turned bricks alone: Studio's GPU turns them the way MCP's capture does.
+    let art = studio.play_destruction_art().unwrap();
+    let tilted: Vec<_> = quads
+        .iter()
+        .filter(|q| q.rotation.abs() > 0.3)
+        .cloned()
+        .collect();
+    let mut mask = vec![0u8; 320 * 180 * 4];
+    art.rasterize(
+        &tilted,
+        &mut mask,
+        320,
+        180,
+        [focus[0] - 160.0, focus[1] - 90.0],
+    );
+    let full = studio_art(&studio, focus);
+    if let Some(frame) = studio_frame(&mut studio, focus) {
+        // Each tilted pixel as the full drawing shows it (other bricks may cover it).
+        let mut want = vec![0u8; 320 * 180 * 4];
+        for (i, m) in mask.as_chunks::<4>().0.iter().enumerate() {
+            if m[3] == 255 {
+                want[i * 4..i * 4 + 4].copy_from_slice(&full[i * 4..i * 4 + 4]);
+            }
+        }
+        let (interior, shown) = interior_matches(&want, &frame);
+        assert!(interior > 40, "tilted: {interior}");
+        assert!(
+            shown * 100 >= interior * 95,
+            "tilted: {shown} of {interior}"
+        );
+    }
     studio.stop_play();
 }

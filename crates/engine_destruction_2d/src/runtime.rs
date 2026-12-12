@@ -9,7 +9,8 @@
 use crate::{DrawBody, SideView2d};
 use engine_core::{App, Entity, Plugin, Resources, Stage, Transform, World};
 use engine_destruction::{
-    Hit, Issue, JournalEvent, PieceId, Structure, StructureId, StructureSet, journal::DamageKind,
+    BlastPush, Hit, Issue, JournalEvent, PieceId, Structure, StructureId, StructureSet,
+    journal::DamageKind,
 };
 use engine_ecs::physics2d::{Aabb2d, Collider2d, CollisionKind, CollisionWorld2d};
 use engine_physics_rapier2d::DynamicsWorld;
@@ -72,6 +73,21 @@ pub struct Destruction2d {
     skipped: Vec<Skipped>,
     /// The views' change counters when collision was last published.
     published: Option<Vec<u64>>,
+    /// Each structure's preset push, for presets that have one.
+    pushes: BTreeMap<StructureId, BlastPush>,
+    /// Whether explosive hits push the sections they free (on unless a game pushes itself).
+    blast_push: bool,
+    /// Explosive hits that broke bonds, by structure, waiting for that structure to settle.
+    blasts: BTreeMap<StructureId, Vec<PendingBlast>>,
+}
+
+/// An explosive hit waiting to push the sections it frees: where it went off, in its
+/// structure's metres, and its energy, as journaled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingBlast {
+    pub structure: StructureId,
+    pub position_m: [f32; 3],
+    pub amount_j: f32,
 }
 
 impl Destruction2d {
@@ -94,6 +110,9 @@ impl Destruction2d {
             recent: VecDeque::new(),
             skipped: Vec::new(),
             published: None,
+            pushes: BTreeMap::new(),
+            blast_push: true,
+            blasts: BTreeMap::new(),
         };
         for (&id, &e) in ids {
             let Ok(d) = world.get::<&Destructible>(e) else {
@@ -123,6 +142,9 @@ impl Destruction2d {
                     out.units = out.units.max(budgets.analysis_units_per_tick);
                     out.set.insert(structure);
                     out.views.insert(def.id, view);
+                    if let Some(push) = d.preset.blast_push() {
+                        out.pushes.insert(def.id, push);
+                    }
                 }
                 Err(Some(i)) => out.skipped.push(Skipped {
                     entity: id,
@@ -223,8 +245,47 @@ impl Destruction2d {
     ) -> Result<Vec<JournalEvent>, Issue> {
         let hit = self.prepare(structure, kind, amount, at_px, source)?;
         let events = self.set.damage(structure, self.tick, &hit)?;
+        let broke = events
+            .iter()
+            .any(|e| matches!(e, JournalEvent::BondBroken { .. }));
+        if kind == DamageKind::Explosive
+            && broke
+            && self.blast_push
+            && self.pushes.contains_key(&structure)
+        {
+            self.blasts
+                .entry(structure)
+                .or_default()
+                .push(PendingBlast {
+                    structure,
+                    position_m: hit.position,
+                    amount_j: hit.amount,
+                });
+        }
         self.record(&events);
         Ok(events)
+    }
+
+    /// Whether explosive hits push the sections they free ([`BlastPush`], from each
+    /// destructible's preset). On by default. A game that throws pieces itself turns it off,
+    /// so nothing is pushed twice; turning it off also drops blasts not yet applied.
+    pub fn set_blast_push(&mut self, on: bool) {
+        self.blast_push = on;
+        if !on {
+            self.blasts.clear();
+        }
+    }
+
+    /// Whether explosive hits push the sections they free.
+    #[must_use]
+    pub fn blast_push(&self) -> bool {
+        self.blast_push
+    }
+
+    /// Explosive hits that broke bonds and wait for their structure to settle, by structure.
+    #[must_use]
+    pub fn pending_blasts(&self) -> Vec<PendingBlast> {
+        self.blasts.values().flatten().copied().collect()
     }
 
     /// The hit [`Self::hit`] would apply, refused the same way, changing nothing: the
@@ -315,9 +376,47 @@ impl Destruction2d {
         for view in self.views.values_mut() {
             view.apply(sim, &events)?;
         }
+        self.throw(sim, &events)?;
         out.extend(events);
         self.record(&out);
         Ok(out)
+    }
+
+    /// Each structure with explosive hits pending that has now settled: push the sections
+    /// that came loose as it settled, once per hit, then drop its hits. A structure still
+    /// being analysed keeps them for a later tick, so the push does not depend on the
+    /// analysis budget.
+    fn throw(&mut self, sim: &mut DynamicsWorld, events: &[JournalEvent]) -> Result<(), Issue> {
+        let ready: Vec<StructureId> = self
+            .blasts
+            .keys()
+            .copied()
+            .filter(|id| self.set.is_settled(*id))
+            .collect();
+        for id in ready {
+            let blasts = self.blasts.remove(&id).unwrap_or_default();
+            let loose: std::collections::BTreeSet<PieceId> = events
+                .iter()
+                .filter_map(|e| match e {
+                    JournalEvent::Detached {
+                        structure, island, ..
+                    } if *structure == id => Some(island.iter().copied()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let (Some(view), Some(push)) = (self.views.get(&id), self.pushes.get(&id)) else {
+                continue;
+            };
+            if loose.is_empty() || !self.blast_push {
+                continue;
+            }
+            for b in blasts {
+                let at = [f64::from(b.position_m[0]), f64::from(b.position_m[1])];
+                view.blast(sim, at, f64::from(b.amount_j), push, &loose)?;
+            }
+        }
+        Ok(())
     }
 
     /// Publish standing pieces and rubble to `space`'s [`COLLISION_LAYER`] if they changed
@@ -363,6 +462,19 @@ impl Destruction2d {
         for b in self.bodies(sim) {
             h.eat(b.id.as_bytes());
             for v in [b.position[0], b.position[1], b.rotation] {
+                h.eat(&v.to_bits().to_le_bytes());
+            }
+        }
+        // Pending blasts change what happens next. Hashed only when there are some, so
+        // digests of runs without explosives are as they were.
+        for b in self.blasts.values().flatten() {
+            h.eat(&b.structure.0.to_le_bytes());
+            for v in [
+                b.position_m[0],
+                b.position_m[1],
+                b.position_m[2],
+                b.amount_j,
+            ] {
                 h.eat(&v.to_bits().to_le_bytes());
             }
         }

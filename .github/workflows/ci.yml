@@ -280,7 +280,7 @@ jobs:
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween
           cargo test --locked -p engine_destruction --all-features --target wasm32-wasip1 --test support_graph --test journal --test breakable
           cargo test --locked -p engine_destruction_2d --target wasm32-wasip1 --test dollhouse
-          cargo test --locked -p engine_destruction_2d --features ecs --target wasm32-wasip1 --test runtime --test runtime_save
+          cargo test --locked -p engine_destruction_2d --features ecs --target wasm32-wasip1 --test runtime --test runtime_save --test blast
           cargo test --locked -p engine_destruction_3d --target wasm32-wasip1
           cargo test --locked -p engine_physics_rapier3d --features solver --target wasm32-wasip1 --test gate --test mass
           cargo test --locked -p engine_core --features animator --test animator

@@ -1123,6 +1123,18 @@ impl StructureSet {
         out
     }
 
+    /// Whether structure `id`'s current revision has been analysed and settled: its loose
+    /// islands are reported. A hit that breaks a bond makes this false until then.
+    #[must_use]
+    pub fn is_settled(&self, id: StructureId) -> bool {
+        self.structures.get(&id).is_some_and(|e| {
+            e.settled
+                && e.latest
+                    .as_ref()
+                    .is_some_and(|a| a.revision == e.structure.revision())
+        })
+    }
+
     fn entry(&mut self, id: StructureId) -> Result<&mut Entry, Issue> {
         self.structures.get_mut(&id).ok_or_else(|| {
             Issue::new(

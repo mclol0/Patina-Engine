@@ -28,8 +28,8 @@ pub mod runtime;
 pub mod save;
 pub use art::{Art, ArtQuad};
 use engine_destruction::{
-    Analysis, BondId, Budgets, Hit, Issue, JournalEvent, PieceId, PieceShape, Role, Structure,
-    StructureDef, StructureId, journal::DamageKind,
+    Analysis, BlastPush, BondId, Budgets, Hit, Issue, JournalEvent, PieceId, PieceShape, Role,
+    Structure, StructureDef, StructureId, journal::DamageKind,
 };
 use engine_physics_rapier2d::{
     BodyKind, Collider2d, CompoundBody2d, DynamicsWorld, PART_MASS_KG, Part2d, RigidBody2d, Shape,
@@ -492,6 +492,65 @@ impl SideView2d {
             px(p.half_m[1] * self.ppm, String::new).ok()?,
         ];
         Some((centre, half))
+    }
+
+    /// Throw the falling sections that hold a piece of `loose` away from a charge of
+    /// `amount_j` joules at `at_m` (this structure's metres, `y` up), by `push`
+    /// ([`BlastPush::speed_mps`]). Sections in body-ID order; sections still waiting for a
+    /// slot are not pushed. Returns the IDs of the sections pushed.
+    pub fn blast(
+        &self,
+        sim: &mut DynamicsWorld,
+        at_m: [f64; 2],
+        amount_j: f64,
+        push: &BlastPush,
+        loose: &std::collections::BTreeSet<PieceId>,
+    ) -> Result<Vec<String>, Issue> {
+        let mut pushed = Vec::new();
+        for (id, (_, pieces)) in &self.falling {
+            if !pieces.iter().any(|p| loose.contains(p)) {
+                continue;
+            }
+            let Some(state) = sim.state(id) else {
+                continue;
+            };
+            let mass: f64 = pieces
+                .iter()
+                .filter_map(|p| self.pieces.get(p))
+                .map(|p| p.mass_kg)
+                .sum();
+            let centre = self.to_metres(state.position);
+            let away = [centre[0] - at_m[0], centre[1] - at_m[1]];
+            let distance = away[0].hypot(away[1]);
+            let speed = push.speed_mps(amount_j, distance, mass);
+            if speed <= 0.0 {
+                continue;
+            }
+            // Outward from the charge, tipped up; straight up from a charge at its centre.
+            let outward = if distance > 1e-9 {
+                [away[0] / distance, away[1] / distance]
+            } else {
+                [0.0, 0.0]
+            };
+            let dir = [outward[0], outward[1] + f64::from(push.lift)];
+            let len = dir[0].hypot(dir[1]);
+            let dir = if len > 1e-9 {
+                [dir[0] / len, dir[1] / len]
+            } else {
+                [0.0, 1.0]
+            };
+            // kg m/s, then kg px/s with y down.
+            let p = mass * speed * self.ppm;
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "speed is capped and masses are bounded, so the impulse fits an f32"
+            )]
+            let impulse = [(p * dir[0]) as f32, (-p * dir[1]) as f32];
+            sim.apply_impulse(id, impulse)
+                .map_err(|e| solver_refused(id, e))?;
+            pushed.push(id.clone());
+        }
+        Ok(pushed)
     }
 
     /// Intact and waiting pieces as [`DrawBody`]s without solver poses, for cue summaries.

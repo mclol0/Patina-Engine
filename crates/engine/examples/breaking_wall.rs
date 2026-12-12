@@ -1,9 +1,9 @@
 //! A brick wall that breaks: Space sets off a charge in its open left end, the bricks it breaks
-//! loose are thrown clear and settle as rubble, and the rest of the wall stands around the
+//! loose are thrown clear by the engine's blast push (the wall's preset) and settle as rubble, and the rest of the wall stands around the
 //! hole. Every brick is drawn from the wall's own art, at the solver's pose.
 use engine::destruction::{StructureId, journal::DamageKind};
 use engine::{
-    destruction2d::{self, Destruction2d, PieceState},
+    destruction2d::{self, Destruction2d},
     dynamics::{BodyKind, Collider2d, DynamicsWorld, RigidBody2d, Shape},
     glam::{UVec2, Vec2},
     prelude::*,
@@ -26,14 +26,11 @@ const WALL_AT: [f32; 2] = [160.0, 160.0];
 /// The charge: in the wall's left end, part way up.
 const CHARGE_AT: [f32; 2] = [100.0, 130.0];
 const CHARGE_J: f32 = 60_000.0;
-/// How hard the blast throws a freed brick at the charge, kilogram pixels per second.
-const CHARGE_PUSH: f32 = 12_000.0;
 
 struct Wall {
     id: StructureId,
     charge: bool,
     fired: bool,
-    pushed: bool,
 }
 
 fn scene() -> SceneDocument {
@@ -113,7 +110,6 @@ fn setup(world: &mut World, res: &mut Resources) {
         id: StructureId(wall_id.0),
         charge: false,
         fired: false,
-        pushed: false,
     });
 }
 
@@ -140,40 +136,6 @@ fn fire(_: &mut World, res: &mut Resources) {
         // The hit is journaled; a refused hit leaves the wall standing.
         let _ = d.hit(id, DamageKind::Explosive, CHARGE_J, CHARGE_AT, 1);
     }
-}
-
-/// The blast: once destruction has freed the bricks the charge broke loose (on the tick it
-/// fired), push each away from the charge, harder the nearer it is. Destruction decides
-/// what breaks; the game decides how hard its explosives throw.
-fn blast(_: &mut World, res: &mut Resources) {
-    let Some(wall) = res.get_mut::<Wall>() else {
-        return;
-    };
-    if !wall.fired || wall.pushed {
-        return;
-    }
-    wall.pushed = true;
-    let id = wall.id;
-    let Some(mut sim) = res.remove::<DynamicsWorld>() else {
-        return;
-    };
-    let bodies = res
-        .get::<Destruction2d>()
-        .map(|d| d.bodies_of(id, &sim))
-        .unwrap_or_default();
-    let charge = Vec2::from(CHARGE_AT);
-    for body in bodies {
-        if body.state == PieceState::Intact {
-            continue;
-        }
-        let away = Vec2::from(body.position) - charge;
-        let distance = away.length();
-        // Outward and up, falling off over a few bricks.
-        let dir = (away / distance.max(1.0) + Vec2::new(0.0, -0.3)).normalize_or_zero();
-        let push = dir * (CHARGE_PUSH / (1.0 + distance / 24.0));
-        let _ = sim.apply_impulse(&body.id, push.into());
-    }
-    res.insert(sim);
 }
 
 fn main() {
@@ -206,7 +168,6 @@ fn add_game(app: &mut App) {
         .add_named_system(Stage::FixedUpdate, "wall.fire", fire)
         .add_plugin(engine::dynamics::DynamicsPlugin::default())
         .add_plugin(destruction2d::Destruction2dPlugin)
-        .add_named_system(Stage::FixedUpdate, "wall.blast", blast)
         .add_plugin(destruction2d::DestructionSpritesPlugin)
         .add_system(Stage::Startup, setup);
 }
@@ -215,6 +176,7 @@ fn add_game(app: &mut App) {
 mod tests {
     use super::*;
     use engine::destruction2d::DestructionSprites;
+    use engine::destruction2d::PieceState;
 
     fn game() -> App {
         let mut app = App::new(AppConfig {

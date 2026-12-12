@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-55.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Next (#2601): the Explosive blast impulse.
+- **Current: destruction Phase 1 (hub #2587), items 42-56.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). #2601's order is done.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -622,7 +622,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Unit and dollhouse tests cover the crop, refusals, tint, rasterizer and sag cues.
       - `breaking_wall`, now drawn through `art_quads`, re-checked in real browsers: Chromium WebGPU (Dawn/SwiftShader) and WebGL2 (ANGLE), Firefox 159 both backends, WebKit 27.2 WebGL2, backend asserted.
       - Studio has no web Play destruction (its destruction dependency is native-only), so its viewport change was checked natively on Vulkan only.
-    - **Not covered yet:** a turned piece in Studio's GPU frame. Melee leaves loose bricks at rest; the blast impulse (next) will throw them, and the parity test will check them then.
+    - **Turned pieces:** covered in item 56. The same test fires a charge, and reversing the shader's rotation fails it.
+56. **Destruction 2D A: the engine throws what an explosive frees (hub #2601 c).**
+    - **What:** an Explosive `Destruction2d::hit` that breaks a bond waits on its structure. When the structure next settles, each falling section that came loose in that step is pushed once, away from the charge and tipped up. The push is `BlastPush` from the preset: energy fraction, radius, lift, and the policy cap `MAX_BLAST_SPEED_MPS`. Melee, bullet, impact and debris never push. Cosmetic has no push.
+    - **Off for games that push themselves:** `Destruction2d::set_blast_push(false)` (game code). Studio's Play and MCP use the preset push, so they land explosive hits the same. No new MCP surface.
+    - **Waiting blasts** are in the digest (only when present) and in the game save: `PDR1` version 2, with version 1 still read.
+    - **`breaking_wall`:** its own push code is removed. The engine push at the default 1% throws the bricks clear on screen, and its tests pass unchanged.
+    - **Proof:**
+      - `tests/blast.rs`, native and wasip1, pinned identically: outward throw on and none off; rubble clear only with the push; melee and harmless charges push nothing; the cap holds; a save taken with a blast waiting lands the same; bad blasts are refused and change nothing.
+      - Evidence it is only the impulse: the melee runtime pin and the dollhouse pins are unchanged. The settled save pin changed only by the version byte and an empty count, and written as version 1 it hashes to the old pin (asserted).
+      - The Studio/MCP art test fires a charge: digests match mid-flight, capture equals Studio's turned quads, and Studio's GPU frame turns them the same (99 of 99 tilted interior pixels; 74 of 99 with the rotation reversed, which fails).
+      - Mutation: a restore that drops waiting blasts fails.
+      - **Save angles round-trip exactly.** A thrown, turning piece exposed it: a solver-integrated rotation is not always one a spawn can make, so a loaded game saved back an ulp off. The side-view save now stores `DynamicsWorld::savable_angle`, and restore spawns at `DynamicsWorld::angle_to_restore` (an 8-ulp search, a named cap). The new compound test covers 2000 angles plus 600 ticks of a spinning body, 22 of which needed the adjustment. Native and wasip1. The existing pins are unchanged.
+      - **Real browsers for `breaking_wall`:** Chromium WebGPU and WebGL2, Firefox WebGPU and WebGL2, WebKit WebGL2, with the backend asserted.
+        - The hole check is now ≤0.7 of the charge site's brick, was 0.6. The engine push pushes bricks freed right of the charge into the standing wall, where they settle in the breach. Measured natively: 0.63 remains, against 0.59 with the old game push.
+        - Stronger defaults throw a brick off the 320 px screen, so the default stays at 1%.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

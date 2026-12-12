@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(err.code, "destruction.bad_save");
         start(&mut world, &mut res, &ids, None).unwrap();
         let text = save(&res).unwrap().unwrap();
-        assert!(text.starts_with("5044523101"), "PDR1 version 1: {text}");
+        assert!(text.starts_with("5044523102"), "PDR1 version 2: {text}");
         for (bad, got) in [
             (&text[1..], "characters"),
             (&text.to_uppercase()[..], "at byte"),
