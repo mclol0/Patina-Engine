@@ -389,63 +389,88 @@ The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game re
 - debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
 - the export gaps listed under "Exported games" below.
 
-### Exported games (2D, hub #2621)
+### Exported games (2D, hub #2621 and #2625)
 
-Studio's **File → Export game…** and MCP's `scene_export` call the same `preflight_export` and `export_scene`. A scene with at least one `engine.destructible` exports with the **destruction player**, `authored_scene_destruction`. Every other scene keeps the plain `authored_scene` player. `player_for_scene` names the choice; `template_for_scene` locates that player. No MCP tool or argument was added.
+Studio's **File → Export game…** and MCP's `scene_export` call the same `preflight_export` and `export_scene`. A scene with at least one `engine.destructible` exports with the **destruction player**, `authored_scene_destruction`. Every other scene keeps the plain `authored_scene` player. `player_for_scene` names the choice; `template_for_scene` locates that player. No MCP tool, argument or plan field was added.
 
 - **What it runs:** the plain player's code (`#[path]` to `authored_scene.rs`), plus, with `destruction-2d`:
   - `DynamicsPlugin`, `Destruction2dPlugin` and `DestructionSpritesPlugin`;
-  - each destructible stood by `destruction2d::start` when the scene is instantiated, before its first fixed tick, as in Studio's Play and MCP's `debug_session`;
+  - each destructible stood by `destruction2d::start_from` when the scene is instantiated, before its first fixed tick, as in Studio's Play and MCP's `debug_session`;
   - the preset's 1% blast push.
 
   The runtime, art crops, push, counts, caps, materials and solver are the engine feature's, unchanged.
+- **Cooked structure files travel with the game (#2625):**
+  - **In the export:** a destructible may stand from a cooked `*.structure.json` as well as from a recipe. The file is an asset of the export, like a material file: digest-verified, under its project-relative path, enrolled in the game's manifest.
+  - **In the game:** the player reads each named file through its asset server (`load_enrolled_bytes`, bounded by `MAX_STRUCTURE_BYTES`), on the web too, before it instantiates the scene. Once the structures stand, it moves the bytes out and the asset server releases its copy.
+  - **One check:** `StructureFiles::Carried` stands the structure from those bytes through the same check and runtime as `StructureFiles::Project`, the project folder Studio and MCP read. The checks are the suffix, the cap, parsing and the structure's validation.
 - **Art that loads later:** only drawing waits for art. `destruction2d::take_loaded_art` takes a destructible's sprite once its image has loaded, and the player calls it each frame for up to 600 frames. The simulation, and every digest, is the same whenever the art arrives.
 - **Not actors:** destructibles are left out of the actors the arrow keys drive and Tab selects.
-- **Before (reproduced over stdio):** `scene_export` refused a scene with `engine.destructible` and wrote nothing. The message was "Scene entity 1 uses engine.destructible, which needs a game-specific engine entry point." It did this for Web dry runs, Web exports and Linux dry runs. A Linux export stopped earlier, at `player_unavailable`. The same scene without the component exported.
+- **Before (reproduced over stdio):**
+  - At `01813dc`, `scene_export` refused any `engine.destructible` ("needs a game-specific engine entry point").
+  - At `23c13ef` (#2621), it refused a cooked-file destructible: "Scene entity 1 is destructible from a cooked structure file, which export does not carry yet". This held for Web and Linux, dry run and export alike, with nothing written. The same scene stood in MCP's `debug_session`, 26 pieces intact.
 - **Players:**
   - The Web player is found at `player-destruction/` in the SDK, `target/web-dist/authored_scene_destruction`, or `PATINA_WEB_PLAYER_DESTRUCTION`.
   - The native player is found at `player/patina-player-destruction`, the built example, or `PATINA_NATIVE_PLAYER_DESTRUCTION`. Its file name must end in `destruction`.
   - The SDK bundle and `release.yml` package both players.
 - **Refusals (nothing written, dry run and export alike):**
-  - a destructible the game could not stand. Export runs the check Studio's inspector, Play and MCP use (`engine_scene::destruction::cooked`) and names the first error: uncooked (`destruction.not_cooked`, the component's defaults), a recipe that does not cook, a structure overloaded at rest, or no `engine.transform`;
-  - a destructible from a cooked `structure` file. A Web game has no file system for it; give it a recipe instead;
-  - a destructible scene with the plain player, which would stand unrun;
-  - a scene without destructibles with the destruction player;
-  - a destructible in a build of export without `engine_sprite`'s `destruction` feature. Studio and patina-mcp enable it; no player does.
+  - A destructible the game could not stand. Export first runs the check Studio's inspector, Play and MCP use (`engine_scene::destruction::cooked` on the project) and names the first error:
+    - uncooked (`destruction.not_cooked`, the component's defaults);
+    - a recipe that does not cook;
+    - overloaded at rest (`destruction.overloaded_at_rest`);
+    - recipe and file both set (`destruction.source_conflict`);
+    - no `engine.transform`;
+    - for a file: missing (`destruction.structure_missing`), not a cooked structure (`destruction.structure_invalid`), over 64 MiB (`destruction.structure_too_large`), or not a `*.structure.json` inside the project, including a link out of it (`destruction.structure_path`).
+  - A cooked file reached through any symlink, even one inside the project. Export reads the bytes it carries with its own reader, which follows no links, then checks those exact bytes again as the game will read them.
+  - A destructible scene with the plain player, which would stand unrun; a scene without destructibles with the destruction player.
+  - A destructible in a build of export without `engine_sprite`'s `destruction` feature. Studio and patina-mcp enable it; no player does.
 - **Cost:**
-  - The export's dry run counts the destruction player in `estimated_bytes`.
-  - The plan has no field for "destruction on" or a destructible count. `warnings` would turn `ready` off, so the cost is not stated there. Adding a field needs a tools/list budget decision (asked on the hub).
-  - Measured on Homebase, `xtask web-build` default profile: the destruction player's Wasm is 18,660,618 bytes raw, 2,735.1 KB Brotli. The plain player is 14,982,160 bytes, 2,147.5 KB Brotli.
+  - The export's dry run counts the destruction player and any carried structure in `estimated_bytes`.
+  - **Ruling (Peter, hub #2625):** no plan field for "destruction on" or a destructible count, and nothing in `warnings`. This keeps the tools/list budget, about 111 bytes; revisit only if budget is honestly freed.
+  - Measured on Homebase, `xtask web-build` default profile: the destruction player's Wasm is 18,756,899 bytes raw, 2,749.5 KB Brotli. The plain player is 14,982,160 bytes, 2,147.9 KB Brotli.
 - **Off gate:** the plain player is unchanged.
-  - Rebuilt from HEAD and with this change, its Wasm is the same 14,982,160 bytes. Its JS is byte-identical.
-  - The 19 bytes that differ are panic-location line numbers in `authored_scene.rs`, which moved down.
+  - Rebuilt from `01813dc` and with these changes, its Wasm is the same 14,982,160 bytes. Its JS is byte-identical.
+  - The 20 bytes that differ are panic-location line numbers in `authored_scene.rs`, which moved down.
   - With the plain player's features, `cargo tree` shows no `engine_destruction` on native or `wasm32`, and `tools/check_destruction_off.sh` passes.
 - **Proof:**
-  - `engine_mcp` `a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_alike` (stub players):
+  - `engine_mcp` `a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_alike` (recipe wall, stub players):
     - the MCP dry run is ready and counts the destruction player;
     - MCP's export carries it and not the plain player;
-    - with Studio's registry and prefabs, `player_for_scene` picks the destruction player for this scene and the plain one without destructibles;
+    - with Studio's registry and prefabs, `player_for_scene` picks the destruction player, and the plain one without destructibles;
     - Studio's `export_scene` returns a receipt equal to MCP's, with the same files and sha256, and an equal plan;
-    - every refusal above is checked in Studio's export and dry run, and the uncooked and structure-file ones over MCP too; the project's files are unchanged after them all.
+    - the stand refusals leave the project's files unchanged.
 
-    Mutation: with the stand check ignored, the test fails.
-  - `engine` `art_that_arrives_after_destruction_starts_is_drawn_without_changing_the_simulation`: art arriving mid-collapse is drawn from then on, and the digest, sections and drawn pieces equal a run whose art was there from the start.
-  - `tools/export_verify` `wall`: a 4 m brick wall on a 40 m rock slab, built and exported through MCP.
-    - **Native (real player):** `--smoke-hit 1,100,90,explosive,60000` with `--smoke-ticks 600` gives destruction digest `0xf3a52dd6e81add87`: 180 intact, 0 falling, 70 rubble. The digest is identical at 1,200 ticks (settled) and on repeat runs. It equals MCP `debug_session` running the same hit for the same ticks.
-    - **Browser:** `wall.mjs` checks the exported Web game in Chromium. On WebGPU and on WebGL2 (SwiftShader), the wall stands drawn from its own art (5,333 brick, 2,859 mortar pixels) on the slab (3,840 rock pixels), with no GPU errors.
-    - CI's `browser-2d` job runs both.
-  - `tools/distribution/bundle.py` `verify` (release CI) exports the wall through the installed SDK's `patina-mcp` with no player overrides:
-    - the Web export must carry the bundled destruction player byte for byte;
-    - the desktop export must run the bundled native player to the pinned digest.
+    Mutation: with the stand check ignored, it fails.
+  - `engine_mcp` `a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike` (testdata's dollhouse):
+    - the dry run is ready;
+    - the export carries `assets/structures/dollhouse.structure.json` byte for byte, enrolled in the manifest;
+    - Studio's receipt and plan equal MCP's;
+    - every file refusal above is checked in Studio's export and dry run, with a missing file over MCP too, and the project's files are unchanged after them all.
+
+    Mutation: with export not carrying the file, it fails.
+  - `engine` destruction tests:
+    - `a_carried_structure_file_stands_as_the_project_file_does`: carried bytes stand, break and settle to the same digest and sections as the project file; not carried, it is skipped as `destruction.structure_missing`;
+    - `art_that_arrives_after_destruction_starts_is_drawn_without_changing_the_simulation`.
+  - `tools/export_verify`, built and exported through MCP, the real players:
+    - `wall` (recipe): `--smoke-hit 1,100,90,explosive,60000` with `--smoke-ticks 600` gives `0xf3a52dd6e81add87` (180 intact, 0 falling, 70 rubble).
+    - `cooked` (the dollhouse from its carried file): `--smoke-hit 2,230,192,explosive,60000` gives `0x9acde81a0317bdc3` (50 intact, 0 falling, 4 rubble).
+    - Each digest is identical on repeat runs and at 1,200 ticks (settled), and equals MCP `debug_session` running the same hit for the same ticks on the project scene.
+    - **Browser:** in Chromium (SwiftShader), on WebGPU and on WebGL2, with no GPU errors and no destructible skipped:
+      - `wall.mjs`: the wall stands from its own art (5,333 brick, 2,859 mortar pixels) on the slab (3,840 rock pixels);
+      - `cooked.mjs`: the house is drawn piece by piece (2,446 plaster, 1,938 timber pixels, where the whole sprite would show about 18,000 plaster).
+    - CI's `browser-2d` job runs all of these.
+  - `tools/distribution/bundle.py` `verify` (release CI) exports both proofs through the installed SDK's `patina-mcp`, with no player overrides:
+    - the Web exports must carry the bundled destruction player byte for byte, and the cooked one its structure file;
+    - the desktop exports must break to their pinned digests.
 
     This was run here against a staged SDK layout, not a release archive.
 - **Unproven or not built:**
   - **Breaking in a browser:** nothing in a plain exported game hits a destructible. There is no script verb for hits, so breaking in the browser is not shown. It is proven natively with `--smoke-hit` and in MCP's `debug_session`.
-  - **Not carried:** cooked structure files and game saves of destruction state.
+  - **Not carried:** game saves of destruction state.
   - **Not tested:**
     - macOS and Windows exports (Linux only here);
     - a release-profile size;
-    - the release job's bundle verify, which has not run on a tag yet.
+    - the release job's bundle verify, which has not run on a tag yet;
+    - CI results, which cannot be read from Homebase (no `gh`).
 
 ## Command shapes (Studio and MCP)
 

@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-60.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621).
+- **Current: destruction Phase 1 (hub #2587), items 42-61.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -698,7 +698,34 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - macOS/Windows exports;
       - a release-profile size;
       - the release job's bundle verify on a real tag;
-      - a plan field for the destruction cost, which needs a tools/list decision (asked Peter).
+      - a plan field for the destruction cost: ruled out by Peter in #2625 (item 61).
+
+61. **Destruction: exported games carry cooked structure files (hub #2625).**
+    - **Before:** reproduced over stdio at `23c13ef`. A cooked-file destructible was refused ("export does not carry yet"), Web and Linux, dry run and export, with nothing written. The same scene stood in MCP's `debug_session` (26 pieces).
+    - **What:**
+      - Export carries the `*.structure.json` as a digest-verified asset at its project path, enrolled in the manifest.
+      - The destruction player loads it through its asset server, bounded, before it instantiates the scene, then stands it with `destruction2d::start_from(StructureFiles::Carried)`.
+      - `engine_scene::destruction::StructureFiles` gives the shared check two sources, the project (Studio, MCP) or carried bytes (the game), so there is still one check. Runtime, art, caps, materials, solver and push are unchanged.
+    - **Refusals (before writing):**
+      - export runs the inspector's `cooked` on the project: missing, invalid, overloaded, oversize, source conflict, outside the project or a link out;
+      - it reads the carried bytes with its own no-symlink reader and checks them again;
+      - the mismatched-player refusals still apply.
+    - **Ruling (Peter):** no ExportPlan field, nothing in `warnings`; the tools/list budget (about 111 bytes) is kept.
+    - **Off gate:** the plain player is the same 14,982,160 bytes with identical JS (20 panic-line bytes differ). No destruction crate is in its graph. The off script passes.
+    - **Proof:**
+      - MCP/Studio cooked-file parity test: equal receipt and plan, the file carried byte for byte, every refusal, nothing written. A mutation that drops the carried file fails it.
+      - Engine test: carried bytes give the project file's digest; not carried, the structure is skipped.
+      - Native `export_verify` `cooked` game: `0x9acde81a0317bdc3` at tick 600, the same as MCP `debug_session`; repeatable, and settled at 1,200 ticks.
+      - Browser: `cooked.mjs` sees the house drawn piece by piece on WebGPU and WebGL2.
+      - The bundle verify, run here against a staged SDK, breaks both proofs.
+      - CI's `browser-2d` runs all of this.
+    - **Unproven:**
+      - breaking in a browser (no hit verb);
+      - destruction saves in exports;
+      - macOS/Windows;
+      - release size;
+      - the release-tag bundle verify;
+      - CI results, which cannot be read from Homebase.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
