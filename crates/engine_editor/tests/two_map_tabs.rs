@@ -282,3 +282,27 @@ fn changing_projects_does_not_reuse_cached_maps_with_the_same_relative_path() {
     );
     assert!(!studio.scene_path.exists());
 }
+
+#[test]
+fn autosave_protects_a_dirty_parked_map_while_the_active_map_is_clean() {
+    let project = Project::new();
+    let mut studio = project.open();
+    let tile = IVec2::new(42, -9);
+    studio
+        .paint_specific_tile_at("Ground", tile, 4, None)
+        .unwrap();
+    studio.open_project_file(B);
+    assert!(studio.is_project_path_dirty(A));
+    assert!(!studio.undo.is_dirty());
+    let sidecar = engine_scene::document::autosave_path_for(&project.0.join(A));
+    // The parked map keeps its own minute: not yet...
+    studio.tick_autosave(30.0);
+    assert!(!sidecar.exists());
+    // ...then it is written, though the active map is clean.
+    studio.tick_autosave(31.0);
+    let recovered = SceneDocument::load_from_path(&sidecar)
+        .expect("a dirty parked map needs a recovery sidecar");
+    assert_eq!(recovered.layer("Ground").unwrap().get_tile(tile), 4);
+    // The clean active map gets none.
+    assert!(!engine_scene::document::autosave_path_for(&project.0.join(B)).exists());
+}

@@ -3435,15 +3435,43 @@ impl StudioState {
     /// Advances the 60-second background autosave timer while unsaved edits exist.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tick_autosave(&mut self, dt_secs: f32) {
-        if !self.undo.is_dirty()
-            || self.pie.is_some()
+        let paused = self.pie.is_some()
             || matches!(
                 self.modal,
                 Some(StudioModal::UnsavedChangesPrompt {
                     pending: PendingDestructiveAction::RecoverAutosave
                 })
-            )
+            );
+        // Maps open in other tabs keep their own timers and get their own recovery files, so a
+        // dirty map is still protected after switching away from it.
+        #[cfg(not(target_arch = "wasm32"))] // Parked maps carry a scene path only natively.
         {
+            let mut notes = Vec::new();
+            for map in self.parked_maps.values_mut() {
+                if paused || !map.undo.is_dirty() {
+                    map.autosave_timer_secs = 0.0;
+                    continue;
+                }
+                map.autosave_timer_secs += dt_secs.max(0.0);
+                if map.autosave_timer_secs >= 60.0 {
+                    map.autosave_timer_secs = 0.0;
+                    notes.push(match map.doc.write_autosave(&map.scene_path) {
+                        Ok(p) => (
+                            LogLevel::Info,
+                            format!("Autosaved recovery snapshot to `{}`.", p.display()),
+                        ),
+                        Err(e) => (
+                            LogLevel::Warn,
+                            format!("Autosave of `{}` skipped: {e}", map.scene_path.display()),
+                        ),
+                    });
+                }
+            }
+            for (level, note) in notes {
+                self.log(level, note);
+            }
+        }
+        if !self.undo.is_dirty() || paused {
             self.autosave_timer_secs = 0.0;
             return;
         }
