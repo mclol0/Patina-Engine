@@ -109,7 +109,7 @@ pub struct ValidationProblem {
     /// For [`SCRIPT_UNCOMPILABLE`], the compiler's diagnostic.
     pub diagnostic: Option<ProblemDiagnostic>,
     /// For [`ASSET_MISSING`], the kind of file the entity names: `material`, `audio` or
-    /// `image`.
+    /// `image`; `material` for [`MATERIAL_INVALID`].
     pub asset_kind: Option<&'static str>,
     /// For [`SCRIPT_PARAM_UNKNOWN`] and [`SCRIPT_PARAM_INVALID`], the parameter override.
     pub parameter: Option<ProblemParameter>,
@@ -165,6 +165,11 @@ pub const SCRIPT_MISSING: &str = "scene.script_missing";
 /// a script or a sprite source (a material, a sound or an image), and the project has no such
 /// file, so export refuses the scene. `asset_ref` is the file's path and `asset_kind` its kind.
 pub const ASSET_MISSING: &str = "scene.asset_missing";
+
+/// Problem code: an entity's `engine.material2d` names a material file that does not parse as
+/// a material definition, or parses but does not validate, so export refuses the scene.
+/// `asset_ref` is the material's path and `asset_kind` is `material`.
+pub const MATERIAL_INVALID: &str = "scene.material_invalid";
 
 /// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
 /// declare, so Play and export refuse the scene. `asset_ref` is the script, `parameter` the

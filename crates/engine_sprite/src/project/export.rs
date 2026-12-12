@@ -634,15 +634,11 @@ fn prepare(
                         continue;
                     }
                     let material = material.as_str();
-                    let max = usize::try_from(MAX_MATERIAL_BYTES).map_err(|_| {
-                        "material size cap exceeds platform address space".to_owned()
-                    })?;
-                    let bytes = files::read(&root, material, max).map_err(|e| {
+                    let bytes = read_material(&root, material).map_err(|e| {
                         format!("Scene entity {} material {material}: {e}", record.id.0)
                     })?;
-                    let def: engine_scene::material::MaterialDef =
-                        serde_json::from_slice(&bytes).map_err(|e| format!("{material}: {e}"))?;
-                    def.validate().map_err(|e| format!("{material}: {e}"))?;
+                    let def =
+                        material_definition(&bytes).map_err(|e| format!("{material}: {e}"))?;
                     verified.insert(material.to_owned(), sha256_hex(&bytes));
                     source_paths.insert(material.to_owned());
                     // The shader and textures load by asset path when the game binds the material.
@@ -947,6 +943,32 @@ pub fn component_files(
 pub fn asset_is_file(root: &Path, asset: &str) -> bool {
     root.canonicalize()
         .is_ok_and(|root| files::resolve(&root, asset, false).is_ok())
+}
+
+/// A material file's bytes as export reads them: inside the project at `root` (canonical), at
+/// most 64 KiB.
+fn read_material(root: &Path, material: &str) -> Result<Vec<u8>, String> {
+    let max = usize::try_from(MAX_MATERIAL_BYTES)
+        .map_err(|_| "material size cap exceeds platform address space".to_owned())?;
+    files::read(root, material, max)
+}
+
+/// A material file's definition as export judges it: parsed, then validated, or why not.
+/// Validation judges materials with this, so it agrees with export.
+pub fn material_definition(bytes: &[u8]) -> Result<engine_scene::material::MaterialDef, String> {
+    let def: engine_scene::material::MaterialDef =
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    def.validate()?;
+    Ok(def)
+}
+
+/// Why the material file `material` names, as export reads it from the project at `root`, is
+/// not a material export accepts; `None` when it is, or when export cannot read the file at
+/// all (missing, outside the project, or over the size cap), which is reported elsewhere.
+pub fn material_fault(root: &Path, material: &str) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    let bytes = read_material(&root, material).ok()?;
+    material_definition(&bytes).err()
 }
 
 /// A behavior script's bytes as export reads them: inside the project, at most

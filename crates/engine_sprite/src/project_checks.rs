@@ -1,6 +1,7 @@
 //! Project checks for a scene's assets, shared by Studio's Problems list and MCP's
 //! `scene_validate`: imported sprites and tilemaps, LDtk entities' sprite references, and the
-//! materials, sounds and images components name that export reads ([`ASSET_MISSING`]).
+//! materials, sounds and images components name that export reads ([`ASSET_MISSING`]), and
+//! material files that export refuses ([`MATERIAL_INVALID`]).
 //!
 //! An entity's `engine.sprite_source` / `engine.tile_source` names an Aseprite file or
 //! `.sprite.json` that is imported when drawn. A broken import (missing file, bad settings, a
@@ -9,8 +10,8 @@
 //! until one of the files it read changes, so validating again is cheap.
 use crate::project::export;
 use engine_scene::preview::{
-    ASSET_MISSING, ProblemDiagnostic, ProblemSeverity, SceneValidator, ScriptCheck,
-    ValidationProblem, validate_scene,
+    ASSET_MISSING, MATERIAL_INVALID, ProblemDiagnostic, ProblemSeverity, SceneValidator,
+    ScriptCheck, ValidationProblem, validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -330,6 +331,8 @@ pub fn asset_problems(
 /// ([`export::component_files`]) that export would not find ([`export::asset_is_file`]), so
 /// validation and export agree on what is missing. A component whose settings do not read, and
 /// a path outside the project, are left to the component's own validation, which reports them.
+/// A material file export would find but refuses, because it does not parse or validate
+/// ([`export::material_fault`], export's own judgement), is one [`MATERIAL_INVALID`] problem.
 fn missing_files(
     root: &Path,
     id: engine_scene::SceneEntityId,
@@ -343,9 +346,28 @@ fn missing_files(
         };
         for (kind, path) in named {
             if engine_scene::project_path::validate_rel(&path).is_err()
-                || export::asset_is_file(root, &path)
                 || !seen.insert(path.clone())
             {
+                continue;
+            }
+            if export::asset_is_file(root, &path) {
+                if kind == export::MATERIAL_ASSET
+                    && let Some(reason) = export::material_fault(root, &path)
+                {
+                    out.push(ValidationProblem {
+                        severity: ProblemSeverity::Error,
+                        message: format!(
+                            "Entity #{}'s material `{path}` is not a material export accepts ({reason}), so export refuses this map. Fix the file, or choose another material in the Inspector.",
+                            id.0
+                        ),
+                        entity: Some(id),
+                        asset_ref: Some(path),
+                        code: Some(MATERIAL_INVALID),
+                        diagnostic: None,
+                        asset_kind: Some(kind),
+                        parameter: None,
+                    });
+                }
                 continue;
             }
             let what = if kind == export::AUDIO_ASSET {
