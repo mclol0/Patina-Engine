@@ -26,17 +26,18 @@ use engine_gpu_3d::{
     BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
     CullObjectGpu3d, CullObjectTable3d, DebugLines3d, DebugView3d, DirectionalLight3d, DrawItem3d,
     FabrikIk3d, Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput,
-    IndirectBatch3d, InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
+    Heightfield3d, IndirectBatch3d, InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
     MaterialTexturesHandle3d, MeshCollider3d, MeshData3d, MeshHandle3d, MeshInstance3d,
     MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d, ParticleEmitter3dConfig,
     ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d,
     Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
-    SkinPalette3d, SpotLight3d, TonemapMode, TrailPoint3d, TwoBoneIk3d, Vertex3d,
-    assign_clusters_cpu, cull_objects_cpu, encode_glb_scene, encode_glb_with_morph_targets,
-    encode_glb_with_textures, generate_articulated_pillar, generate_box,
-    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
-    generate_riveted_metal_textures, generate_uv_sphere, parse_glb, pick_scene_3d,
-    pick_scene_all_3d, solve_fabrik_ik, solve_two_bone_ik, world_bounding_sphere_from_model,
+    SkinPalette3d, SpotLight3d, TerrainChunkConfig3d, TonemapMode, TrailPoint3d, TwoBoneIk3d,
+    Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
+    encode_glb_with_morph_targets, encode_glb_with_textures, generate_articulated_pillar,
+    generate_box, generate_brushed_stone_textures, generate_ground_plane,
+    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    pick_scene_3d, pick_scene_all_3d, solve_fabrik_ik, solve_two_bone_ik,
+    world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -2953,6 +2954,211 @@ fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
         gpu.capabilities().backend,
         fabrik_res.iterations_used,
         fabrik_res.residual_error,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live 3D terrain proof (set ENGINE_GPU_TESTS=1 to run)");
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 256,
+            enable_shadows: true,
+            enable_ssao: true,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let hf0 = Heightfield3d::generate_procedural_hills(25, 25, 0.75, [-9.0, 0.0, -9.0], 3.8, 1337);
+    let terrain_mesh_data = hf0.build_mesh(TerrainChunkConfig3d {
+        stride: 1,
+        skirt_depth: 0.5,
+        uv_repeat: 1.0,
+    });
+    let biome_pbr = hf0.generate_biome_pbr_textures(64);
+    let terrain_tex = renderer
+        .upload_pbr_texture_set(&mut gpu, "terrain_biome", &biome_pbr)
+        .unwrap();
+    let terrain_mesh = renderer
+        .upload_mesh(&mut gpu, "terrain_hills", &terrain_mesh_data)
+        .unwrap();
+    let beacon_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "terrain_beacon",
+            &generate_uv_sphere(0.45, 16, 12),
+        )
+        .unwrap();
+    let terrain_col = MeshCollider3d::from_mesh(&terrain_mesh_data);
+
+    let build_scene = |offset: [f64; 3], debug_view: DebugView3d| -> Scene3d {
+        let origin = [-9.0 + offset[0], offset[1], -9.0 + offset[2]];
+        let hf = Heightfield3d::generate_procedural_hills(25, 25, 0.75, origin, 3.8, 1337);
+        let beacon_y = hf
+            .sample_height_world(offset[0], offset[2])
+            .expect("center inside terrain")
+            + 0.45;
+        let mut terrain_mat = Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.85);
+        terrain_mat.textures = terrain_tex;
+        terrain_mat.use_orm_maps = true;
+        terrain_mat.normal_strength = 1.0;
+
+        Scene3d {
+            camera: Camera3d {
+                position_world: [offset[0], offset[1] + 6.5, offset[2] + 10.5],
+                target_world: [offset[0], offset[1] + 1.6, offset[2] - 0.5],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 44.0_f32.to_radians(),
+                near: 0.2,
+                far: 80.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.78, 0.34, 0.42],
+                color: [1.0, 0.96, 0.90],
+                intensity: 2.8,
+                shadow_focus_world: offset,
+                shadow_extent: 12.0,
+                shadow_far_extent: 28.0,
+                csm_split_distance: 14.0,
+                csm_max_distance: 45.0,
+                stabilize_texels: false,
+                ..DirectionalLight3d::default()
+            },
+            debug_view,
+            items: vec![
+                DrawItem3d {
+                    mesh: terrain_mesh,
+                    position_world: origin,
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: terrain_mat,
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: beacon_mesh,
+                    position_world: [offset[0], beacon_y, offset[2]],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.95, 0.18, 0.14], 0.1, 0.35),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let scene0 = build_scene([0.0, 0.0, 0.0], DebugView3d::Lit);
+    let _ = renderer.render_frame(&mut gpu, &scene0, None).unwrap();
+    let lit0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let _ = renderer
+        .render_frame(
+            &mut gpu,
+            &build_scene([0.0, 0.0, 0.0], DebugView3d::Albedo),
+            None,
+        )
+        .unwrap();
+    let albedo0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let _ = renderer
+        .render_frame(
+            &mut gpu,
+            &build_scene([0.0, 0.0, 0.0], DebugView3d::ShadowFactor),
+            None,
+        )
+        .unwrap();
+    let shadow0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Multi-biome terrain shows lush green meadow AND bright alpine peaks AND hill/beacon self-shadows!
+    let grass_px = albedo0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > px[0].saturating_add(20) && px[1] > px[2].saturating_add(15))
+        .count();
+    let snow_px = albedo0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 180 && px[1] > 180 && px[2] > 180)
+        .count();
+    let shadowed_px = shadow0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] < 120 && px[1] < 120 && px[2] < 120)
+        .count();
+    assert!(
+        grass_px > 2000 && snow_px > 100 && shadowed_px > 500,
+        "terrain must display grass ({grass_px}), snow ({snow_px}), and self-shadows ({shadowed_px})"
+    );
+
+    // Viewport picking on a terrain hill agrees with Heightfield3d::sample_height_world!
+    let pick_ray = scene0.camera.screen_pixel_to_ray(120.0, 125.0, 320, 180);
+    let pick_hit = pick_scene_3d(
+        &pick_ray,
+        &scene0,
+        |m| (m == terrain_mesh).then_some(&terrain_col),
+        100.0,
+    )
+    .expect("screen ray over terrain must strike hill mesh");
+    let sampled_y = hf0
+        .sample_height_world(pick_hit.hit.point_world[0], pick_hit.hit.point_world[2])
+        .expect("picked point inside terrain bounds");
+    assert!(
+        (pick_hit.hit.point_world[1] - sampled_y).abs() < 5e-3,
+        "picked terrain elevation ({}) != sample_height_world ({sampled_y})",
+        pick_hit.hit.point_world[1]
+    );
+
+    // +100 km world shift renders 100% bit-identically!
+    let shift = [100_000.0, -5_000.0, 100_000.0];
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(shift, DebugView3d::Lit), None)
+        .unwrap();
+    let lit_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_far_diff = lit0
+        .iter()
+        .zip(lit_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_far_diff, 0,
+        "terrain at +100 km must be bit-identical to origin, got max_diff={max_far_diff}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] terrain_ok: backend={:?} grass_px={grass_px} snow_px={snow_px} shadow_px={shadowed_px} pick_err={:.5} 100km_exact=true",
+        gpu.capabilities().backend,
+        (pick_hit.hit.point_world[1] - sampled_y).abs(),
     );
 
     renderer.destroy(&mut gpu).unwrap();
