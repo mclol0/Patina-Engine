@@ -42,6 +42,15 @@ const UNREACHED: u32 = u32::MAX;
 /// concrete column many.
 pub const TOUGHNESS_M: f64 = 1.0e-3;
 
+/// Ticks an overloaded bond at twice its capacity takes to give way (one second at 60 Hz).
+/// A bond at utilisation `u > 1` gains `(u - 1) / SAG_TICKS` strain per tick and breaks at 1,
+/// so a cut support sags for a moment ("the floor thinks about it") before it fails.
+pub const SAG_TICKS: u32 = 60;
+
+/// Most strain rate, in multiples of `1 / SAG_TICKS` per tick: even a hopeless overload
+/// takes `SAG_TICKS / MAX_SAG_RATE` ticks (a quarter second at 60 Hz) to fail.
+pub const MAX_SAG_RATE: f64 = 4.0;
+
 /// One hit on a structure, as the server accepted it.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +105,8 @@ struct Bond {
     toughness_j: f64,
     /// Damage energy taken so far, joules.
     damage_j: f64,
+    /// Creep under overload so far: the bond gives way at 1 ([`SAG_TICKS`]).
+    strain: f64,
     intact: bool,
 }
 
@@ -190,6 +201,7 @@ impl Structure {
                     moment_nm: m.tensile_pa * b.area_m2 * side / 6.0,
                     toughness_j: m.tensile_pa * b.area_m2 * TOUGHNESS_M,
                     damage_j: 0.0,
+                    strain: 0.0,
                     intact: true,
                 }
             })
@@ -447,6 +459,52 @@ impl Structure {
             structure: self.id,
             bond,
         }])
+    }
+
+    /// Creep: every intact bond `analysis` found overloaded gains strain by how far over it
+    /// is ([`SAG_TICKS`], [`MAX_SAG_RATE`]); then the most strained bond at 1 or more, ties to
+    /// the lower ID, breaks. Call once per fixed tick while the analysis is current. Returns
+    /// the journal event, or no events while everything still holds or only sags; `None` if
+    /// `analysis` is stale.
+    pub fn creep(&mut self, tick: u64, analysis: &Analysis) -> Option<Vec<JournalEvent>> {
+        if analysis.structure != self.id || analysis.revision != self.revision {
+            return None;
+        }
+        let per_tick = 1.0 / f64::from(SAG_TICKS);
+        let mut worst: Option<(f64, BondId)> = None;
+        for load in analysis.overloaded() {
+            let Some(i) = self.bond_slot(load.bond) else {
+                continue;
+            };
+            let bond = &mut self.bonds[i];
+            if !bond.intact {
+                continue;
+            }
+            bond.strain += (load.utilisation - 1.0).min(MAX_SAG_RATE) * per_tick;
+            if bond.strain >= 1.0
+                && worst
+                    .is_none_or(|(s, id)| bond.strain > s || (bond.strain == s && load.bond < id))
+            {
+                worst = Some((bond.strain, load.bond));
+            }
+        }
+        let Some((_, bond)) = worst else {
+            return Some(Vec::new());
+        };
+        // The bond exists and is intact, so this breaks it and bumps the revision.
+        let _ = self.break_bond(bond);
+        Some(vec![JournalEvent::BondBroken {
+            tick,
+            structure: self.id,
+            bond,
+        }])
+    }
+
+    /// How far `bond` has crept toward giving way, 0 to 1 ([`Self::creep`]); `None` if there
+    /// is no such bond.
+    #[must_use]
+    pub fn strain(&self, bond: BondId) -> Option<f64> {
+        self.bond_slot(bond).map(|i| self.bonds[i].strain)
     }
 
     /// Damage energy `bond` has taken and can take, joules; `None` if there is no such bond.
@@ -904,6 +962,8 @@ struct Entry {
     latest: Option<Analysis>,
     /// Whether [`StructureSet::settle`] has acted on `latest`.
     settled: bool,
+    /// Whether `latest` found intact bonds overloaded, so they creep every tick.
+    sagging: bool,
 }
 
 impl StructureSet {
@@ -917,6 +977,7 @@ impl StructureSet {
                 analyzer: None,
                 latest: None,
                 settled: false,
+                sagging: false,
             },
         );
         self.dirty.insert(id);
@@ -941,14 +1002,15 @@ impl StructureSet {
         Ok(events)
     }
 
-    /// Act on each finished analysis once, lowest structure ID first: report the islands
-    /// that came loose ([`Structure::detach`]), then break the worst overloaded bond
-    /// ([`Structure::fail_overloaded`]), which marks the structure dirty for the next
-    /// analysis. A structure whose analysis has been acted on costs nothing here.
+    /// Call once per fixed tick. For each finished analysis, lowest structure ID first: once,
+    /// report the islands that came loose ([`Structure::detach`]); then, every tick while it
+    /// finds intact bonds overloaded, let them creep ([`Structure::creep`]). A bond that gives
+    /// way marks the structure dirty for the next analysis. A structure that holds, or whose
+    /// analysis is pending, costs nothing here.
     pub fn settle(&mut self, tick: u64) -> Vec<JournalEvent> {
         let mut out = Vec::new();
         for (id, e) in &mut self.structures {
-            if e.settled {
+            if e.settled && !e.sagging {
                 continue;
             }
             let Some(analysis) = e
@@ -958,13 +1020,19 @@ impl StructureSet {
             else {
                 continue;
             };
-            e.settled = true;
-            out.extend(e.structure.detach(tick, analysis).unwrap_or_default());
-            let failed = e
-                .structure
-                .fail_overloaded(tick, analysis)
-                .unwrap_or_default();
+            if !e.settled {
+                e.settled = true;
+                out.extend(e.structure.detach(tick, analysis).unwrap_or_default());
+                e.sagging = analysis
+                    .overloaded()
+                    .any(|l| e.structure.is_intact(l.bond) == Some(true));
+            }
+            if !e.sagging {
+                continue;
+            }
+            let failed = e.structure.creep(tick, analysis).unwrap_or_default();
             if !failed.is_empty() {
+                e.sagging = false;
                 self.dirty.insert(*id);
             }
             out.extend(failed);

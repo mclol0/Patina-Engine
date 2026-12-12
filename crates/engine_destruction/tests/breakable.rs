@@ -291,15 +291,21 @@ fn a_floor_on_one_corner_pillar_fails_at_that_joint_and_comes_loose_as_one_secti
     set.insert(Structure::new(&def).unwrap());
     let id = def.id;
     let mut journal = Vec::new();
-    for tick in 1..10u64 {
+    for tick in 1..200u64 {
         set.tick(4096);
         journal.extend(set.settle(tick));
     }
-    // One failure per analysis: the overloaded joint, then the section comes loose once.
-    let broken: Vec<_> = journal
+    // The overloaded joint sags before it gives way, at least a quarter of SAG_TICKS (the
+    // strain rate cap), then the section comes loose once.
+    let broken: Vec<u64> = journal
         .iter()
-        .filter(|e| matches!(e, JournalEvent::BondBroken { .. }))
+        .filter_map(|e| match e {
+            JournalEvent::BondBroken { tick, .. } => Some(*tick),
+            _ => None,
+        })
         .collect();
+    let min_sag = u64::from(engine_destruction::SAG_TICKS) / 4;
+    assert!(broken.first().is_some_and(|t| *t > min_sag), "{journal:?}");
     let detached: Vec<_> = journal
         .iter()
         .filter_map(|e| match e {
@@ -318,6 +324,7 @@ fn a_floor_on_one_corner_pillar_fails_at_that_joint_and_comes_loose_as_one_secti
     let first = def.bonds[0].id;
     let _ = s.break_bond(first);
     assert!(s.fail_overloaded(11, &stale).is_none());
+    assert!(s.creep(11, &stale).is_none());
     // The four-pillar floor never fails.
     let four: StructureDef = serde_json::from_str(include_str!(
         "../../../testdata/destruction/four_pillars.structure.json"
@@ -325,7 +332,7 @@ fn a_floor_on_one_corner_pillar_fails_at_that_joint_and_comes_loose_as_one_secti
     .unwrap();
     let mut set = StructureSet::default();
     set.insert(Structure::new(&four).unwrap());
-    for tick in 1..10u64 {
+    for tick in 1..200u64 {
         set.tick(4096);
         assert!(set.settle(tick).is_empty());
     }
