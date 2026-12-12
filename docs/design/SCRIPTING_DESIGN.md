@@ -44,6 +44,8 @@ Attach an asset through a proposed registered component, `patina.behavior`, with
 }
 ```
 
+Parameter overrides are the registered `params` field: an object of bool, whole number or text values by parameter name, such as `"params": {"greeting": "Hi there!"}`. Studio's Inspector and MCP's `component.set` author it through the shared commands. Play, export and validation judge each override by one rule (`engine_script::runtime::check_override`, the rule `spawn_instance` applies): it must name a parameter the script declares, with a value of its type. Validation reports a refused override as `scene.script_param_unknown` or `scene.script_param_invalid`, with the entity, the script and the parameter.
+
 Use the current `EntityRecord.components` and prefab overrides. Resolve scene references through `SceneEntityId` and the instantiated scene mapping. Persist stable authoring IDs and asset references. ECS handles, operating-system paths and process-specific type IDs stay inside their own runtime. Validate that the referenced behavior exists, compiles, and matches any exposed parameters before export.
 
 ## Objects, reusable procedures and player commands

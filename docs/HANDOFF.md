@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), and a behavior parameter override Play and export refuse (item 73, hub #2652).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -1132,7 +1132,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **Registries can differ:** Studio compiles with its project's behavior registry, while export (and so MCP's validation) uses the default one. A project whose `patina.project.json` adds actions can be clean in Studio and refused by MCP and export. This disagreement between Play and export predates this change and is not changed here.
       - **Wording differs for a non-UTF-8 script:** Studio's Play calls it missing, while validation and export say it is not UTF-8.
       - **Held copies:** Studio and MCP still differ where Studio holds a copy that differs from the file, as each host's Play or export does.
-      - **Not reported:** missing non-script assets (sounds, materials; fixed in item 72, hub #2647) and an attached script's parameter errors, which export finds when it starts instances.
+      - **Not reported:** missing non-script assets (sounds, materials; fixed in item 72, hub #2647) and an attached script's parameter errors, which export finds when it starts instances (item 73, hub #2652).
       - **Only the two script problems carry a code** (item 72 adds a third).
       - **The item 68 limits:** held drafts unsaved, number spelling, the `UnknownField` decision, and no Studio dry-run UI.
 
@@ -1201,14 +1201,67 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Remains:**
       - **Other export refusals stay silent in validation:** a material whose definition does not parse or validate; a material's shader or texture that is missing (preflight refuses it); a file over export's size cap; a destructible's `structure` file (destruction's own findings); a sound's optional sidecar.
       - **Browser Studio** has no project files, so it does not run these checks, as before for sprites.
-      - **Still named:** attached-script parameter errors, the registry difference, the non-UTF-8 wording, held-copy differences, held drafts unsaved, number spelling, the `UnknownField` decision, and no Studio dry-run UI.
+      - **Still named:** attached-script parameter errors (item 73, hub #2652), the registry difference, the non-UTF-8 wording, held-copy differences, held drafts unsaved, number spelling, the `UnknownField` decision, and no Studio dry-run UI.
       - **Only the three problems named in items 70-72 carry a code.**
+
+73. **`patina.behavior.params` is a registered field; validation reports each override Play and export refuse (hubs #2650, #2652, queue item 3).**
+    - **Reproduced at `1339f2b`** on the item 68 fixture, with `guide.pscript` given `param greeting: Text = "Welcome!"` and `param visits: Int = 0`.
+    - **Parameter errors that exist in code:** there are only three, all checked against the compiled script.
+      - a value that is not a bool, whole number or text (`scene_play::json_to_script_value`, from `attachments`);
+      - an unknown parameter (`ScriptRuntime::spawn_instance`);
+      - a wrong type (`ScriptRuntime::spawn_instance`).
+      - There is no range check and no required value: every `param` has a default.
+    - **What each path did:**
+      - **`params` was not a registered field:** `patina.behavior` had only `asset`. MCP's `component.set` refused it ("Unknown property `params` on component `patina.behavior`"), `schema_describe` listed only `asset`, and Studio's Inspector had no field.
+      - **Validation flagged every `params`, valid ones too,** with that uncoded message, in both hosts alike: scene, prefab file and instance override.
+      - **Studio's Play refused every scene with `params`, valid or not,** with that message. Had it got further, it dropped values it could not convert and ignored `spawn_instance`'s error (`let _ =`), so the entity would have run no script.
+      - **Export accepted valid params and refused bad ones,** for example "Script Entity 2: Unknown parameter `greting` on behavior `behaviors/guide.pscript`.". **It silently passed a `params` that is not an object.**
+      - **The exported game** spawns instances through the same `spawn_instance`.
+    - **Decision (#2652, option A):** register the field rather than document the disagreement or break export. The general UnknownField question is not decided here: other unknown properties keep their existing, uncoded problem (tested).
+    - **Fix:**
+      - **Registered:** `patina.behavior` gains a reflected `params` field (`ValidatedJson`: an object, or null for none; schema "object of boolean, integer or string"). Studio's Inspector shows it as a JSON field whose Apply runs the shared property command. MCP's `schema_describe`, `component.set`, `entity_get`, `undo` and `docs_search` get it by registration, with no MCP code.
+      - **One rule:** `engine_script::runtime::check_override` is `spawn_instance`'s rule, factored out with its messages unchanged. `scene_play::param_problems` applies `json_to_script_value`, then that rule. It judges only, and runs no script code.
+      - **Validation (shared path):** `scene_play::param_validation` runs from `project_checks::scene_problems` (Studio's Problems list and MCP's `scene_validate`), and from browser Studio for scripts it holds. It adds one problem per refused override:
+        - `scene.script_param_unknown`, or `scene.script_param_invalid` for a wrong type or an unconvertible value;
+        - with the entity, the script in `asset_ref`, and `parameter` (`name`, `expected`, `got`), which `ValidationProblem` gains and MCP adds only when set.
+      - **What it judges against:** Studio judges a script it holds by the artifact its Play registers, and every other script by the project file compiled as export compiles it (`scene_play::compiled_scripts`). `scene_problems` now takes Studio's held `CompileResult`s, and `scene_play::held_check` gives the compile verdict both hosts used before.
+      - **No double reporting:** a missing or uncompilable script keeps exactly its one problem, and its overrides are not judged.
+      - **A `params` that is not an object** is the field's own validation error, reported once by the built-in validator. It now carries `scene.script_param_invalid` and the script, with no `parameter`.
+      - **Studio's Play** honours valid params. It refuses a bad override before it starts, with export's words ("Play didn't start: Entity 2: Unknown parameter ..."), and logs any other spawn refusal instead of dropping it.
+      - **Export:** its messages are unchanged for object params. It now refuses a non-object `params` with the field's validation ("Entity 2: Invalid value for `patina.behavior.params`: expected an object, got a string"), which **it previously passed**.
+      - **Reports only:** validation refuses, mutates and writes nothing.
+      - **Budget:** `tools/list` is unchanged at 32,758 bytes; no tool description changed.
+    - **Tests:**
+      - **`engine_mcp` `script_params` (7):**
+        - **Authoring parity:** MCP discovers (`schema_describe`, `docs_search`), sets, reads and undoes `params`, Studio's registry has the same field, the shared property command sets and undoes it, and Play says the override, then the default after undo.
+        - **Every refused kind, alike:** unknown, wrong type, not a whole number, not a value, and non-object are each reported once with code, entity, script and parameter, word for word alike in both hosts, and refused by Play and export with the same judgement.
+        - **Prefab file and instance override:** reported on #12 alike, and export refuses them.
+        - **Fixing clears both hosts:** fixing through each host's command clears it, and export and Play then accept.
+        - **Nothing twice or without cause:** valid params, empty and null stay clean; a missing or uncompilable script keeps its one problem; another unknown property keeps its uncoded problem.
+        - **Held copy:** a held copy declaring the parameter is clean in Studio and Play starts, while MCP and export, which judge the file, refuse it. Nothing is written.
+        - **Refuses nothing:** validating changes nothing, and saves work.
+      - **`engine_script` `scene_play` (1):** `param_problems` refuses exactly what `spawn_instance` and `attachments` refuse, in their words.
+      - **Failed on the old code:** the `1339f2b` probe above. Unregistering the field fails all 7.
+      - **Mutations, each failing tests:**
+        - dropping the parameter check fails 5;
+        - dropping the registration fails 7;
+        - ignoring held copies fails 5;
+        - Play ignoring bad params fails 1;
+        - an uncoded non-object fails 1;
+        - export passing a non-object fails 1;
+        - an override rule that accepts everything fails 3 integration and 1 unit.
+      - The existing `missing_script`, `uncompilable_script`, `missing_asset`, `validate`, `file_ops`, `rename_*`, prefab and `unknown_keys` tests pass.
+    - **Run:** `cargo fmt --check`; tests for `engine_script` (53), `engine_scene` (22, 30 with project-files, 40 with all features), `engine_mcp` (132), `engine_editor` (155), `engine_sprite` (23 scene, 31 destruction), `engine` area streaming (5) and destruction (6), and `engine_playtest` (4), all passing; clippy `-D warnings` on `engine_script` (native and wasm32), `engine_sprite` import-authoring and scene, `engine_scene`, `engine_editor` (native and wasm32), `engine_mcp` and the `engine` examples; the workspace check; and the browser export gates (painted, starter, lit, material, meadowbrook, wall, cooked, scripthit, cues, authored), each on WebGPU and WebGL2 with the backend asserted, plus native.
+    - **Remains:**
+      - **Export's message keeps its doubled period** ("...`guide.pscript`.. Fix it in the Script Workspace"), unchanged as asked.
+      - **Overrides on an uncompilable or missing script** are judged once it compiles.
+      - **Still named:** the other silent export refusals (item 72), the registry difference, the non-UTF-8 wording, held-copy differences, held drafts unsaved, number spelling, the general `UnknownField` decision, and no Studio dry-run UI.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-72).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-73).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
