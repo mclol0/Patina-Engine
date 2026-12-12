@@ -5,7 +5,9 @@
 //! and writes nothing, and reads an oversized file's length, not the file, as the check does.
 //! A recipe set as well is refused first (`destruction.source_conflict`), before the file is
 //! read, and reported so, and so is a destructible with neither a recipe nor a file
-//! (`destruction.not_cooked`). The oversized files here are sparse, so they take no disk space.
+//! (`destruction.not_cooked`). A destructible with no `engine.transform` is refused by export
+//! before anything else and reported so (`scene.destructible_no_transform`). The oversized files
+//! here are sparse, so they take no disk space.
 use super::meadowbrook::open;
 use super::rename_prefab_references::{KIT, MAIN, with_prefabs};
 use super::uncompilable_script::{export_error, mcp_problems, studio, studio_problems};
@@ -734,7 +736,7 @@ fn giving_an_uncooked_destructible_a_source_clears_both_hosts() {
 }
 
 #[test]
-fn settings_that_do_not_read_keep_their_own_problem_and_a_missing_transform_is_unchanged() {
+fn settings_that_do_not_read_keep_their_own_problem() {
     // Settings the registry refuses: its problem only, and Play and export refuse as before.
     let (_p, root) = fixture(None);
     set_destructible(&root, "4", json!({"structure": "", "wat": 1}));
@@ -751,24 +753,211 @@ fn settings_that_do_not_read_keep_their_own_problem_and_a_missing_transform_is_u
         studio(&root).start_play().unwrap_err().to_string(),
         own["message"]
     );
-    drop(c);
-    // An uncooked destructible with nowhere to stand is reported as uncooked; export still
-    // refuses it for the missing transform first.
-    let (_q, root) = fixture(None);
+}
+
+/// The one problem validation reports for destructible `id` with nowhere to stand.
+fn unplaced(id: u64) -> Value {
+    json!({
+        "severity": "error",
+        "message": format!(
+            "Entity #{id} is destructible but has no engine.transform, so it has nowhere to stand: it does not stand in Play and export refuses this map. Give it a position."
+        ),
+        "entity": id.to_string(),
+        "asset_ref": null,
+        "code": engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM,
+    })
+}
+
+fn no_place(id: u64) -> String {
+    format!(
+        "Scene entity {id} is destructible but has no engine.transform, so it has nowhere to stand. Give it a position."
+    )
+}
+
+/// Whether Studio's Play stood destructible `id`, and what it said about destructibles.
+fn played(root: &Path, id: u64) -> (bool, Vec<String>) {
+    let mut s = studio(root);
+    s.start_play().unwrap();
+    let stood = s
+        .pie
+        .as_ref()
+        .and_then(|p| {
+            p.session
+                .app
+                .resources
+                .get::<engine_destruction_2d::runtime::Destruction2d>()
+        })
+        .is_some_and(|d| d.view(engine_destruction::StructureId(id)).is_some());
+    let log = s
+        .console
+        .iter()
+        .filter(|e| e.text.contains("does not stand"))
+        .map(|e| e.text.clone())
+        .collect();
+    (stood, log)
+}
+
+/// The fixture with #4 no longer destructible and a new #20 with `components`.
+fn lone(text: Option<&str>, components: Value) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (project, root) = fixture(text);
     edit_json(&root, MAIN, |m| {
         m["entities"]["4"]["components"]
             .as_object_mut()
             .unwrap()
             .remove(DESTRUCTIBLE);
-        m["entities"]["20"] = json!({"id":20,"components":{DESTRUCTIBLE: cooked("")}});
+        m["entities"]["20"] = json!({"id": 20, "components": components});
         m["next_entity_id"] = json!(21);
     });
-    let mut c = open(&root, true);
-    let want = [uncooked(20, &tool_finding(&mut c, 20))];
-    assert_eq!(mcp_problems(&mut c), want);
-    assert_eq!(studio_problems(&studio(&root)), want);
-    assert_eq!(
-        export_error(&mut c),
-        Some("Scene entity 20 is destructible but has no engine.transform, so it has nowhere to stand. Give it a position.".into())
+    (project, root)
+}
+
+#[test]
+fn a_destructible_with_nowhere_to_stand_is_reported_alike_whatever_its_structure() {
+    // Export refuses the missing transform before anything else, so it is the one problem:
+    // for a good recipe or file, and for one items 77-79 would otherwise report.
+    let cases = [
+        both("", Some(recipe([2, 1, 1]))),
+        cooked(WALL),
+        cooked(""),
+        both(WALL, Some(recipe([2, 1, 1]))),
+        cooked("structures/gone.structure.json"),
+    ];
+    for value in cases {
+        let (_p, root) = lone(Some(HOUSE), json!({DESTRUCTIBLE: value.clone()}));
+        let mut c = open(&root, true);
+        assert_eq!(mcp_problems(&mut c), [unplaced(20)], "{value}");
+        assert_eq!(export_error(&mut c), Some(no_place(20)), "{value}");
+        assert_eq!(studio_problems(&studio(&root)), [unplaced(20)], "{value}");
+        // Play does not stand it, and says nothing, as before.
+        assert_eq!(played(&root, 20), (false, Vec::new()), "{value}");
+    }
+}
+
+#[test]
+fn a_placed_destructible_and_an_invalid_transform_are_judged_as_before() {
+    // With a transform, a good recipe stands and is clean.
+    let place = json!({"xy": [0.0, 0.0]});
+    let (_p, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: both("", Some(recipe([2, 1, 1]))), "engine.transform": place}),
     );
+    let mut c = open(&root, true);
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(export_error(&mut c), None);
+    assert_eq!(studio_problems(&studio(&root)), Vec::<Value>::new());
+    assert_eq!(played(&root, 20), (true, Vec::new()));
+    drop(c);
+    // A transform that is there but invalid is the registry's problem, not a missing one.
+    let (_q, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: both("", Some(recipe([2, 1, 1]))), "engine.transform": {"xy": "bad"}}),
+    );
+    let mut c = open(&root, true);
+    let own = json!({"severity":"error","entity":"20","asset_ref":null,
+        "message":"Invalid value for `engine.transform.xy`: expected [x, y] float array"});
+    assert_eq!(mcp_problems(&mut c), std::slice::from_ref(&own));
+    assert_eq!(studio_problems(&studio(&root)), std::slice::from_ref(&own));
+    drop(c);
+    // Settings that do not read keep the registry's problem; export refuses the missing
+    // transform first, so that is reported too.
+    let (_r, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: {"structure": "", "wat": 1}}),
+    );
+    let mut c = open(&root, true);
+    let own = json!({"severity":"error","entity":"20","asset_ref":null,
+        "message":"Unknown property `wat` on component `engine.destructible`"});
+    let want = [own, unplaced(20)];
+    assert_eq!(mcp_problems(&mut c), want);
+    assert_eq!(export_error(&mut c), Some(no_place(20)));
+    assert_eq!(studio_problems(&studio(&root)), want);
+}
+
+#[test]
+fn a_prefab_destructible_is_judged_by_its_instance_transform() {
+    for placed in [true, false] {
+        let (_p, root) = fixture(Some(HOUSE));
+        edit_json(&root, MAIN, |m| {
+            let e = &mut m["entities"];
+            e["4"]["components"]
+                .as_object_mut()
+                .unwrap()
+                .remove(DESTRUCTIBLE);
+            if !placed {
+                e["12"]["components"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("engine.transform");
+            }
+        });
+        // The guide kit's prefab file gives no transform; the instance places it.
+        edit_json(&root, KIT, |k| {
+            k["components"][DESTRUCTIBLE] = both("", Some(recipe([2, 1, 1])));
+        });
+        let mut c = open(&root, true);
+        let want: Vec<Value> = if placed {
+            Vec::new()
+        } else {
+            vec![unplaced(12)]
+        };
+        assert_eq!(mcp_problems(&mut c), want);
+        assert_eq!(export_error(&mut c), (!placed).then(|| no_place(12)));
+        assert_eq!(studio_problems(&studio(&root)), want);
+        assert_eq!(played(&root, 12).0, placed);
+    }
+}
+
+#[test]
+fn giving_it_a_transform_clears_both_hosts_and_shows_what_comes_next() {
+    // Uncooked as well: once it has a place, item 79's problem is the one export gives next.
+    let (_p, root) = lone(Some(HOUSE), json!({DESTRUCTIBLE: cooked("")}));
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    assert_eq!(mcp_problems(&mut c), [unplaced(20)]);
+    assert_eq!(studio_problems(&s), [unplaced(20)]);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Place it","dry_run":false,"edits":[{
+            "op":"component.set","entity":"20","component":"engine.transform",
+            "field":"xy","value":[0.0, 0.0]}]}),
+        true,
+    );
+    s.set_entity_property(
+        SceneEntityId(20),
+        "engine.transform",
+        "xy",
+        json!([0.0, 0.0]),
+        None,
+    )
+    .unwrap();
+    let next = [uncooked(20, &tool_finding(&mut c, 20))];
+    assert_eq!(mcp_problems(&mut c), next);
+    assert_eq!(studio_problems(&s), next);
+    // Undo takes the place away again.
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    s.undo().unwrap();
+    assert_eq!(mcp_problems(&mut c), [unplaced(20)]);
+    assert_eq!(studio_problems(&s), [unplaced(20)]);
+    // Placed and cooked from a recipe, it is clean.
+    for (rev, field, value) in [
+        ("2", "engine.transform", json!([0.0, 0.0])),
+        ("3", DESTRUCTIBLE, recipe([2, 1, 1])),
+    ] {
+        let (component, field) = if field == DESTRUCTIBLE {
+            (DESTRUCTIBLE, "recipe")
+        } else {
+            ("engine.transform", "xy")
+        };
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":rev,"label":"Edit","dry_run":false,"edits":[{
+                "op":"component.set","entity":"20","component":component,
+                "field":field,"value":value}]}),
+            true,
+        );
+        s.set_entity_property(SceneEntityId(20), component, field, value, None)
+            .unwrap();
+    }
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
 }
