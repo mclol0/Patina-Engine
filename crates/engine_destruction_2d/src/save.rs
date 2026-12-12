@@ -103,6 +103,12 @@ impl SideView2d {
     /// non-finite or out-of-range poses, or more falling sections than the cap allows, is
     /// refused and changes nothing.
     pub fn restore(&mut self, world: &mut DynamicsWorld, save: &SideViewSave) -> Result<(), Issue> {
+        let checked = self.check_restore(save)?;
+        self.apply_restore(world, save, checked)
+    }
+
+    /// Everything [`Self::restore`] checks, changing nothing; the sections to spawn.
+    pub(crate) fn check_restore(&self, save: &SideViewSave) -> Result<CheckedRestore, Issue> {
         if save.structure != self.id {
             return Err(bad(
                 "view_save.structure".into(),
@@ -179,8 +185,17 @@ impl SideView2d {
         for p in &save.gone {
             claim(*p, format!("view_save.gone[{}]", p.0))?;
         }
-        // Checked: apply it.
-        for (sec, (mut body, _)) in save.sections.iter().zip(built) {
+        Ok(CheckedRestore(built))
+    }
+
+    /// Apply a record [`Self::check_restore`] accepted.
+    pub(crate) fn apply_restore(
+        &mut self,
+        world: &mut DynamicsWorld,
+        save: &SideViewSave,
+        checked: CheckedRestore,
+    ) -> Result<(), Issue> {
+        for (sec, (mut body, _)) in save.sections.iter().zip(checked.0) {
             let id = body.id.clone();
             for p in &sec.pieces {
                 world.remove(&self.piece_body(*p));
@@ -228,6 +243,9 @@ impl SideView2d {
         Ok(())
     }
 }
+
+/// A side-view record checked against its view, ready to apply.
+pub(crate) struct CheckedRestore(Vec<(engine_physics_rapier2d::CompoundBody2d, [f32; 2])>);
 
 struct Writer(Vec<u8>);
 impl Writer {

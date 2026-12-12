@@ -25,6 +25,10 @@ pub const RECENT_EVENTS: u32 = 64;
 /// to ("DEST"), so characters collide with, stand on and climb them.
 pub const COLLISION_LAYER: u32 = 0x4445_5354;
 
+#[path = "runtime_save.rs"]
+mod record;
+pub use record::{DestructionSave, RUNTIME_SAVE_VERSION};
+
 /// A destructible that could not be stood, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skipped {

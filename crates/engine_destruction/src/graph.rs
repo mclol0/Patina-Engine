@@ -1055,6 +1055,17 @@ impl StructureSet {
         self.dirty.insert(id);
     }
 
+    /// Load a save diff into structure `diff.structure`, which must be as cooked: it is
+    /// analysed afresh on the next ticks, so a sagging joint resumes creeping on the tick it
+    /// would have. Refused, changing nothing, as [`Structure::apply_diff`] refuses, or for a
+    /// structure not in the set.
+    pub fn apply_diff(&mut self, diff: &SaveDiff) -> Result<(), Issue> {
+        let mut loaded = self.entry(diff.structure)?.structure.clone();
+        loaded.apply_diff(diff)?;
+        self.insert(loaded);
+        Ok(())
+    }
+
     /// Apply a hit to structure `id` at `tick` (see [`Structure::damage`]) and mark it dirty
     /// if a bond broke.
     pub fn damage(

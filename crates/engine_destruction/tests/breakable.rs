@@ -406,12 +406,14 @@ fn a_floor_saved_while_it_sags_gives_way_on_the_same_tick_after_loading() {
     let diff = set.get(def.id).unwrap().save_diff(half);
     assert!(!diff.wear.is_empty(), "the joint was creeping");
     let bytes = diff.encode().unwrap();
-    let mut loaded = Structure::new(&def).unwrap();
-    loaded
-        .apply_diff(&engine_destruction::SaveDiff::decode(&bytes).unwrap())
-        .unwrap();
+    let decoded = engine_destruction::SaveDiff::decode(&bytes).unwrap();
+    // Loaded through the set, as a running world loads it; a structure the set does not
+    // hold is refused.
     let mut set = StructureSet::default();
-    set.insert(loaded);
+    let err = set.apply_diff(&decoded).unwrap_err();
+    assert_eq!(err.code, "destruction.unknown_structure");
+    set.insert(Structure::new(&def).unwrap());
+    set.apply_diff(&decoded).unwrap();
     let mut journal = Vec::new();
     for tick in half + 1..200u64 {
         set.tick(4096);
