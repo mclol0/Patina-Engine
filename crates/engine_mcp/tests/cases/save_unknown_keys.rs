@@ -152,7 +152,7 @@ fn a_map_from_a_newer_patina_is_still_refused_and_left_alone() {
 }
 
 /// An export carries what a game reads: the keys this Patina does not know stay in the project's
-/// map, so a map with them exports the same game as one without.
+/// map and prefab files, so a map or prefab with them exports the same game as one without.
 #[test]
 fn unknown_keys_stay_in_the_project_and_out_of_the_export() {
     use engine_sprite::project::export::{ExportTarget, export_scene};
@@ -164,7 +164,7 @@ fn unknown_keys_stay_in_the_project_and_out_of_the_export() {
         .unwrap()
         .1;
     let studio = StudioState::new_with_sample();
-    let export = |doc: &SceneDocument| {
+    let export = |doc: &SceneDocument, prefabs: &engine_scene::PrefabRegistry| {
         let root = tempfile::tempdir().unwrap();
         for (path, script) in &studio.scripts.documents {
             let file = root.path().join(path);
@@ -175,7 +175,7 @@ fn unknown_keys_stay_in_the_project_and_out_of_the_export() {
             root.path(),
             doc,
             &studio.registry,
-            &studio.prefabs,
+            prefabs,
             ExportTarget::Web,
             web,
         )
@@ -196,5 +196,20 @@ fn unknown_keys_stay_in_the_project_and_out_of_the_export() {
         .extra
         .insert("x_tag".into(), json!(1));
     assert_ne!(kept, plain);
-    assert_eq!(export(&kept), export(&plain));
+    assert_eq!(
+        export(&kept, &studio.prefabs),
+        export(&plain, &studio.prefabs)
+    );
+    // A placed prefab whose file carries kept keys exports the same game too.
+    let prefab = plain
+        .entities
+        .values()
+        .find_map(|r| r.prefab.clone())
+        .expect("the sample places prefabs");
+    let mut prefabs = studio.prefabs.clone();
+    let mut with_keys = prefabs.get(&prefab).unwrap().clone();
+    with_keys.extra.insert("x_tool".into(), json!("prefab-kit"));
+    prefabs.register(with_keys);
+    assert_ne!(prefabs.get(&prefab), studio.prefabs.get(&prefab));
+    assert_eq!(export(&plain, &prefabs), export(&plain, &studio.prefabs));
 }

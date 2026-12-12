@@ -42,6 +42,11 @@ pub struct PrefabDocument {
     pub thumbnail: Option<String>,
     /// Default component map (`stable_component_id -> JSON object`).
     pub components: BTreeMap<String, Value>,
+    /// Keys this Patina does not know, kept as they were loaded so that saving never drops
+    /// them. Known fields are always written from the typed fields, so a kept key can never
+    /// stand in for an edited one.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl PrefabDocument {
@@ -58,7 +63,14 @@ impl PrefabDocument {
             category: category.into(),
             thumbnail: None,
             components: BTreeMap::new(),
+            extra: BTreeMap::new(),
         }
+    }
+
+    /// The text every prefab save writes: Studio's prefab save and its recovery file. Known
+    /// fields come first in their declared order, then the kept keys (`extra`).
+    pub fn to_json_pretty(&self) -> Result<String, SceneSdkError> {
+        Ok(serde_json::to_string_pretty(self)?)
     }
 
     /// Parses a prefab document and rejects schema versions this engine cannot instantiate.
@@ -77,7 +89,7 @@ impl PrefabDocument {
     /// Atomically writes an authored prefab to disk.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
-        let text = serde_json::to_string_pretty(self)?;
+        let text = self.to_json_pretty()?;
         write_replacement(path, |file| file.write_all(text.as_bytes()))
             .map_err(|err| SceneSdkError::Io(err.to_string()))
     }

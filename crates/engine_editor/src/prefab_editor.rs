@@ -37,7 +37,7 @@ impl PrefabDraft {
     /// Write the unsaved draft as `file`'s crash-recovery file.
     #[cfg(not(target_family = "wasm"))]
     pub fn write_recovery(&mut self, file: &std::path::Path) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(&self.value).map_err(|e| e.to_string())?;
+        let text = self.value.to_json_pretty().map_err(|e| e.to_string())?;
         crate::draft_recovery::write(file, text.as_bytes())?;
         self.recovery = Some(file.to_path_buf());
         Ok(())
@@ -479,5 +479,115 @@ mod tests {
         assert_eq!(studio.active_prefab_draft().unwrap().value, initial);
         assert_eq!(studio.prefabs.get(id), Some(&initial));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The villager prefab on disk with keys this Patina does not know on the document and as a
+    /// whole component.
+    fn villager_with_unknown_keys(
+        studio: &StudioState,
+        file: &std::path::Path,
+    ) -> serde_json::Value {
+        let mut v = serde_json::to_value(studio.prefabs.get("npc.villager").unwrap()).unwrap();
+        v["x_tool"] = json!({"made_by": "prefab-kit", "rev": [1, 2]});
+        v["x_count"] = json!(12345678901234567890u64);
+        v["components"]["x.custom"] = json!({"v": 1});
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        v
+    }
+
+    fn unknown(v: &serde_json::Value) -> serde_json::Value {
+        json!([v["x_tool"], v["x_count"], v["components"]["x.custom"]])
+    }
+
+    fn read_json(file: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_prefab_draft_save_autosave_and_recovery_keep_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "prefabs/villager.prefab.json";
+        let file = dir.path().join(path);
+        let mut studio = studio_with_prefab_file(dir.path(), path);
+        let original = villager_with_unknown_keys(&studio, &file);
+        studio.open_project_file(path);
+        let draft = studio.active_prefab_draft().unwrap();
+        let mut edited = draft.value.clone();
+        edited.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Unsaved default");
+        draft.edit(edited, None);
+
+        // The recovery file carries the keys, and recovering it then saving keeps them.
+        studio.tick_autosave(61.0);
+        let sidecar = engine_scene::document::autosave_path_for(&file);
+        assert_eq!(unknown(&read_json(&sidecar)), unknown(&original));
+        let mut next = studio_with_prefab_file(dir.path(), path);
+        next.open_project_file(path);
+        assert!(
+            next.is_project_path_dirty(path),
+            "the recovery matched the prefab"
+        );
+        next.save_prefab_draft(path).unwrap();
+        assert!(!sidecar.exists(), "saving clears the prefab recovery file");
+        let saved = read_json(&file);
+        assert_eq!(unknown(&saved), unknown(&original));
+        assert_eq!(
+            saved["components"]["sample.npc"]["display_name"],
+            "Unsaved default"
+        );
+
+        // A second edit and save in the same session passes the external-change check and
+        // keeps them too; a further load and save writes the same bytes.
+        let draft = next.active_prefab_draft().unwrap();
+        let mut renamed = draft.value.clone();
+        renamed.category = "People".into();
+        draft.edit(renamed, None);
+        next.save_prefab_draft(path).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["category"], "People");
+        assert_eq!(unknown(&saved), unknown(&original));
+        let mut third = studio_with_prefab_file(dir.path(), path);
+        third.open_project_file(path);
+        assert!(!third.is_project_path_dirty(path));
+        PrefabDocument::from_json(&text)
+            .unwrap()
+            .save_to_path(&file)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    /// A field Patina does not know inside a component it does know is refused on save by the
+    /// component's validation, as before: the save stops with the field named, and the file,
+    /// the recovery file and the unsaved draft are left as they were. Nothing is dropped.
+    #[test]
+    fn a_prefab_with_an_unknown_field_in_a_known_component_is_refused_not_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "prefabs/villager.prefab.json";
+        let file = dir.path().join(path);
+        let mut studio = studio_with_prefab_file(dir.path(), path);
+        let mut v = villager_with_unknown_keys(&studio, &file);
+        v["components"]["sample.npc"]["x_mood"] = json!(0.25);
+        fs::write(&file, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let on_disk = fs::read_to_string(&file).unwrap();
+        studio.open_project_file(path);
+        let draft = studio.active_prefab_draft().unwrap();
+        assert_eq!(draft.value.components["sample.npc"]["x_mood"], 0.25);
+        let mut edited = draft.value.clone();
+        edited.category = "People".into();
+        draft.edit(edited, None);
+        studio.tick_autosave(61.0);
+        let sidecar = engine_scene::document::autosave_path_for(&file);
+        assert_eq!(
+            read_json(&sidecar)["components"]["sample.npc"]["x_mood"],
+            0.25
+        );
+        assert!(matches!(
+            studio.save_prefab_draft(path),
+            Err(SceneSdkError::UnknownField { ref field, .. }) if field == "x_mood"
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), on_disk);
+        assert!(sidecar.exists());
+        assert!(studio.is_project_path_dirty(path));
     }
 }
