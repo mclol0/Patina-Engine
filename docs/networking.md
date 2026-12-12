@@ -72,6 +72,11 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          backlog drains (`send` retries the flush first). Reliable frames still wait in the
          bounded 256 KiB write buffer. Without the cap, the kernel's autotuned send buffer took a
          stalled peer's whole 15 s outage of states and delivered them stale afterwards.
+       - **Native client send backlog:** the native `WsClient` caps its own socket the same way
+         (`bound_unsent_bytes`), and its worker stops handing frames to the socket while a write
+         or flush would block. Frames then wait in the send queue, where lane shedding keeps the
+         newest states and reliable frames are never dropped, instead of filling tungstenite's
+         256 KiB write buffer with states that would arrive stale.
        - **Inbound limits:** a client holds at most 4096 received messages or 4 MiB for
          `poll`. It refuses a message over 64 KiB + 1, natively and in the browser, where the
          size is checked before the message is copied into Wasm memory. When the queue is full,

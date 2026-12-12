@@ -535,7 +535,13 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                     attempt = 0;
                     if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
                         let _ = tcp.set_nonblocking(true);
+                        if let Err(e) = ws_adapter::bound_unsent_bytes(tcp) {
+                            log::warn!("websocket client keeps default send buffering: {e}");
+                        }
                     }
+                    // The socket would not take everything last time: frames wait in `outbound`,
+                    // where lane shedding keeps the newest states, rather than in the socket.
+                    let mut backlogged = false;
                     {
                         let mut g = lock_or_recover(&shared);
                         if g.closing {
@@ -550,10 +556,17 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                     }
 
                     let closed_reason = 'session: loop {
-                        // Hand queued frames to the socket while its bounded write buffer has
-                        // room, then read whatever has arrived. Frames it cannot take yet stay in
-                        // `outbound`, whose cap pushes back on the caller as `SendQueueFull`.
-                        loop {
+                        if backlogged {
+                            match socket.flush() {
+                                Ok(()) => backlogged = false,
+                                Err(ref e) if ws_adapter::ws_would_block(e) => {}
+                                Err(e) => break e.to_string(),
+                            }
+                        }
+                        // Hand queued frames to the socket until it would block, then read
+                        // whatever has arrived. Frames it cannot take yet stay in `outbound`,
+                        // whose cap pushes back on the caller as `SendQueueFull`.
+                        while !backlogged {
                             let next = {
                                 let mut g = lock_or_recover(&shared);
                                 if g.closing {
@@ -565,9 +578,10 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                             };
                             let Some(bytes) = next else { break };
                             match socket.write(Message::Binary(bytes.into())) {
-                                // A would-block write still queued the frame for the next flush.
                                 Ok(()) => {}
-                                Err(ref e) if ws_adapter::ws_would_block(e) => {}
+                                // A would-block write still queued the frame for the next flush;
+                                // the rest wait in `outbound`.
+                                Err(ref e) if ws_adapter::ws_would_block(e) => backlogged = true,
                                 Err(tungstenite::Error::WriteBufferFull(message)) => {
                                     // Not queued: put it back at the front, in order.
                                     // tungstenite returns a data frame as `Frame` today; take
@@ -582,15 +596,14 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                                     if let Some(bytes) = unsent {
                                         lock_or_recover(&shared).outbound.push_front(bytes);
                                     }
-                                    break;
+                                    backlogged = true;
                                 }
                                 Err(e) => break 'session e.to_string(),
                             }
                         }
                         match socket.flush() {
-                            Ok(()) => {}
-                            Err(tungstenite::Error::Io(ref io_err))
-                                if io_err.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Ok(()) => backlogged = false,
+                            Err(ref e) if ws_adapter::ws_would_block(e) => backlogged = true,
                             Err(e) => break e.to_string(),
                         }
 

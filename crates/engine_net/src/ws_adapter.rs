@@ -1310,6 +1310,114 @@ mod tests {
         );
     }
 
+    /// The client side of a stalled connection (here: the server stops reading). The native
+    /// client's socket holds at most `MAX_WS_UNSENT_KERNEL_BYTES` unsent and the worker stops
+    /// handing it frames while it would block, so states wait in the send queue, whose lane
+    /// shedding keeps the newest. Every state is counted once as sent or shed, the newest
+    /// arrives, a reliable message sent during the stall arrives once, and what arrives is a
+    /// bounded few rather than the whole stall.
+    #[test]
+    fn a_native_client_sheds_states_while_its_server_is_stalled() {
+        use crate::WsConfig;
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+            ..WsServerConfig::default()
+        })
+        .unwrap();
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{}/", server.local_addr()),
+                auto_reconnect: false,
+                ..WsConfig::default()
+            },
+        );
+        let mut server_events = Vec::new();
+        let mut client_events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !client.is_connected() {
+            assert!(std::time::Instant::now() < deadline);
+            server.poll(0, &mut server_events);
+            client.poll(0, &mut client_events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        server_events.clear();
+
+        // The server stops polling. 1200 states of 1200 bytes (about 1.4 MiB), paced so the
+        // worker keeps handing frames to the socket while it takes them.
+        const STALL_TICKS: u32 = 1200;
+        for n in 0..STALL_TICKS {
+            let mut state = vec![0u8; 1200];
+            state[..4].copy_from_slice(&n.to_le_bytes());
+            client
+                .send(PeerId(1), Lane::StateUnreliable, &state)
+                .unwrap();
+            if n == STALL_TICKS / 2 {
+                client
+                    .send(PeerId(1), Lane::ControlReliable, b"reliable")
+                    .unwrap();
+            }
+            client.poll(0, &mut client_events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let stats = client.stats();
+        assert_eq!(
+            stats.packets_sent + stats.packets_dropped_stale,
+            u64::from(STALL_TICKS) + 1
+        );
+        assert!(stats.packets_dropped_stale > 0, "nothing shed: {stats:?}");
+
+        // The server reads again.
+        let mut states = Vec::new();
+        let mut reliable = 0;
+        let mut idle = 0;
+        while idle < 300 {
+            server.poll(0, &mut server_events);
+            let before = states.len() + reliable;
+            for event in server_events.drain(..) {
+                match event {
+                    TransportEvent::Message { lane, payload, .. } => {
+                        if lane == Lane::ControlReliable {
+                            assert_eq!(payload, b"reliable");
+                            reliable += 1;
+                        } else {
+                            states.push(u32::from_le_bytes(payload[..4].try_into().unwrap()));
+                        }
+                    }
+                    TransportEvent::Disconnected { reason, .. } => panic!("{reason}"),
+                    TransportEvent::Connected { .. } => {}
+                }
+            }
+            client.poll(0, &mut client_events);
+            idle = if states.len() + reliable == before {
+                idle + 1
+            } else {
+                0
+            };
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(reliable, 1);
+        assert_eq!(
+            states.last(),
+            Some(&(STALL_TICKS - 1)),
+            "the newest state was shed"
+        );
+        assert!(states.windows(2).all(|w| w[0] < w[1]), "{states:?}");
+        assert_eq!(
+            client.stats().packets_sent,
+            u64::try_from(states.len()).unwrap() + 1
+        );
+        assert!(
+            states.len() < usize::try_from(STALL_TICKS / 3).unwrap(),
+            "{} stale states delivered",
+            states.len()
+        );
+        assert!(client.is_connected());
+    }
+
     /// Dropping a connected client without `disconnect` stops its worker thread, which closes
     /// the socket; the server sees the peer leave.
     #[test]
