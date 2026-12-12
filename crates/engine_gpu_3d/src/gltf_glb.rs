@@ -11,6 +11,7 @@ use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{MeshData3d, Vertex3d};
+use crate::morph::{MAX_MORPH_TARGETS_3D, MorphMesh3d, MorphTarget3d};
 use crate::renderer3d::{AlphaMode3d, Material3d};
 use crate::skinning::{
     AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
@@ -158,6 +159,24 @@ pub struct GlbPrimitive3d {
     pub textures: GlbMaterialTextures3d,
     /// Whether the glTF 2.0 material sets `doubleSided: true` (mirrored on `material.double_sided`).
     pub double_sided: bool,
+    /// Optional parsed glTF 2.0 morph targets (`primitive.targets`, capped at [`MAX_MORPH_TARGETS_3D`]).
+    pub morph_targets: Vec<MorphTarget3d>,
+    /// Optional default glTF 2.0 morph weights (`mesh.weights`).
+    pub morph_weights: Vec<f32>,
+}
+
+impl GlbPrimitive3d {
+    /// Builds a [`MorphMesh3d`] from this primitive's base mesh, morph targets, and default weights.
+    #[must_use]
+    pub fn to_morph_mesh(&self) -> MorphMesh3d {
+        let mut weights = self.morph_weights.clone();
+        weights.resize(self.morph_targets.len(), 0.0);
+        MorphMesh3d {
+            base_mesh: self.mesh.clone(),
+            targets: self.morph_targets.clone(),
+            default_weights: weights,
+        }
+    }
 }
 
 /// One parsed scene-graph node from the glTF 2.0 `nodes` array.
@@ -520,11 +539,21 @@ struct GltfPbrMr {
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfMeshExtras {
+    #[serde(default, rename = "targetNames", skip_serializing_if = "Vec::is_empty")]
+    target_names: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct GltfMesh {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     primitives: Vec<GltfPrimitive>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weights: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extras: Option<GltfMeshExtras>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -536,6 +565,8 @@ struct GltfPrimitive {
     material: Option<u32>,
     #[serde(default)]
     mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<std::collections::BTreeMap<String, u32>>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -1417,6 +1448,84 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 )
             };
 
+            // Parse optional glTF 2.0 morph targets (POSITION / NORMAL / TANGENT deltas).
+            if u32::try_from(prim.targets.len()).unwrap_or(u32::MAX) > MAX_MORPH_TARGETS_3D {
+                return Err(GlbError::TooLarge {
+                    context: "morph_targets",
+                    actual: u64::try_from(prim.targets.len()).unwrap_or(u64::MAX),
+                    limit: u64::from(MAX_MORPH_TARGETS_3D),
+                });
+            }
+            let target_names = mesh
+                .extras
+                .as_ref()
+                .map(|ex| ex.target_names.as_slice())
+                .unwrap_or(&[]);
+            let mut morph_targets = Vec::with_capacity(prim.targets.len());
+            for (t_i, target_map) in prim.targets.iter().enumerate() {
+                let target_name = target_names
+                    .get(t_i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("target_{t_i}"));
+                let position_deltas = if let Some(&acc_idx) = target_map.get("POSITION") {
+                    let s = resolve_accessor(&root, bin_bytes, acc_idx, "VEC3")?;
+                    let deltas = read_vec_f32::<3>(&s)?;
+                    if deltas.len() != vcount {
+                        return Err(GlbError::InvalidJson {
+                            detail: format!(
+                                "morph target {t_i} POSITION delta count {} != vertex count {vcount}",
+                                deltas.len()
+                            ),
+                        });
+                    }
+                    deltas
+                } else {
+                    Vec::new()
+                };
+                let normal_deltas = if let Some(&acc_idx) = target_map.get("NORMAL") {
+                    let s = resolve_accessor(&root, bin_bytes, acc_idx, "VEC3")?;
+                    let deltas = read_vec_f32::<3>(&s)?;
+                    if deltas.len() != vcount {
+                        return Err(GlbError::InvalidJson {
+                            detail: format!(
+                                "morph target {t_i} NORMAL delta count {} != vertex count {vcount}",
+                                deltas.len()
+                            ),
+                        });
+                    }
+                    deltas
+                } else {
+                    Vec::new()
+                };
+                let tangent_deltas = if let Some(&acc_idx) = target_map.get("TANGENT") {
+                    let s = resolve_accessor(&root, bin_bytes, acc_idx, "VEC3")?;
+                    let deltas = read_vec_f32::<3>(&s)?;
+                    if deltas.len() != vcount {
+                        return Err(GlbError::InvalidJson {
+                            detail: format!(
+                                "morph target {t_i} TANGENT delta count {} != vertex count {vcount}",
+                                deltas.len()
+                            ),
+                        });
+                    }
+                    deltas
+                } else {
+                    Vec::new()
+                };
+                morph_targets.push(MorphTarget3d {
+                    name: target_name,
+                    position_deltas,
+                    normal_deltas,
+                    tangent_deltas,
+                });
+            }
+            let mut morph_weights = mesh.weights.clone();
+            if !morph_targets.is_empty() {
+                morph_weights.resize(morph_targets.len(), 0.0);
+            } else {
+                morph_weights.clear();
+            }
+
             primitives.push(GlbPrimitive3d {
                 name: format!("{base_name}_{prim_i}"),
                 mesh_index: u32::try_from(mesh_i).unwrap_or(0),
@@ -1424,6 +1533,8 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 material,
                 textures,
                 double_sided,
+                morph_targets,
+                morph_weights,
             });
         }
     }
@@ -1662,6 +1773,44 @@ pub fn encode_glb(
 pub fn encode_glb_with_textures(
     name: &str,
     mesh: &MeshData3d,
+    material: &Material3d,
+    pbr_textures: Option<&PbrTextureSet>,
+    skeleton: Option<&Skeleton3d>,
+    clip: Option<&AnimationClip3d>,
+) -> Vec<u8> {
+    encode_glb_internal(name, mesh, &[], &[], material, pbr_textures, skeleton, clip)
+}
+
+/// Encodes a [`MorphMesh3d`] (base mesh + morph targets + default weights + `extras.targetNames`),
+/// PBR material, optional embedded PNG [`PbrTextureSet`], optional skeleton, and optional animation
+/// clip into a spec-compliant glTF 2.0 `.glb`.
+#[must_use]
+pub fn encode_glb_with_morph_targets(
+    name: &str,
+    morph_mesh: &MorphMesh3d,
+    material: &Material3d,
+    pbr_textures: Option<&PbrTextureSet>,
+    skeleton: Option<&Skeleton3d>,
+    clip: Option<&AnimationClip3d>,
+) -> Vec<u8> {
+    encode_glb_internal(
+        name,
+        &morph_mesh.base_mesh,
+        &morph_mesh.targets,
+        &morph_mesh.default_weights,
+        material,
+        pbr_textures,
+        skeleton,
+        clip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_glb_internal(
+    name: &str,
+    mesh: &MeshData3d,
+    morph_targets: &[MorphTarget3d],
+    morph_weights: &[f32],
     material: &Material3d,
     pbr_textures: Option<&PbrTextureSet>,
     skeleton: Option<&Skeleton3d>,
@@ -1985,6 +2134,82 @@ pub fn encode_glb_with_textures(
     });
     scene_root_nodes.push(mesh_node_id);
 
+    let max_targets = usize::try_from(MAX_MORPH_TARGETS_3D).unwrap_or(64);
+    let active_targets = &morph_targets[..morph_targets.len().min(max_targets)];
+    let mut encoded_targets = Vec::with_capacity(active_targets.len());
+    let mut encoded_target_names = Vec::with_capacity(active_targets.len());
+    for target in active_targets {
+        let mut tmap = std::collections::BTreeMap::new();
+        if target.position_deltas.len() == mesh.vertices.len() && !target.position_deltas.is_empty()
+        {
+            let bytes: Vec<u8> = target
+                .position_deltas
+                .iter()
+                .flat_map(|d| bytemuck::bytes_of(d).iter().copied())
+                .collect();
+            let acc = push_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &bytes,
+                COMP_FLOAT,
+                vcount,
+                "VEC3",
+            );
+            tmap.insert("POSITION".to_owned(), acc);
+        }
+        if target.normal_deltas.len() == mesh.vertices.len() && !target.normal_deltas.is_empty() {
+            let bytes: Vec<u8> = target
+                .normal_deltas
+                .iter()
+                .flat_map(|d| bytemuck::bytes_of(d).iter().copied())
+                .collect();
+            let acc = push_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &bytes,
+                COMP_FLOAT,
+                vcount,
+                "VEC3",
+            );
+            tmap.insert("NORMAL".to_owned(), acc);
+        }
+        if target.tangent_deltas.len() == mesh.vertices.len() && !target.tangent_deltas.is_empty() {
+            let bytes: Vec<u8> = target
+                .tangent_deltas
+                .iter()
+                .flat_map(|d| bytemuck::bytes_of(d).iter().copied())
+                .collect();
+            let acc = push_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &bytes,
+                COMP_FLOAT,
+                vcount,
+                "VEC3",
+            );
+            tmap.insert("TANGENT".to_owned(), acc);
+        }
+        encoded_targets.push(tmap);
+        encoded_target_names.push(target.name.clone());
+    }
+    let encoded_weights = if active_targets.is_empty() {
+        Vec::new()
+    } else {
+        (0..active_targets.len())
+            .map(|i| morph_weights.get(i).copied().unwrap_or(0.0))
+            .collect()
+    };
+    let mesh_extras = if encoded_target_names.is_empty() {
+        None
+    } else {
+        Some(GltfMeshExtras {
+            target_names: encoded_target_names,
+        })
+    };
+
     let root = GltfRoot {
         asset: GltfAssetMeta {
             version: "2.0".to_owned(),
@@ -2036,7 +2261,10 @@ pub fn encode_glb_with_textures(
                 indices: Some(idx_acc),
                 material: Some(0),
                 mode: Some(4),
+                targets: encoded_targets,
             }],
+            weights: encoded_weights,
+            extras: mesh_extras,
         }],
         nodes,
         skins,
@@ -2243,7 +2471,10 @@ pub fn encode_glb_scene(
                 indices: Some(idx_acc),
                 material: Some(u32::try_from(m_i).unwrap_or(0)),
                 mode: Some(4),
+                targets: Vec::new(),
             }],
+            weights: Vec::new(),
+            extras: None,
         });
     }
 
@@ -2556,5 +2787,52 @@ mod tests {
             cyclic.resolve_scene_instances(),
             Err(GlbError::InvalidJson { .. })
         ));
+    }
+
+    #[test]
+    fn glb_roundtrip_preserves_morph_targets_names_and_default_weights() {
+        let base = crate::geometry::generate_box([0.5, 0.5, 0.5]);
+        let mut tall = base.clone();
+        for v in &mut tall.vertices {
+            if v.position[1] > 0.0 {
+                v.position[1] += 0.9;
+                v.normal = Vec3::new(v.normal[0] * 0.8, v.normal[1] + 0.4, v.normal[2] * 0.8)
+                    .normalize()
+                    .to_array();
+            }
+        }
+        let mut wide = base.clone();
+        for v in &mut wide.vertices {
+            v.position[0] *= 1.6;
+        }
+        let t_tall = MorphTarget3d::from_mesh_delta("stretch_tall", &base, &tall).unwrap();
+        let t_wide = MorphTarget3d::from_positions(
+            "flare_wide",
+            wide.vertices
+                .iter()
+                .zip(base.vertices.iter())
+                .map(|(w, b)| [w.position[0] - b.position[0], 0.0, 0.0])
+                .collect(),
+        );
+        let morph = MorphMesh3d {
+            base_mesh: base,
+            targets: vec![t_tall.clone(), t_wide.clone()],
+            default_weights: vec![0.35, 0.65],
+        };
+        let mat = Material3d::pbr([0.85, 0.35, 0.25], 0.15, 0.42);
+        let glb = encode_glb_with_morph_targets("morph_cube", &morph, &mat, None, None, None);
+        let parsed = parse_glb(&glb).expect("morph GLB must parse cleanly");
+        assert_eq!(parsed.primitives.len(), 1);
+        let prim = &parsed.primitives[0];
+        assert_eq!(prim.morph_targets.len(), 2);
+        assert_eq!(prim.morph_targets[0], t_tall);
+        assert_eq!(prim.morph_targets[1], t_wide);
+        assert_eq!(prim.morph_weights, vec![0.35, 0.65]);
+
+        let rebuilt = prim.to_morph_mesh();
+        assert_eq!(
+            rebuilt.state_digest_u64(&[0.35, 0.65]),
+            morph.state_digest_u64(&[0.35, 0.65])
+        );
     }
 }

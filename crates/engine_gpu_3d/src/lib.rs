@@ -41,6 +41,7 @@ pub mod debug_lines;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
+pub mod morph;
 pub mod picking;
 pub mod renderer3d;
 pub mod skinning;
@@ -71,13 +72,16 @@ pub use gltf_glb::{
     GlbAsset3d, GlbError, GlbImageRgba8, GlbMaterialTextures3d, GlbNode3d, GlbPrimitive3d,
     GlbSceneInstance3d, GlbSceneMeshInput, GlbSceneNodeInput, MAX_GLB_BYTES, MAX_GLB_IMAGE_BYTES,
     MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES, MAX_GLB_NODES,
-    MAX_GLB_SCENE_DEPTH, MAX_GLB_VERTICES, encode_glb, encode_glb_scene, encode_glb_with_textures,
-    parse_glb,
+    MAX_GLB_SCENE_DEPTH, MAX_GLB_VERTICES, encode_glb, encode_glb_scene,
+    encode_glb_with_morph_targets, encode_glb_with_textures, parse_glb,
 };
 pub use ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
     ShIrradianceL2, decode_hdr_reinhard_f32, encode_hdr_reinhard_u8, oct_decode_dir,
     oct_encode_dir,
+};
+pub use morph::{
+    MAX_MORPH_TARGETS_3D, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
 };
 pub use picking::{
     ANALYTIC_TRIANGLE_INDEX, Aabb3d, MeshCollider3d, PickTarget3d, Ray3d, RayHit3d, ScenePickHit3d,

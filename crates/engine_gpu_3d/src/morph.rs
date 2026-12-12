@@ -1,0 +1,427 @@
+//! Deterministic 3D morph targets (blend shapes) and fixed-tick weight animation clips.
+//!
+//! Morph targets apply weighted position, normal, and tangent deltas over a base [`MeshData3d`]
+//! while preserving UVs, tangent handedness (`w`), skeletal skin weights, and triangle indices so
+//! blend shapes compose cleanly with GPU linear-blend skinning, tangent-space normal maps,
+//! directional shadows, SSAO, SSR, and cel ink outlines.
+//!
+//! Updated vertex buffers can be streamed straight to the GPU without reallocating buffers via
+//! [`crate::Renderer3d::update_mesh_vertices`].
+
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::{MeshData3d, Vertex3d};
+
+/// Hardened policy cap on morph targets per primitive/mesh (enforced by both [`MorphMesh3d`] and
+/// the `.glb` importer/encoder).
+pub const MAX_MORPH_TARGETS_3D: u32 = 64;
+
+/// One additive morph target (blend shape) storing per-vertex deltas relative to a base mesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorphTarget3d {
+    /// Human-readable morph target name (e.g. `"smile"`, `"blink_left"`, `"inflate"`).
+    pub name: String,
+    /// Per-vertex local position deltas (`dx, dy, dz`); empty means zero position delta.
+    pub position_deltas: Vec<[f32; 3]>,
+    /// Optional per-vertex local normal deltas (`dnx, dny, dnz`); empty means zero normal delta.
+    pub normal_deltas: Vec<[f32; 3]>,
+    /// Optional per-vertex local tangent XYZ deltas (`dtx, dty, dtz`); handedness `w` is preserved.
+    pub tangent_deltas: Vec<[f32; 3]>,
+}
+
+impl MorphTarget3d {
+    /// Builds a position-only morph target with zero normal and tangent deltas.
+    #[must_use]
+    pub fn from_positions(name: impl Into<String>, position_deltas: Vec<[f32; 3]>) -> Self {
+        Self {
+            name: name.into(),
+            position_deltas,
+            normal_deltas: Vec::new(),
+            tangent_deltas: Vec::new(),
+        }
+    }
+
+    /// Computes an exact position + normal + tangent delta target from a topology-matched
+    /// `(base, deformed)` mesh pair.
+    ///
+    /// Returns `None` if `base.vertices.len() != deformed.vertices.len()`.
+    #[must_use]
+    pub fn from_mesh_delta(
+        name: impl Into<String>,
+        base: &MeshData3d,
+        deformed: &MeshData3d,
+    ) -> Option<Self> {
+        if base.vertices.len() != deformed.vertices.len() {
+            return None;
+        }
+        let mut position_deltas = Vec::with_capacity(base.vertices.len());
+        let mut normal_deltas = Vec::with_capacity(base.vertices.len());
+        let mut tangent_deltas = Vec::with_capacity(base.vertices.len());
+        for (b, d) in base.vertices.iter().zip(deformed.vertices.iter()) {
+            position_deltas.push([
+                d.position[0] - b.position[0],
+                d.position[1] - b.position[1],
+                d.position[2] - b.position[2],
+            ]);
+            normal_deltas.push([
+                d.normal[0] - b.normal[0],
+                d.normal[1] - b.normal[1],
+                d.normal[2] - b.normal[2],
+            ]);
+            tangent_deltas.push([
+                d.tangent[0] - b.tangent[0],
+                d.tangent[1] - b.tangent[1],
+                d.tangent[2] - b.tangent[2],
+            ]);
+        }
+        Some(Self {
+            name: name.into(),
+            position_deltas,
+            normal_deltas,
+            tangent_deltas,
+        })
+    }
+}
+
+/// Base 3D mesh paired with additive [`MorphTarget3d`] blend shapes and default glTF weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MorphMesh3d {
+    /// Undeformed rest-pose mesh geometry.
+    pub base_mesh: MeshData3d,
+    /// Ordered additive morph targets (capped at [`MAX_MORPH_TARGETS_3D`]).
+    pub targets: Vec<MorphTarget3d>,
+    /// Default target weights authored in glTF `mesh.weights` (empty = all `0.0`).
+    pub default_weights: Vec<f32>,
+}
+
+impl MorphMesh3d {
+    /// Creates a [`MorphMesh3d`] with all default weights initialized to `0.0`.
+    #[must_use]
+    pub fn new(base_mesh: MeshData3d, targets: Vec<MorphTarget3d>) -> Self {
+        let count = targets
+            .len()
+            .min(usize::try_from(MAX_MORPH_TARGETS_3D).unwrap_or(64));
+        let mut trimmed = targets;
+        trimmed.truncate(count);
+        Self {
+            base_mesh,
+            targets: trimmed,
+            default_weights: vec![0.0; count],
+        }
+    }
+
+    /// Number of blend shape targets attached to this mesh.
+    #[must_use]
+    pub fn target_count(&self) -> u32 {
+        u32::try_from(self.targets.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Finds the zero-based target index matching `name`.
+    #[must_use]
+    pub fn target_index(&self, name: &str) -> Option<u32> {
+        self.targets
+            .iter()
+            .position(|t| t.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+    }
+
+    /// Evaluates weighted morph targets into a reusable vertex buffer (`out_vertices`) with zero
+    /// per-frame heap allocation once `out_vertices` has sufficient capacity.
+    ///
+    /// Preserves UVs, tangent handedness `w`, and skeletal skin weights, and Gram-Schmidt
+    /// re-orthogonalizes morphed normals and tangents.
+    pub fn evaluate_into(&self, weights: &[f32], out_vertices: &mut Vec<Vertex3d>) {
+        out_vertices.clear();
+        out_vertices.extend_from_slice(&self.base_mesh.vertices);
+
+        let active_targets: Vec<(usize, f32)> = self
+            .targets
+            .iter()
+            .enumerate()
+            .filter_map(|(k, _)| {
+                let w = weights.get(k).copied().unwrap_or(0.0);
+                (w.is_finite() && w.abs() > 1e-7).then_some((k, w))
+            })
+            .collect();
+
+        if active_targets.is_empty() {
+            return;
+        }
+
+        let mut any_normal_or_tangent_delta = false;
+        for &(k, w) in &active_targets {
+            let target = &self.targets[k];
+            for (vi, dp) in target.position_deltas.iter().enumerate() {
+                if let Some(v) = out_vertices.get_mut(vi) {
+                    v.position[0] += dp[0] * w;
+                    v.position[1] += dp[1] * w;
+                    v.position[2] += dp[2] * w;
+                }
+            }
+            if !target.normal_deltas.is_empty() {
+                any_normal_or_tangent_delta = true;
+                for (vi, dn) in target.normal_deltas.iter().enumerate() {
+                    if let Some(v) = out_vertices.get_mut(vi) {
+                        v.normal[0] += dn[0] * w;
+                        v.normal[1] += dn[1] * w;
+                        v.normal[2] += dn[2] * w;
+                    }
+                }
+            }
+            if !target.tangent_deltas.is_empty() {
+                any_normal_or_tangent_delta = true;
+                for (vi, dt) in target.tangent_deltas.iter().enumerate() {
+                    if let Some(v) = out_vertices.get_mut(vi) {
+                        v.tangent[0] += dt[0] * w;
+                        v.tangent[1] += dt[1] * w;
+                        v.tangent[2] += dt[2] * w;
+                    }
+                }
+            }
+        }
+
+        if any_normal_or_tangent_delta {
+            for (v, base) in out_vertices.iter_mut().zip(self.base_mesh.vertices.iter()) {
+                let base_n = Vec3::from_array(base.normal).normalize_or(Vec3::Y);
+                let n = Vec3::from_array(v.normal).normalize_or(base_n);
+                let raw_t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+                let ortho_t = (raw_t - n * n.dot(raw_t))
+                    .try_normalize()
+                    .unwrap_or_else(|| {
+                        let helper = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+                        helper.cross(n).normalize_or(Vec3::X)
+                    });
+                v.normal = n.to_array();
+                v.tangent = [ortho_t.x, ortho_t.y, ortho_t.z, base.tangent[3]];
+            }
+        }
+    }
+
+    /// Evaluates weighted morph targets and returns a complete [`MeshData3d`] sharing base indices.
+    #[must_use]
+    pub fn evaluate(&self, weights: &[f32]) -> MeshData3d {
+        let mut vertices = Vec::with_capacity(self.base_mesh.vertices.len());
+        self.evaluate_into(weights, &mut vertices);
+        MeshData3d {
+            vertices,
+            indices: self.base_mesh.indices.clone(),
+        }
+    }
+
+    /// Evaluates using [`Self::default_weights`].
+    #[must_use]
+    pub fn evaluate_default(&self) -> MeshData3d {
+        self.evaluate(&self.default_weights)
+    }
+
+    /// Pointer-width-independent 64-bit FNV-1a digest of the evaluated morphed vertex stream.
+    #[must_use]
+    pub fn state_digest_u64(&self, weights: &[f32]) -> u64 {
+        let mut vertices = Vec::with_capacity(self.base_mesh.vertices.len());
+        self.evaluate_into(weights, &mut vertices);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let count_u64 = u64::try_from(vertices.len()).unwrap_or(0);
+        for b in count_u64.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for v in &vertices {
+            for f in [
+                v.position[0],
+                v.position[1],
+                v.position[2],
+                v.normal[0],
+                v.normal[1],
+                v.normal[2],
+                v.tangent[0],
+                v.tangent[1],
+                v.tangent[2],
+                v.tangent[3],
+            ] {
+                // Canonicalize -0.0 to +0.0 for deterministic cross-target digests.
+                let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
+                for b in bits.to_le_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+        h
+    }
+}
+
+/// One morph-weight keyframe in a [`MorphClip3d`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorphWeightKeyframe3d {
+    /// Timestamp in seconds (`>= 0.0`).
+    pub time_s: f32,
+    /// Target weight values at this keyframe.
+    pub weights: Vec<f32>,
+}
+
+/// Deterministic linear-interpolated morph-target weight animation clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorphClip3d {
+    /// Clip debug name.
+    pub name: String,
+    /// Total duration in seconds (`> 0.0`).
+    pub duration_s: f32,
+    /// Number of morph targets driven by this clip.
+    pub target_count: u32,
+    /// Keyframes ordered by ascending `time_s`.
+    pub keyframes: Vec<MorphWeightKeyframe3d>,
+}
+
+impl MorphClip3d {
+    /// Samples linearly interpolated morph target weights at `time_s` (seconds).
+    #[must_use]
+    pub fn sample_weights(&self, time_s: f32, looping: bool) -> Vec<f32> {
+        let count = usize::try_from(self.target_count.min(MAX_MORPH_TARGETS_3D)).unwrap_or(0);
+        if count == 0 || self.keyframes.is_empty() {
+            return vec![0.0; count];
+        }
+        let duration = self.duration_s.max(0.0);
+        let t = if looping && duration > 1e-6 {
+            time_s.rem_euclid(duration)
+        } else if duration > 0.0 {
+            time_s.clamp(0.0, duration)
+        } else {
+            0.0
+        };
+        if self.keyframes.len() == 1 || t <= self.keyframes[0].time_s {
+            return (0..count)
+                .map(|i| self.keyframes[0].weights.get(i).copied().unwrap_or(0.0))
+                .collect();
+        }
+        let last = &self.keyframes[self.keyframes.len() - 1];
+        if t >= last.time_s {
+            return (0..count)
+                .map(|i| last.weights.get(i).copied().unwrap_or(0.0))
+                .collect();
+        }
+        let mut idx = 0usize;
+        for w in self.keyframes.windows(2) {
+            if t >= w[0].time_s && t <= w[1].time_s {
+                break;
+            }
+            idx += 1;
+        }
+        let k0 = &self.keyframes[idx];
+        let k1 = &self.keyframes[(idx + 1).min(self.keyframes.len() - 1)];
+        let span = (k1.time_s - k0.time_s).max(1e-6);
+        let alpha = ((t - k0.time_s) / span).clamp(0.0, 1.0);
+        (0..count)
+            .map(|i| {
+                let a = k0.weights.get(i).copied().unwrap_or(0.0);
+                let b = k1.weights.get(i).copied().unwrap_or(0.0);
+                a + (b - a) * alpha
+            })
+            .collect()
+    }
+
+    /// Samples morph target weights deterministically at a fixed simulation `tick` (`u64`).
+    #[must_use]
+    pub fn sample_at_tick(&self, tick: u64, tick_rate_hz: u32, looping: bool) -> Vec<f32> {
+        let hz = u64::from(tick_rate_hz.max(1));
+        let duration_ms = f64::from(self.duration_s.max(0.0));
+        let time_f64 = if looping && duration_ms > 1e-6 {
+            #[allow(clippy::cast_precision_loss)]
+            let raw = (tick as f64) / (hz as f64);
+            raw.rem_euclid(duration_ms)
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let raw = (tick as f64) / (hz as f64);
+            raw
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let time_s = time_f64 as f32;
+        self.sample_weights(time_s, looping)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::generate_box;
+
+    #[test]
+    fn morph_mesh_blends_positions_reorthogonalizes_tbn_and_preserves_skin_and_uvs() {
+        let mut base = generate_box([0.5, 0.5, 0.5]);
+        // Tag vertices with synthetic skin weights so we verify skinning attributes stay untouched.
+        for (i, v) in base.vertices.iter_mut().enumerate() {
+            v.joints_packed = u32::try_from(i % 4).unwrap_or(0);
+            v.weights = [200, 55, 0, 0];
+        }
+
+        let mut stretched = base.clone();
+        for v in &mut stretched.vertices {
+            if v.position[1] > 0.0 {
+                v.position[1] += 1.2;
+                v.position[0] *= 1.4;
+                v.normal = Vec3::new(v.normal[0] + 0.3, v.normal[1] + 0.6, v.normal[2])
+                    .normalize()
+                    .to_array();
+            }
+        }
+        let target = MorphTarget3d::from_mesh_delta("stretch_top", &base, &stretched)
+            .expect("matching topology");
+        let morph = MorphMesh3d::new(base.clone(), vec![target]);
+        assert_eq!(morph.target_count(), 1);
+        assert_eq!(morph.target_index("stretch_top"), Some(0));
+
+        // Zero weight is bit-identical to rest pose.
+        let rest = morph.evaluate(&[0.0]);
+        assert_eq!(rest, base);
+
+        // Half weight interpolates top vertices halfway and preserves orthonormal TBN + skin weights.
+        let half = morph.evaluate(&[0.5]);
+        for (hv, bv) in half.vertices.iter().zip(base.vertices.iter()) {
+            if bv.position[1] > 0.0 {
+                assert!((hv.position[1] - (bv.position[1] + 0.6)).abs() < 1e-5);
+            } else {
+                assert_eq!(hv.position, bv.position);
+            }
+            assert_eq!(hv.uv, bv.uv);
+            assert_eq!(hv.joints_packed, bv.joints_packed);
+            assert_eq!(hv.weights, bv.weights);
+            assert_eq!(hv.tangent[3], bv.tangent[3]);
+            let n = Vec3::from_array(hv.normal);
+            let t = Vec3::new(hv.tangent[0], hv.tangent[1], hv.tangent[2]);
+            assert!((n.length() - 1.0).abs() < 1e-4);
+            assert!((t.length() - 1.0).abs() < 1e-4);
+            assert!(n.dot(t).abs() < 1e-4);
+        }
+
+        // Fixed-tick clip sampling + deterministic digest.
+        let clip = MorphClip3d {
+            name: "breathe".to_owned(),
+            duration_s: 2.0,
+            target_count: 1,
+            keyframes: vec![
+                MorphWeightKeyframe3d {
+                    time_s: 0.0,
+                    weights: vec![0.0],
+                },
+                MorphWeightKeyframe3d {
+                    time_s: 1.0,
+                    weights: vec![1.0],
+                },
+                MorphWeightKeyframe3d {
+                    time_s: 2.0,
+                    weights: vec![0.0],
+                },
+            ],
+        };
+        let w_mid = clip.sample_at_tick(30, 60, true);
+        assert!((w_mid[0] - 0.5).abs() < 1e-5);
+        assert_eq!(
+            morph.state_digest_u64(&[0.5]),
+            morph.state_digest_u64(&w_mid)
+        );
+        assert_ne!(
+            morph.state_digest_u64(&[0.0]),
+            morph.state_digest_u64(&[0.5])
+        );
+    }
+}

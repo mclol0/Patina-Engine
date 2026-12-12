@@ -26,10 +26,11 @@ use engine_gpu_3d::{
     CullObjectGpu3d, CullObjectTable3d, DebugLines3d, DebugView3d, DirectionalLight3d, DrawItem3d,
     Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput, IndirectBatch3d,
     InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshCollider3d, MeshData3d,
-    MeshHandle3d, MeshInstance3d, PickTarget3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d,
-    Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
-    SkinPalette3d, SpotLight3d, TonemapMode, TwoBoneIk3d, Vertex3d, assign_clusters_cpu,
-    cull_objects_cpu, encode_glb_scene, encode_glb_with_textures, generate_articulated_pillar,
+    MeshHandle3d, MeshInstance3d, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
+    PickTarget3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig,
+    Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d, SkinPalette3d, SpotLight3d,
+    TonemapMode, TwoBoneIk3d, Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
+    encode_glb_with_morph_targets, encode_glb_with_textures, generate_articulated_pillar,
     generate_box, generate_brushed_stone_textures, generate_ground_plane,
     generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
     pick_scene_3d, pick_scene_all_3d, solve_two_bone_ik, world_bounding_sphere_from_model,
@@ -2400,6 +2401,242 @@ fn picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invari
         "[gpu_3d_proof] picking_ok: backend={:?} targets=3 gizmo_yellow_px={yellow_near_hit} hit_dist={:.3} 100km_exact=true",
         gpu.capabilities().backend,
         hit0.distance,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss() {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live morph targets 3D proof (set ENGINE_GPU_TESTS=1 to run)");
+        return;
+    }
+
+    // 1. Author a base box + 2 morph targets ("tower_stretch" + "crown_flare") and round-trip via .glb!
+    let base = generate_box([0.55, 0.55, 0.55]);
+    let mut tall = base.clone();
+    for v in &mut tall.vertices {
+        if v.position[1] > 0.0 {
+            v.position[1] += 1.65;
+            v.position[0] *= 1.45;
+            v.position[2] *= 1.45;
+            let n = glam::Vec3::new(v.normal[0] + 0.35, v.normal[1] + 0.45, v.normal[2] + 0.25)
+                .normalize();
+            v.normal = n.to_array();
+        }
+    }
+    let mut flare = base.clone();
+    for v in &mut flare.vertices {
+        if v.position[1] > 0.0 {
+            v.position[0] *= 1.8;
+        }
+    }
+    let t_tall = MorphTarget3d::from_mesh_delta("tower_stretch", &base, &tall).unwrap();
+    let t_flare = MorphTarget3d::from_mesh_delta("crown_flare", &base, &flare).unwrap();
+    let authored = MorphMesh3d {
+        base_mesh: base,
+        targets: vec![t_tall, t_flare],
+        default_weights: vec![0.0, 0.0],
+    };
+    let mat = Material3d::pbr([0.92, 0.32, 0.18], 0.1, 0.38);
+    let glb = encode_glb_with_morph_targets("morph_tower", &authored, &mat, None, None, None);
+    let parsed = parse_glb(&glb).expect("morph GLB parse failed");
+    assert_eq!(parsed.primitives.len(), 1);
+    let morph = parsed.primitives[0].to_morph_mesh();
+    assert_eq!(morph.target_count(), 2);
+    assert_eq!(morph.target_index("tower_stretch"), Some(0));
+    assert_eq!(morph.target_index("crown_flare"), Some(1));
+
+    let clip = MorphClip3d {
+        name: "grow".to_owned(),
+        duration_s: 1.0,
+        target_count: 2,
+        keyframes: vec![
+            MorphWeightKeyframe3d {
+                time_s: 0.0,
+                weights: vec![0.0, 0.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 1.0,
+                weights: vec![1.0, 0.5],
+            },
+        ],
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 256,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let floor_data = generate_ground_plane(10.0, 10.0);
+    let floor = renderer
+        .upload_mesh(&mut gpu, "morph_floor", &floor_data)
+        .unwrap();
+    let mesh_h = renderer
+        .upload_mesh(&mut gpu, "morph_tower", &morph.base_mesh)
+        .unwrap();
+
+    let build_scene = |debug_view: DebugView3d| -> Scene3d {
+        Scene3d {
+            camera: Camera3d {
+                position_world: [0.0, 2.3, 6.2],
+                target_world: [0.0, 1.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 44.0_f32.to_radians(),
+                near: 0.2,
+                far: 50.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.75, 0.55, 0.35],
+                color: [1.0, 0.98, 0.92],
+                intensity: 2.6,
+                shadow_extent: 8.0,
+                shadow_far_extent: 22.0,
+                csm_split_distance: 10.0,
+                csm_max_distance: 36.0,
+                stabilize_texels: false,
+                ..DirectionalLight3d::default()
+            },
+            debug_view,
+            items: vec![
+                DrawItem3d {
+                    mesh: floor,
+                    position_world: [0.0, 0.0, 0.0],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.75, 0.76, 0.78], 0.0, 0.85),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: mesh_h,
+                    position_world: [0.0, 0.55, 0.0],
+                    rotation_y_radians: 0.25,
+                    scale: [1.0, 1.0, 1.0],
+                    material: mat,
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 2. Render rest-pose Lit + ShadowFactor + WorldNormal.
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(DebugView3d::Lit), None)
+        .unwrap();
+    let rest_lit = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(DebugView3d::ShadowFactor), None)
+        .unwrap();
+    let rest_shadow = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(DebugView3d::WorldNormal), None)
+        .unwrap();
+    let rest_normal = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 3. Evaluate morph targets at fixed tick 60/60 (weights = [1.0, 0.5]) and stream live in-place!
+    let weights_full = clip.sample_at_tick(60, 60, false);
+    let mut scratch_verts = Vec::with_capacity(morph.base_mesh.vertices.len());
+    morph.evaluate_into(&weights_full, &mut scratch_verts);
+    renderer
+        .update_mesh_vertices(&mut gpu, mesh_h, &scratch_verts)
+        .expect("in-place morph vertex update must succeed");
+
+    // Wrong vertex count returns structured error cleanly without panicking.
+    assert!(
+        renderer
+            .update_mesh_vertices(&mut gpu, mesh_h, &scratch_verts[..1])
+            .is_err()
+    );
+
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(DebugView3d::Lit), None)
+        .unwrap();
+    let morphed_lit = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(DebugView3d::ShadowFactor), None)
+        .unwrap();
+    let morphed_shadow = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(DebugView3d::WorldNormal), None)
+        .unwrap();
+    let morphed_normal = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let count_diff = |a: &[u8], b: &[u8], thresh: u8| -> usize {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0.iter())
+            .filter(|(p, q)| {
+                p[0].abs_diff(q[0]) > thresh
+                    || p[1].abs_diff(q[1]) > thresh
+                    || p[2].abs_diff(q[2]) > thresh
+            })
+            .count()
+    };
+    let lit_diff = count_diff(&rest_lit, &morphed_lit, 24);
+    let shadow_diff = count_diff(&rest_shadow, &morphed_shadow, 24);
+    let normal_diff = count_diff(&rest_normal, &morphed_normal, 18);
+    assert!(
+        lit_diff > 1500,
+        "morphed mesh must visibly deform > 1500 Lit pixels, got {lit_diff}"
+    );
+    assert!(
+        shadow_diff > 400,
+        "morphed mesh must visibly elongate > 400 cast shadow pixels, got {shadow_diff}"
+    );
+    assert!(
+        normal_diff > 1500,
+        "morphed mesh must visibly change > 1500 WorldNormal pixels, got {normal_diff}"
+    );
+
+    // 4. Device-loss recovery must preserve the streamed morphed vertex buffer bit-identically!
+    gpu.recreate_device_blocking()
+        .expect("recreate_device_blocking after morph update failed");
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(DebugView3d::Lit), None)
+        .unwrap();
+    let recovered_lit = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_rec_diff = morphed_lit
+        .iter()
+        .zip(recovered_lit.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_rec_diff, 0,
+        "morphed vertex buffer must survive device loss bit-identically, got max_diff={max_rec_diff}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] morph_targets_ok: backend={:?} lit_diff={lit_diff} shadow_diff={shadow_diff} normal_diff={normal_diff} recovery_exact=true",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();

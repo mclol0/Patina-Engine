@@ -2241,6 +2241,7 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
 struct UploadedMesh3d {
     vertex_buf: BufferHandle,
     index_buf: BufferHandle,
+    vertex_count: u32,
     index_count: u32,
     local_bound_center: [f32; 3],
     local_bound_radius: f32,
@@ -4632,7 +4633,7 @@ impl Renderer3d {
         }
         let vertex_buf = gpu.create_buffer_init(
             format!("{label}_vb"),
-            BufferUsage::VERTEX,
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
             bytemuck::cast_slice(&mesh.vertices),
         )?;
         let index_buf = gpu.create_buffer_init(
@@ -4640,6 +4641,10 @@ impl Renderer3d {
             BufferUsage::INDEX,
             bytemuck::cast_slice(&mesh.indices),
         )?;
+        let vertex_count =
+            u32::try_from(mesh.vertices.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "upload_mesh::vertex_count",
+            })?;
         let index_count =
             u32::try_from(mesh.indices.len()).map_err(|_| GpuError::ArithmeticOverflow {
                 context: "upload_mesh::index_count",
@@ -4651,11 +4656,60 @@ impl Renderer3d {
         self.meshes.push(UploadedMesh3d {
             vertex_buf,
             index_buf,
+            vertex_count,
             index_count,
             local_bound_center,
             local_bound_radius,
         });
         Ok(MeshHandle3d(slot))
+    }
+
+    /// Streams updated vertex data (e.g. evaluated [`crate::MorphMesh3d`] blend-shape vertices)
+    /// into an existing uploaded mesh buffer in-place with zero buffer reallocation.
+    ///
+    /// Automatically recomputes the mesh's local bounding sphere so GPU/CPU frustum culling stays
+    /// exact as vertices deform, and updates the device-loss recovery shadow copy automatically.
+    pub fn update_mesh_vertices(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: MeshHandle3d,
+        vertices: &[Vertex3d],
+    ) -> Result<(), GpuError> {
+        let slot = usize::try_from(handle.0).unwrap_or(usize::MAX);
+        let mesh = self
+            .meshes
+            .get_mut(slot)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                field: "MeshHandle3d",
+                detail: format!("unknown MeshHandle3d({})", handle.0),
+            })?;
+        let incoming = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+        if incoming != mesh.vertex_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "vertices.len()",
+                detail: format!(
+                    "update_mesh_vertices expected {} vertices for MeshHandle3d({}), got {}",
+                    mesh.vertex_count, handle.0, incoming
+                ),
+            });
+        }
+        gpu.write_buffer(mesh.vertex_buf, 0, bytemuck::cast_slice(vertices))?;
+        // Recompute conservative local bounding sphere from updated positions.
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for v in vertices {
+            let p = Vec3::from_array(v.position);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let center = (min + max) * 0.5;
+        let mut radius_sq = 0.0_f32;
+        for v in vertices {
+            radius_sq = radius_sq.max(Vec3::from_array(v.position).distance_squared(center));
+        }
+        mesh.local_bound_center = center.to_array();
+        mesh.local_bound_radius = radius_sq.sqrt().max(0.05);
+        Ok(())
     }
 
     /// Uploads a 3-map PBR texture bundle (Albedo + Tangent-Space Normal + ORM) into the
