@@ -22,7 +22,7 @@ use std::{
     any::Any,
     path::{Path, PathBuf},
 };
-pub use tilemap::place as place_tilemap;
+pub use tilemap::{place as place_tilemap, tile_sources};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -393,8 +393,19 @@ pub fn validate_binding(
     root: &Path,
     selection: &engine_scene::sprite_source::SpriteSource,
 ) -> Result<(), String> {
+    binding_sources(root, selection).map(|_| ())
+}
+
+/// Check a sprite binding as [`validate_binding`] does, and return the project-relative files
+/// the import read (its source images and settings), so a caller can check again when they
+/// change.
+pub fn binding_sources(
+    root: &Path,
+    selection: &engine_scene::sprite_source::SpriteSource,
+) -> Result<Vec<String>, String> {
     selection.validate()?;
-    let preview = SpriteDocument::open(root, &selection.source)?.preview()?;
+    let doc = SpriteDocument::open(root, &selection.source)?;
+    let preview = doc.preview()?;
     if !preview
         .clips
         .iter()
@@ -405,7 +416,12 @@ pub fn validate_binding(
             selection.clip, selection.sheet, selection.source
         ));
     }
-    Ok(())
+    let mut files: Vec<String> = preview.sources.into_keys().collect();
+    files.push(selection.source.clone());
+    files.push(doc.metadata.clone());
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 pub fn place_sprite(

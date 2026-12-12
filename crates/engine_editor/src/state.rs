@@ -1068,6 +1068,9 @@ pub struct StudioState {
     parked_maps: BTreeMap<String, MapTabState>,
     pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
     pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
+    /// Cached import checks for the scene's imported sprites and tilemaps (Problems list).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) import_checks: crate::import_checks::ImportChecks,
     /// Recent projects & scenes shown on the Start Screen (`studio-workspace.md` §1).
     pub recent_projects: Vec<RecentProjectEntry>,
     /// Search filter on the Start Screen (`"Search templates and tutorials"`).
@@ -1172,6 +1175,8 @@ impl StudioState {
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
             prefab_drafts: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            import_checks: Default::default(),
             loop_drafts: BTreeMap::new(),
             recent_projects: vec![
                 RecentProjectEntry {
@@ -1257,10 +1262,36 @@ impl StudioState {
         if !root.exists() {
             return;
         }
+        self.import_checks.begin(&root);
         for (&id, rec) in &self.doc.entities {
             let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) else {
                 continue;
             };
+            // Imported sprites and tilemaps: report what the viewport cannot draw.
+            let reference =
+                if let Some(t) = resolved.get(engine_scene::sprite_source::TILE_COMPONENT) {
+                    serde_json::from_value::<engine_scene::sprite_source::TileSource>(t.clone())
+                        .ok()
+                        .map(|t| (t.source.clone(), self.import_checks.tile(&t)))
+                } else {
+                    resolved
+                        .get(engine_scene::sprite_source::COMPONENT)
+                        .and_then(|v| {
+                            serde_json::from_value::<engine_scene::sprite_source::SpriteSource>(
+                                v.clone(),
+                            )
+                            .ok()
+                        })
+                        .map(|s| (s.source.clone(), self.import_checks.sprite(&s)))
+                };
+            if let Some((source, Some(error))) = reference {
+                self.problems.push(ValidationProblem {
+                    severity: ProblemSeverity::Warning,
+                    message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
+                    entity: Some(id),
+                    asset_ref: Some(source),
+                });
+            }
             let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
                 continue;
             };
@@ -1306,6 +1337,7 @@ impl StudioState {
                 });
             }
         }
+        self.import_checks.finish();
     }
 
     /// Window title reflecting Patina Studio branding, scene name, dirty marker, and Play state.

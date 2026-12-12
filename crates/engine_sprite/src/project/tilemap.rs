@@ -52,6 +52,24 @@ impl SpriteDocument {
         )
     }
 }
+/// Largest tile atlas edge accepted when checking a tilemap without a graphics device.
+const CHECK_MAX_EDGE: u32 = 16384;
+
+/// Check that a tilemap reference imports, and return the project-relative files the import
+/// read, so a caller can check again when they change.
+pub fn tile_sources(root: &Path, tilemap: &TileSource) -> Result<Vec<String>, String> {
+    let doc = SpriteDocument::open(root, &tilemap.source)?;
+    let (map, sources) =
+        doc.cooked_tilemap(tilemap.frame, tilemap.include_hidden, CHECK_MAX_EDGE)?;
+    map.project.levels().next().ok_or("missing tilemap level")?;
+    let mut files: Vec<String> = sources.into_keys().collect();
+    files.push(tilemap.source.clone());
+    files.push(doc.metadata.clone());
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 pub fn place(root: &Path, position: [f32; 2], tilemap: TileSource) -> Result<SceneEdit, String> {
     SpriteDocument::open(root, &tilemap.source)?.tilemap(
         tilemap.frame,

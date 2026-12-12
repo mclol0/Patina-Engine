@@ -7,7 +7,6 @@ use glam::Vec2;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -46,45 +45,7 @@ impl Reference {
     }
 }
 type Key = (PathBuf, String, Option<(u32, bool)>);
-pub(super) type Stamp = Option<(SystemTime, u64)>;
-pub(super) fn stamp(file: &Path) -> Stamp {
-    let m = fs::metadata(file).ok()?;
-    Some((m.modified().ok()?, m.len()))
-}
-
-/// A file changed this recently may change again within its timestamp's resolution without
-/// its size changing, or may have been written while it was being read, so a stamp taken
-/// then cannot prove the file unchanged later.
-pub(super) const SETTLE: Duration = Duration::from_secs(2);
-
-/// Whether every stamp in `files` is old enough, at `read_at`, to detect the next change.
-pub(super) fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
-    files.iter().all(|(_, t)| match t {
-        Some((modified, _)) => read_at
-            .duration_since(*modified)
-            .is_ok_and(|age| age >= SETTLE),
-        None => true,
-    })
-}
-
-/// The files whose change could fix a failed import: the source, its import settings and the
-/// folder holding them (which changes when a missing file appears).
-fn failure_watch(root: &Path, source: &str) -> Vec<(PathBuf, Stamp)> {
-    let source = root.join(source);
-    let mut sidecar = source.clone().into_os_string();
-    sidecar.push(".import.json");
-    let mut watch = vec![source.clone(), PathBuf::from(sidecar)];
-    if let Some(parent) = source.parent() {
-        watch.push(parent.to_path_buf());
-    }
-    watch
-        .into_iter()
-        .map(|p| {
-            let t = stamp(&p);
-            (p, t)
-        })
-        .collect()
-}
+pub(super) use crate::import_checks::{Stamp, failure_watch, settled, stamp};
 pub(super) struct Piece {
     pub texture: String,
     pub uv: AtlasUv,
@@ -102,7 +63,7 @@ struct Cached {
     /// Files whose change means preparing again: what the last success read, or after a
     /// failure, what could fix it.
     files: Vec<(PathBuf, Stamp)>,
-    /// Whether `files` can be trusted to show the next change (see [`SETTLE`]).
+    /// Whether `files` can be trusted to show the next change (see [`crate::import_checks::SETTLE`]).
     settled: bool,
     /// Why the last attempt failed, if it did. The last good sheet keeps drawing.
     error: Option<String>,
@@ -414,44 +375,5 @@ mod checked_input_tests {
             rgba8: Vec::new(),
         };
         assert!(checked_page(&empty).is_err());
-    }
-}
-
-#[cfg(all(test, not(target_family = "wasm")))]
-mod reload_tests {
-    use super::*;
-
-    #[test]
-    fn fresh_stamps_are_not_trusted_until_they_settle() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("hero.png");
-        fs::write(&file, b"x").unwrap();
-        let files = vec![(file.clone(), stamp(&file))];
-        let now = SystemTime::now();
-        // Just written: a same-size rewrite within the timestamp resolution would be missed.
-        assert!(!settled(&files, now));
-        assert!(settled(&files, now + SETTLE + Duration::from_millis(10)));
-        // Missing files are watched by presence, which is always reliable.
-        assert!(settled(&[(dir.path().join("gone.png"), None)], now));
-    }
-
-    #[test]
-    fn a_failed_import_watches_its_source_settings_and_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("art")).unwrap();
-        let watch = failure_watch(dir.path(), "art/hero.aseprite");
-        let paths: Vec<_> = watch.iter().map(|(p, _)| p.clone()).collect();
-        assert_eq!(
-            paths,
-            [
-                dir.path().join("art/hero.aseprite"),
-                dir.path().join("art/hero.aseprite.import.json"),
-                dir.path().join("art"),
-            ]
-        );
-        // The missing source is stamped as absent, so creating it is a change.
-        assert_eq!(watch[0].1, None);
-        fs::write(dir.path().join("art/hero.aseprite"), b"x").unwrap();
-        assert_ne!(stamp(&watch[0].0), watch[0].1);
     }
 }

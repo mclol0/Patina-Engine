@@ -12,6 +12,9 @@ mod selection;
 pub use selection::TileStamp;
 #[cfg(not(target_arch = "wasm32"))]
 mod draft_recovery;
+// Uses the native-only sprite importer, like the viewport renderer.
+#[cfg(not(target_arch = "wasm32"))]
+mod import_checks;
 mod loop_draft;
 pub mod state;
 mod triggers;

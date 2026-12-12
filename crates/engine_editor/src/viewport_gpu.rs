@@ -669,7 +669,7 @@ fn compute_region_foot_pivot(
 struct ExternalProbe {
     /// The PNG and its `.json` sheet, as stamped when read.
     files: Vec<(PathBuf, imported::Stamp)>,
-    /// Whether the stamps can show the next change (see [`imported::SETTLE`]).
+    /// Whether the stamps can show the next change (see [`crate::import_checks::SETTLE`]).
     settled: bool,
     /// No file was found; look for it again from time to time.
     missing: bool,
