@@ -3312,3 +3312,369 @@ fn live_2d_meshes_curved_ribbon_trails_lightning_and_radial_ui_gauge() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_skinned_mesh_fabrik_ik_flip_swap_cage_and_lighting() {
+    use engine_gpu_2d::{
+        Bone2d, BoneTransform2d, FabrikIk2d, MeshCage2d, PointLight2d, Rig2d, SkinnedMesh2d,
+        SpriteSwapOverride2d, SpriteSwapTable2d, solve_fabrik_ik_2d,
+    };
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [12, 14, 22, 255],
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Two distinct textured cloak/tail textures for runtime SpriteSwapTable2d verification:
+    // Azure-gold gradient strip vs crimson-emerald swap strip.
+    let mut azure_rgba = vec![0u8; 8 * 4 * 4];
+    let mut crimson_rgba = vec![0u8; 8 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..8usize {
+            let off = (y * 8 + x) * 4;
+            let gold_tip = x >= 6;
+            azure_rgba[off..off + 4].copy_from_slice(if gold_tip {
+                &[250, 210, 42, 255]
+            } else {
+                &[36, 156, 248, 255]
+            });
+            crimson_rgba[off..off + 4].copy_from_slice(if gold_tip {
+                &[42, 242, 130, 255]
+            } else {
+                &[238, 42, 68, 255]
+            });
+        }
+    }
+    let azure_tex = renderer
+        .register_rgba8_texture(&mut gpu, "skinned_cloak_azure", 8, 4, &azure_rgba)
+        .unwrap();
+    let crimson_tex = renderer
+        .register_rgba8_texture(&mut gpu, "skinned_cloak_crimson", 8, 4, &crimson_rgba)
+        .unwrap();
+
+    // 3-bone smooth articulated chain (total 54 px horizontal in rest pose).
+    let rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "base".to_owned(),
+                parent: None,
+                length_px: 18.0,
+                rest_local: BoneTransform2d::default(),
+            },
+            Bone2d {
+                name: "mid".to_owned(),
+                parent: Some(0),
+                length_px: 18.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [18.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "tip".to_owned(),
+                parent: Some(1),
+                length_px: 18.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [18.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "tip_end".to_owned(),
+                parent: Some(2),
+                length_px: 0.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [18.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: Vec::new(),
+    };
+
+    let mut cloak = SkinnedMesh2d::from_grid(
+        "cloak",
+        12,
+        4,
+        [0.0, -7.0],
+        [54.0, 14.0],
+        [0.0, 0.0, 1.0, 1.0],
+        Some(azure_tex),
+        Layer2d::ACTORS,
+    );
+    cloak.stable_id = 10;
+    cloak.auto_bind_to_rig(&rig, &[0, 1, 2], 5.5);
+
+    let root_px = [80.0, 56.0];
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let lit = Lighting2dSettings {
+        ambient_rgb: [0.35, 0.36, 0.42],
+        lights: vec![PointLight2d::point(
+            [105.0, 32.0],
+            95.0,
+            1.25,
+            [1.0, 0.96, 0.90],
+        )],
+        occluders: Vec::new(),
+    };
+
+    // 1. Rest pose (extends straight RIGHT from x=80..134, y=49..63).
+    let rest_pose = rig.rest_pose();
+    let rest_mesh = cloak.deform(&rig, &rest_pose, root_px, false, None, 56.0);
+    let (tex_rest, stats_rest) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[],
+            &[rest_mesh],
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    assert_eq!(stats_rest.mesh_count, 1);
+    assert_eq!(stats_rest.mesh_triangle_count, 12 * 4 * 2);
+    let rgba_rest = gpu.readback_rgba8(tex_rest).unwrap();
+
+    // 2. Bent pose driven by FABRIK 2D IK curling upward to (112, 24)!
+    let mut bent_pose = rest_pose.clone();
+    let ik = FabrikIk2d {
+        chain_bones: vec![0, 1, 2, 3],
+        target_world_px: [112.0, 24.0],
+        bend_hint_clockwise: Some(false),
+        max_iterations: 20,
+        tolerance_px: 0.05,
+        weight: 1.0,
+    };
+    let ik_res = solve_fabrik_ik_2d(&rig, root_px, false, &mut bent_pose, &ik);
+    assert!(ik_res.solved && ik_res.residual_error_px < 0.25);
+
+    let bent_mesh = cloak.deform(&rig, &bent_pose, root_px, false, None, 56.0);
+    let (tex_bent, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&bent_mesh),
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    let rgba_bent = gpu.readback_rgba8(tex_bent).unwrap();
+
+    // 3. Horizontal mirror (`flip_x = true`) curls smoothly to the LEFT half (`x < 80`)!
+    let flipped_mesh = cloak.deform(&rig, &bent_pose, root_px, true, None, 56.0);
+    let (tex_flip, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[],
+            &[flipped_mesh],
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    let rgba_flip = gpu.readback_rgba8(tex_flip).unwrap();
+
+    // 4. Runtime SpriteSwapTable2d swaps skinned cloak from azure/gold -> crimson/emerald!
+    let mut swaps = SpriteSwapTable2d::default();
+    swaps.set_slot(
+        "cloak",
+        SpriteSwapOverride2d {
+            texture: crimson_tex,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tint: None,
+            size_px: None,
+        },
+    );
+    let swapped_mesh = cloak.deform(&rig, &bent_pose, root_px, false, Some(&swaps), 56.0);
+    let (tex_swap, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[],
+            &[swapped_mesh],
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    let rgba_swap = gpu.readback_rgba8(tex_swap).unwrap();
+
+    // 5. Live2D-style MeshCage2d billowing warp composed on top of the skinned mesh!
+    let mut caged_mesh = bent_mesh.clone();
+    let mut cage = MeshCage2d::new(2, 2, [76.0, 16.0], [50.0, 50.0]);
+    cage.set_offset(1, 1, [-12.0, -10.0]);
+    cage.warp_mesh(&mut caged_mesh);
+    let (tex_cage, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[],
+            &[caged_mesh],
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    let rgba_cage = gpu.readback_rgba8(tex_cage).unwrap();
+
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * W + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    let mut rest_azure_px = 0u32;
+    let mut bent_upper_gold_px = 0u32;
+    let mut bent_diff_px = 0u32;
+    let mut flip_left_azure_px = 0u32;
+    let mut swap_crimson_px = 0u32;
+    let mut cage_diff_px = 0u32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let pr = px(&rgba_rest, x, y);
+            let pb = px(&rgba_bent, x, y);
+            let pf = px(&rgba_flip, x, y);
+            let ps = px(&rgba_swap, x, y);
+            let pc = px(&rgba_cage, x, y);
+
+            if pr[2] > pr[0].saturating_add(40) && x >= 80 {
+                rest_azure_px = rest_azure_px.saturating_add(1);
+            }
+            if y < 38 && pb[0] > 140 && pb[1] > 120 && pb[2] < 95 {
+                bent_upper_gold_px = bent_upper_gold_px.saturating_add(1);
+            }
+            if pr[0]
+                .abs_diff(pb[0])
+                .max(pr[1].abs_diff(pb[1]))
+                .max(pr[2].abs_diff(pb[2]))
+                >= 30
+            {
+                bent_diff_px = bent_diff_px.saturating_add(1);
+            }
+            if x < 79 && pf[2] > pf[0].saturating_add(25) {
+                flip_left_azure_px = flip_left_azure_px.saturating_add(1);
+            }
+            if ps[0] > ps[2].saturating_add(60) && pb[2] > pb[0].saturating_add(40) {
+                swap_crimson_px = swap_crimson_px.saturating_add(1);
+            }
+            if pb[0]
+                .abs_diff(pc[0])
+                .max(pb[1].abs_diff(pc[1]))
+                .max(pb[2].abs_diff(pc[2]))
+                >= 30
+            {
+                cage_diff_px = cage_diff_px.saturating_add(1);
+            }
+        }
+    }
+
+    assert!(rest_azure_px >= 400, "rest skinned strip must draw azure pixels, got {rest_azure_px}");
+    assert!(
+        bent_upper_gold_px >= 40,
+        "FABRIK-bent skinned mesh tip must curl gold pixels up near (112,24), got {bent_upper_gold_px}"
+    );
+    assert!(
+        bent_diff_px >= 500,
+        "FABRIK bending must visibly deform the skinned mesh, got {bent_diff_px}"
+    );
+    assert!(
+        flip_left_azure_px >= 250,
+        "flip_x=true must mirror skinned mesh onto left half (x<79), got {flip_left_azure_px}"
+    );
+    assert!(
+        swap_crimson_px >= 350,
+        "SpriteSwapTable2d must swap skinned cloak azure->crimson, got {swap_crimson_px}"
+    );
+    assert!(
+        cage_diff_px >= 150,
+        "MeshCage2d free-form warp must visibly billow the skinned mesh, got {cage_diff_px}"
+    );
+
+    // 6. Live viewport resize roundtrip keeps skinned mesh bit-identical!
+    renderer.resize(&mut gpu, 128, 72).unwrap();
+    renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &Camera2d {
+                center: [64.0, 36.0],
+                viewport_px: [128, 72],
+                snap_to_texels: true,
+            },
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&bent_mesh),
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (tex_after, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[],
+            &[bent_mesh],
+            &[],
+            &[],
+            Some(&lit),
+            None,
+        )
+        .unwrap();
+    let rgba_after = gpu.readback_rgba8(tex_after).unwrap();
+    assert_eq!(rgba_bent, rgba_after, "skinned 2D mesh must roundtrip resize bit-identically");
+
+    eprintln!(
+        "[gpu_2d_proof] skinned_mesh_2d_ok: backend={:?} tris={} rest_px={rest_azure_px} bent_tip_gold={bent_upper_gold_px} bent_diff={bent_diff_px} flip_left={flip_left_azure_px} swap_crimson={swap_crimson_px} cage_diff={cage_diff_px} resize_exact=true",
+        gpu.capabilities().backend,
+        stats_rest.mesh_triangle_count,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

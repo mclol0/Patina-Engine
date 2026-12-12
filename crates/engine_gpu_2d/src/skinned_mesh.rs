@@ -1,0 +1,737 @@
+//! Smooth bone-weighted 2D skeletal mesh skinning (`SkinnedMesh2d`) and Live2D/Spine-style
+//! free-form lattice cage deformation (`MeshCage2d`) for `engine_gpu_2d`.
+//!
+//! - Eliminates rigid cutout limb gaps at elbows, knees, waists, tails, and capes by smoothly
+//!   blending up to 4 [`crate::Rig2d`] bone transforms per vertex via Linear-Blend Skinning (LBS).
+//! - Emits standard [`Mesh2d`] geometry directly into [`crate::Renderer2d::render_scene_2d_complete`]
+//!   so skinned meshes participate automatically in Y-sorting, `SpriteSwapTable2d` runtime gear
+//!   swaps, `flip_x` horizontal mirroring, dynamic 2D lighting + shadows, planar 2D water
+//!   reflections, screen-space distortions, and 2D bloom.
+//! - Pairs with [`MeshCage2d`] for smooth C¹ free-form lattice warping (breathing torsos,
+//!   squash-and-stretch, billowing banners, facial expression deformation).
+
+use engine_gpu::{BlendMode, TextureSlotHandle};
+use serde::{Deserialize, Serialize};
+
+use crate::mesh2d::{Mesh2d, Vertex2d};
+use crate::rig::{BoneTransform2d, BoneWorld2d, Rig2d, SpriteSwapTable2d};
+use crate::sort_key::Layer2d;
+
+/// Maximum grid subdivisions per axis for [`SkinnedMesh2d::from_grid`].
+pub const MAX_SKINNED_GRID_SUBDIV_2D: u32 = 64;
+
+/// Maximum control-cell subdivisions per axis for [`MeshCage2d`].
+pub const MAX_MESH_CAGE_CELLS_2D: u32 = 16;
+
+/// One vertex of a bone-weighted [`SkinnedMesh2d`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SkinnedVertex2d {
+    /// Rest/bind-pose position in local rig pixel coordinates (`root_pos = [0, 0]`, `flip_x = false`).
+    pub bind_pos_px: [f32; 2],
+    /// Normalized texture coordinates `(u, v)` inside [`SkinnedMesh2d::uv_rect`].
+    pub uv: [f32; 2],
+    /// Per-vertex linear RGBA tint multiplier.
+    pub color: [f32; 4],
+    /// Up to 4 influencing bone indices into [`Rig2d::bones`].
+    pub bone_indices: [u32; 4],
+    /// Normalized blend weights corresponding to `bone_indices` (sum to `1.0`).
+    pub bone_weights: [f32; 4],
+}
+
+impl Default for SkinnedVertex2d {
+    fn default() -> Self {
+        Self {
+            bind_pos_px: [0.0, 0.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            bone_indices: [0, 0, 0, 0],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Compact 2D affine matrix `[m00, m01, m10, m11, tx, ty]` representing
+/// `x' = m00*x + m01*y + tx`, `y' = m10*x + m11*y + ty`.
+#[inline]
+fn affine_from_bone(bone: BoneWorld2d) -> [f32; 6] {
+    let (s, c) = bone.rotation_rad.sin_cos();
+    let sx = bone.scale[0];
+    let sy = bone.scale[1];
+    [
+        c * sx,
+        -s * sy,
+        s * sx,
+        c * sy,
+        bone.origin_px[0],
+        bone.origin_px[1],
+    ]
+}
+
+#[inline]
+fn affine_inverse(m: [f32; 6]) -> [f32; 6] {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() < 1e-8 {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let inv = 1.0 / det;
+    let a = m[3] * inv;
+    let b = -m[1] * inv;
+    let c = -m[2] * inv;
+    let d = m[0] * inv;
+    let tx = -(a * m[4] + b * m[5]);
+    let ty = -(c * m[4] + d * m[5]);
+    [a, b, c, d, tx, ty]
+}
+
+#[inline]
+fn affine_mul(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
+    [
+        lhs[0] * rhs[0] + lhs[1] * rhs[2],
+        lhs[0] * rhs[1] + lhs[1] * rhs[3],
+        lhs[2] * rhs[0] + lhs[3] * rhs[2],
+        lhs[2] * rhs[1] + lhs[3] * rhs[3],
+        lhs[0] * rhs[4] + lhs[1] * rhs[5] + lhs[4],
+        lhs[2] * rhs[4] + lhs[3] * rhs[5] + lhs[5],
+    ]
+}
+
+#[inline]
+fn affine_transform_point(m: [f32; 6], p: [f32; 2]) -> [f32; 2] {
+    [
+        m[0] * p[0] + m[1] * p[1] + m[4],
+        m[2] * p[0] + m[3] * p[1] + m[5],
+    ]
+}
+
+#[inline]
+fn point_to_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let apx = p[0] - a[0];
+    let apy = p[1] - a[1];
+    let ab_len_sq = abx * abx + aby * aby;
+    let t = if ab_len_sq > 1e-8 {
+        ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a[0] + abx * t;
+    let cy = a[1] + aby * t;
+    let dx = p[0] - cx;
+    let dy = p[1] - cy;
+    dx * dx + dy * dy
+}
+
+/// A bone-weighted 2D mesh that smoothly deforms with a [`Rig2d`] and emits [`Mesh2d`] geometry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinnedMesh2d {
+    /// Named slot used by [`SpriteSwapTable2d`] for runtime texture/UV/tint overrides.
+    pub slot_name: String,
+    /// Bind-pose weighted vertices.
+    pub vertices: Vec<SkinnedVertex2d>,
+    /// Triangle index buffer (`3` indices per triangle).
+    pub indices: Vec<u32>,
+    /// Optional sprite texture slot (`None` renders pure vertex colors).
+    pub texture: Option<TextureSlotHandle>,
+    /// Base normalized atlas UV rectangle `[u0, v0, u1, v1]` used to remap UVs on swaps.
+    pub uv_rect: [f32; 4],
+    /// Alpha or additive blend mode.
+    pub blend: BlendMode,
+    /// Target 2D render layer.
+    pub layer: Layer2d,
+    /// Optional Y-sort offset added to the rig's `sort_y`.
+    pub sort_y_offset: f32,
+    /// Deterministic tie-breaker ID.
+    pub stable_id: u64,
+    /// Precomputed inverse bind-pose 2D affine matrices (`[m00, m01, m10, m11, tx, ty]`) per bone.
+    pub inverse_bind_poses: Vec<[f32; 6]>,
+}
+
+impl Default for SkinnedMesh2d {
+    fn default() -> Self {
+        Self {
+            slot_name: String::new(),
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            texture: None,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            blend: BlendMode::AlphaBlend,
+            layer: Layer2d::ACTORS,
+            sort_y_offset: 0.0,
+            stable_id: 0,
+            inverse_bind_poses: Vec::new(),
+        }
+    }
+}
+
+impl SkinnedMesh2d {
+    /// Builds a clean subdivided `cols × rows` triangulated sprite grid in rest rig coordinates
+    /// covering `[rect_min_px .. rect_min_px + size_px]`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_grid(
+        slot_name: impl Into<String>,
+        cols: u32,
+        rows: u32,
+        rect_min_px: [f32; 2],
+        size_px: [f32; 2],
+        uv_rect: [f32; 4],
+        texture: Option<TextureSlotHandle>,
+        layer: Layer2d,
+    ) -> Self {
+        let cx = cols.clamp(1, MAX_SKINNED_GRID_SUBDIV_2D);
+        let ry = rows.clamp(1, MAX_SKINNED_GRID_SUBDIV_2D);
+        let vx = cx + 1;
+        let vy = ry + 1;
+
+        let cx_f = f32::from(u16::try_from(cx).unwrap_or(1));
+        let ry_f = f32::from(u16::try_from(ry).unwrap_or(1));
+
+        let v_count = usize::try_from(vx.saturating_mul(vy)).unwrap_or(0);
+        let i_count = usize::try_from(cx.saturating_mul(ry).saturating_mul(6)).unwrap_or(0);
+        let mut vertices = Vec::with_capacity(v_count);
+        let mut indices = Vec::with_capacity(i_count);
+
+        for iy in 0..vy {
+            let fy = f32::from(u16::try_from(iy).unwrap_or(0)) / ry_f;
+            let py = rect_min_px[1] + size_px[1] * fy;
+            let v = uv_rect[1] + (uv_rect[3] - uv_rect[1]) * fy;
+            for ix in 0..vx {
+                let fx = f32::from(u16::try_from(ix).unwrap_or(0)) / cx_f;
+                let px = rect_min_px[0] + size_px[0] * fx;
+                let u = uv_rect[0] + (uv_rect[2] - uv_rect[0]) * fx;
+                vertices.push(SkinnedVertex2d {
+                    bind_pos_px: [px, py],
+                    uv: [u, v],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    bone_indices: [0, 0, 0, 0],
+                    bone_weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+
+        for iy in 0..ry {
+            for ix in 0..cx {
+                let tl = iy * vx + ix;
+                let tr = tl + 1;
+                let bl = (iy + 1) * vx + ix;
+                let br = bl + 1;
+                // Alternating diagonal split avoids directional fold bias under bending!
+                if (ix + iy).is_multiple_of(2) {
+                    indices.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+                } else {
+                    indices.extend_from_slice(&[tl, tr, bl, tr, br, bl]);
+                }
+            }
+        }
+
+        Self {
+            slot_name: slot_name.into(),
+            vertices,
+            indices,
+            texture,
+            uv_rect,
+            blend: BlendMode::AlphaBlend,
+            layer,
+            sort_y_offset: 0.0,
+            stable_id: 0,
+            inverse_bind_poses: Vec::new(),
+        }
+    }
+
+    /// Recomputes and caches exact rest-pose inverse bind matrices for all bones of `rig`.
+    pub fn bake_inverse_bind_poses(&mut self, rig: &Rig2d) {
+        let rest_pose = rig.rest_pose();
+        let rest_world = rig.evaluate_world_bones([0.0, 0.0], false, &rest_pose);
+        self.inverse_bind_poses = rest_world
+            .into_iter()
+            .map(|b| affine_inverse(affine_from_bone(b)))
+            .collect();
+    }
+
+    /// Automatically assigns smooth top-4 bone weights to every vertex based on capsule-segment
+    /// distance to the listed `bone_indices` (or all rig bones if `bone_indices` is empty) in
+    /// `rig`'s rest pose, and bakes [`Self::inverse_bind_poses`].
+    ///
+    /// Smaller `falloff_px` produces tighter joint hinges; larger `falloff_px` produces softer,
+    /// rubbery bends across joints.
+    pub fn auto_bind_to_rig(&mut self, rig: &Rig2d, bone_indices: &[u32], falloff_px: f32) {
+        if rig.bones.is_empty() {
+            self.inverse_bind_poses.clear();
+            return;
+        }
+        let rest_pose = rig.rest_pose();
+        let rest_world = rig.evaluate_world_bones([0.0, 0.0], false, &rest_pose);
+        self.inverse_bind_poses = rest_world
+            .iter()
+            .copied()
+            .map(|b| affine_inverse(affine_from_bone(b)))
+            .collect();
+
+        let candidate_bones: Vec<u32> = if bone_indices.is_empty() {
+            (0..u32::try_from(rig.bones.len()).unwrap_or(0)).collect()
+        } else {
+            bone_indices
+                .iter()
+                .copied()
+                .filter(|&bi| usize::try_from(bi).is_ok_and(|i| i < rig.bones.len()))
+                .collect()
+        };
+        if candidate_bones.is_empty() {
+            return;
+        }
+
+        // Build rest-pose line segments `[origin -> tip]` for each candidate bone.
+        let segments: Vec<(u32, [f32; 2], [f32; 2])> = candidate_bones
+            .iter()
+            .map(|&bi| {
+                let idx = usize::try_from(bi).unwrap_or(0);
+                let bw = rest_world[idx];
+                let m = affine_from_bone(bw);
+                let a = bw.origin_px;
+                let len = rig.bones[idx].length_px.max(0.0);
+                let b = affine_transform_point(m, [len, 0.0]);
+                (bi, a, b)
+            })
+            .collect();
+
+        let sigma = falloff_px.max(1.0);
+        let sigma_sq = sigma * sigma;
+
+        for v in &mut self.vertices {
+            let mut scored: Vec<(u32, f32)> = segments
+                .iter()
+                .map(|&(bi, a, b)| {
+                    let d2 = point_to_segment_dist_sq(v.bind_pos_px, a, b);
+                    let w = 1.0 / (d2 / sigma_sq + 0.05).powi(2);
+                    (bi, w)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(4);
+
+            let mut bi_out = [candidate_bones[0]; 4];
+            let mut bw_out = [0.0_f32; 4];
+            let mut sum = 0.0_f32;
+            for (slot, &(bi, w)) in scored.iter().enumerate() {
+                bi_out[slot] = bi;
+                bw_out[slot] = w;
+                sum += w;
+            }
+            if sum > 1e-8 {
+                for w in &mut bw_out {
+                    *w /= sum;
+                }
+            } else {
+                bw_out = [1.0, 0.0, 0.0, 0.0];
+            }
+            v.bone_indices = bi_out;
+            v.bone_weights = bw_out;
+        }
+    }
+
+    /// Evaluates Linear-Blend Skinning (LBS) against `rig` and `local_poses` at `root_pos_px`
+    /// (with full `flip_x` horizontal mirroring and optional [`SpriteSwapTable2d`] overrides),
+    /// returning a ready-to-render [`Mesh2d`].
+    #[must_use]
+    pub fn deform(
+        &self,
+        rig: &Rig2d,
+        local_poses: &[BoneTransform2d],
+        root_pos_px: [f32; 2],
+        flip_x: bool,
+        swaps: Option<&SpriteSwapTable2d>,
+        sort_y: f32,
+    ) -> Mesh2d {
+        let world_bones = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
+        let bone_count = world_bones.len();
+
+        let fallback_inv = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut skin_mats: Vec<[f32; 6]> = Vec::with_capacity(bone_count);
+        for (idx, &bw) in world_bones.iter().enumerate() {
+            let w_mat = affine_from_bone(bw);
+            let inv_bind = self
+                .inverse_bind_poses
+                .get(idx)
+                .copied()
+                .unwrap_or(fallback_inv);
+            skin_mats.push(affine_mul(w_mat, inv_bind));
+        }
+
+        let ov = swaps.and_then(|s| s.overrides.get(&self.slot_name));
+        let texture = ov.map_or(self.texture, |o| Some(o.texture));
+        let dst_uv = ov.map_or(self.uv_rect, |o| o.uv_rect);
+        let ov_tint = ov.and_then(|o| o.tint).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let src_du = (self.uv_rect[2] - self.uv_rect[0]).abs().max(1e-6);
+        let src_dv = (self.uv_rect[3] - self.uv_rect[1]).abs().max(1e-6);
+        let remap_uv = ov.is_some();
+
+        let mut out_verts = Vec::with_capacity(self.vertices.len());
+        for sv in &self.vertices {
+            let mut px = 0.0_f32;
+            let mut py = 0.0_f32;
+            let mut w_sum = 0.0_f32;
+
+            for slot in 0..4 {
+                let w = sv.bone_weights[slot];
+                if w <= 0.0 {
+                    continue;
+                }
+                if let Ok(b_idx) = usize::try_from(sv.bone_indices[slot])
+                    && let Some(&m) = skin_mats.get(b_idx)
+                {
+                    let tp = affine_transform_point(m, sv.bind_pos_px);
+                    px += tp[0] * w;
+                    py += tp[1] * w;
+                    w_sum += w;
+                }
+            }
+
+            let pos_px = if w_sum > 1e-6 {
+                [px / w_sum, py / w_sum]
+            } else {
+                let sign_x = if flip_x { -1.0 } else { 1.0 };
+                [
+                    root_pos_px[0] + sv.bind_pos_px[0] * sign_x,
+                    root_pos_px[1] + sv.bind_pos_px[1],
+                ]
+            };
+
+            let uv = if remap_uv {
+                let fx = ((sv.uv[0] - self.uv_rect[0]) / src_du).clamp(0.0, 1.0);
+                let fy = ((sv.uv[1] - self.uv_rect[1]) / src_dv).clamp(0.0, 1.0);
+                [
+                    dst_uv[0] + (dst_uv[2] - dst_uv[0]) * fx,
+                    dst_uv[1] + (dst_uv[3] - dst_uv[1]) * fy,
+                ]
+            } else {
+                sv.uv
+            };
+
+            out_verts.push(Vertex2d {
+                pos_px,
+                uv,
+                color: [
+                    sv.color[0] * ov_tint[0],
+                    sv.color[1] * ov_tint[1],
+                    sv.color[2] * ov_tint[2],
+                    sv.color[3] * ov_tint[3],
+                ],
+            });
+        }
+
+        // Preserve consistent triangle winding when horizontally mirrored.
+        let mut out_indices = self.indices.clone();
+        if flip_x {
+            for tri in out_indices.as_chunks_mut::<3>().0 {
+                tri.swap(1, 2);
+            }
+        }
+
+        Mesh2d {
+            vertices: out_verts,
+            indices: out_indices,
+            texture,
+            blend: self.blend,
+            layer: self.layer,
+            sort_y: sort_y + self.sort_y_offset,
+            stable_id: self.stable_id,
+        }
+    }
+
+    /// Fixed-width cross-platform FNV-1a 64-bit digest over deformed vertex positions.
+    #[must_use]
+    pub fn deformed_digest_u64(
+        &self,
+        rig: &Rig2d,
+        local_poses: &[BoneTransform2d],
+        root_pos_px: [f32; 2],
+        flip_x: bool,
+    ) -> u64 {
+        let mesh = self.deform(rig, local_poses, root_pos_px, flip_x, None, 0.0);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let v_len = u64::try_from(mesh.vertices.len()).unwrap_or(0);
+        h ^= v_len;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for v in &mesh.vertices {
+            for val in [v.pos_px[0], v.pos_px[1], v.uv[0], v.uv[1]] {
+                let bits = if val == 0.0 { 0u32 } else { val.to_bits() };
+                h ^= u64::from(bits);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+}
+
+/// Live2D / Spine-style free-form 2D lattice deformation cage (`(cols+1) × (rows+1)` control points).
+///
+/// Applies smooth C¹ Hermite-weighted displacement deltas across any [`Mesh2d`] (including
+/// outputs of [`SkinnedMesh2d::deform`]) for breathing torsos, squash-and-stretch, wind-billowing
+/// banners, and expressive character warps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshCage2d {
+    cols: u32,
+    rows: u32,
+    bounds_min_px: [f32; 2],
+    bounds_size_px: [f32; 2],
+    offsets_px: Vec<[f32; 2]>,
+}
+
+impl MeshCage2d {
+    /// Creates an identity deformation cage spanning `[bounds_min_px .. bounds_min_px + bounds_size_px]`.
+    #[must_use]
+    pub fn new(cols: u32, rows: u32, bounds_min_px: [f32; 2], bounds_size_px: [f32; 2]) -> Self {
+        let c = cols.clamp(1, MAX_MESH_CAGE_CELLS_2D);
+        let r = rows.clamp(1, MAX_MESH_CAGE_CELLS_2D);
+        let count = usize::try_from((c + 1).saturating_mul(r + 1)).unwrap_or(4);
+        Self {
+            cols: c,
+            rows: r,
+            bounds_min_px,
+            bounds_size_px: [bounds_size_px[0].max(1e-3), bounds_size_px[1].max(1e-3)],
+            offsets_px: vec![[0.0, 0.0]; count],
+        }
+    }
+
+    /// Number of horizontal lattice cells (`cols + 1` control points across X).
+    #[must_use]
+    pub const fn cols(&self) -> u32 {
+        self.cols
+    }
+
+    /// Number of vertical lattice cells (`rows + 1` control points across Y).
+    #[must_use]
+    pub const fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// Sets the displacement delta (in pixels) of control point `(ix, iy)`.
+    pub fn set_offset(&mut self, ix: u32, iy: u32, delta_px: [f32; 2]) {
+        if ix <= self.cols
+            && iy <= self.rows
+            && let Ok(idx) = usize::try_from(iy * (self.cols + 1) + ix)
+            && let Some(slot) = self.offsets_px.get_mut(idx)
+        {
+            *slot = delta_px;
+        }
+    }
+
+    /// Returns the displacement delta of control point `(ix, iy)`.
+    #[must_use]
+    pub fn offset(&self, ix: u32, iy: u32) -> [f32; 2] {
+        let cx = ix.min(self.cols);
+        let cy = iy.min(self.rows);
+        usize::try_from(cy * (self.cols + 1) + cx)
+            .ok()
+            .and_then(|idx| self.offsets_px.get(idx).copied())
+            .unwrap_or([0.0, 0.0])
+    }
+
+    /// Evaluates the smooth Hermite-interpolated cage displacement at `pos_px`.
+    #[must_use]
+    pub fn sample_displacement(&self, pos_px: [f32; 2]) -> [f32; 2] {
+        let u = ((pos_px[0] - self.bounds_min_px[0]) / self.bounds_size_px[0]).clamp(0.0, 1.0);
+        let v = ((pos_px[1] - self.bounds_min_px[1]) / self.bounds_size_px[1]).clamp(0.0, 1.0);
+
+        let cols_f = f32::from(u16::try_from(self.cols).unwrap_or(1));
+        let rows_f = f32::from(u16::try_from(self.rows).unwrap_or(1));
+
+        let gx = u * cols_f;
+        let gy = v * rows_f;
+        let x0_f = gx.floor();
+        let y0_f = gy.floor();
+        // Bounded to 0.0..=MAX_MESH_CAGE_CELLS_2D (<= 16.0).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ix0 = (x0_f as u32).min(self.cols);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let iy0 = (y0_f as u32).min(self.rows);
+        let ix1 = (ix0 + 1).min(self.cols);
+        let iy1 = (iy0 + 1).min(self.rows);
+
+        let tx_lin = (gx - x0_f).clamp(0.0, 1.0);
+        let ty_lin = (gy - y0_f).clamp(0.0, 1.0);
+        let tx = tx_lin * tx_lin * (3.0 - 2.0 * tx_lin);
+        let ty = ty_lin * ty_lin * (3.0 - 2.0 * ty_lin);
+
+        let d00 = self.offset(ix0, iy0);
+        let d10 = self.offset(ix1, iy0);
+        let d01 = self.offset(ix0, iy1);
+        let d11 = self.offset(ix1, iy1);
+
+        let top = [
+            d00[0] + (d10[0] - d00[0]) * tx,
+            d00[1] + (d10[1] - d00[1]) * tx,
+        ];
+        let bot = [
+            d01[0] + (d11[0] - d01[0]) * tx,
+            d01[1] + (d11[1] - d01[1]) * tx,
+        ];
+        [
+            top[0] + (bot[0] - top[0]) * ty,
+            top[1] + (bot[1] - top[1]) * ty,
+        ]
+    }
+
+    /// Applies the cage displacement field in place to every vertex of `mesh`.
+    pub fn warp_mesh(&self, mesh: &mut Mesh2d) {
+        for v in &mut mesh.vertices {
+            let d = self.sample_displacement(v.pos_px);
+            v.pos_px[0] += d[0];
+            v.pos_px[1] += d[1];
+        }
+    }
+
+    /// Deterministic cross-width FNV-1a 64-bit digest over cage control offsets.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for val in [u64::from(self.cols), u64::from(self.rows)] {
+            h ^= val;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &[dx, dy] in &self.offsets_px {
+            for f in [dx, dy] {
+                let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
+                h ^= u64::from(bits);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rig::{Bone2d, FabrikIk2d, solve_fabrik_ik_2d};
+
+    fn make_chain_rig() -> Rig2d {
+        Rig2d {
+            bones: vec![
+                Bone2d {
+                    name: "seg0".to_owned(),
+                    parent: None,
+                    length_px: 20.0,
+                    rest_local: BoneTransform2d::default(),
+                },
+                Bone2d {
+                    name: "seg1".to_owned(),
+                    parent: Some(0),
+                    length_px: 20.0,
+                    rest_local: BoneTransform2d {
+                        pos_px: [20.0, 0.0],
+                        ..BoneTransform2d::default()
+                    },
+                },
+                Bone2d {
+                    name: "seg2".to_owned(),
+                    parent: Some(1),
+                    length_px: 20.0,
+                    rest_local: BoneTransform2d {
+                        pos_px: [20.0, 0.0],
+                        ..BoneTransform2d::default()
+                    },
+                },
+                Bone2d {
+                    name: "tip_end".to_owned(),
+                    parent: Some(2),
+                    length_px: 0.0,
+                    rest_local: BoneTransform2d {
+                        pos_px: [20.0, 0.0],
+                        ..BoneTransform2d::default()
+                    },
+                },
+            ],
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rest_pose_skinning_is_exact_identity_and_bent_ik_deforms_tip_smoothly() {
+        let rig = make_chain_rig();
+        let mut sm = SkinnedMesh2d::from_grid(
+            "tail",
+            12,
+            2,
+            [0.0, -5.0],
+            [60.0, 10.0],
+            [0.0, 0.0, 1.0, 1.0],
+            None,
+            Layer2d::ACTORS,
+        );
+        sm.auto_bind_to_rig(&rig, &[0, 1, 2], 6.0);
+
+        let rest = rig.rest_pose();
+        let rest_mesh = sm.deform(&rig, &rest, [40.0, 50.0], false, None, 50.0);
+        for (sv, dv) in sm.vertices.iter().zip(rest_mesh.vertices.iter()) {
+            assert!((dv.pos_px[0] - (40.0 + sv.bind_pos_px[0])).abs() < 1e-4);
+            assert!((dv.pos_px[1] - (50.0 + sv.bind_pos_px[1])).abs() < 1e-4);
+        }
+
+        // Bend the chain smoothly up-and-left via FABRIK IK!
+        let mut bent_pose = rest.clone();
+        let ik = FabrikIk2d {
+            chain_bones: vec![0, 1, 2, 3],
+            target_world_px: [68.0, 18.0],
+            bend_hint_clockwise: Some(false),
+            max_iterations: 20,
+            tolerance_px: 0.05,
+            weight: 1.0,
+        };
+        let res = solve_fabrik_ik_2d(&rig, [40.0, 50.0], false, &mut bent_pose, &ik);
+        assert!(
+            res.solved && res.residual_error_px < 0.25,
+            "FABRIK solved={} err={}",
+            res.solved,
+            res.residual_error_px
+        );
+
+        let bent_mesh = sm.deform(&rig, &bent_pose, [40.0, 50.0], false, None, 50.0);
+        // Middle-right tip vertex (row 1, col 12) should move cleanly to the IK target!
+        let tip_idx = 13 + 12; // row 1 (vy=3, vx=13) col 12
+        let tip = bent_mesh.vertices[tip_idx].pos_px;
+        let tip_dist = ((tip[0] - 68.0).powi(2) + (tip[1] - 18.0).powi(2)).sqrt();
+        assert!(
+            tip_dist < 1.5,
+            "skinned tip vertex must follow FABRIK IK tip within 1.5 px, got {tip:?} (dist={tip_dist})"
+        );
+
+        // Horizontal mirror flip_x reflects tip across root_x = 40.0 cleanly!
+        let flipped_mesh = sm.deform(&rig, &bent_pose, [40.0, 50.0], true, None, 50.0);
+        let tip_flip = flipped_mesh.vertices[tip_idx].pos_px;
+        assert!(
+            (tip_flip[0] - (80.0 - tip[0])).abs() < 0.05 && (tip_flip[1] - tip[1]).abs() < 0.05,
+            "flip_x must mirror deformed vertex across root_x: orig={tip:?} flip={tip_flip:?}"
+        );
+        assert_ne!(
+            sm.deformed_digest_u64(&rig, &rest, [40.0, 50.0], false),
+            sm.deformed_digest_u64(&rig, &bent_pose, [40.0, 50.0], false)
+        );
+    }
+
+    #[test]
+    fn mesh_cage_2d_warps_interior_smoothly_and_leaves_pinned_corners_exact() {
+        let mut mesh = SkinnedMesh2d::from_grid(
+            "flag",
+            4,
+            4,
+            [10.0, 20.0],
+            [40.0, 40.0],
+            [0.0, 0.0, 1.0, 1.0],
+            None,
+            Layer2d::ACTORS,
+        )
+        .deform(&Rig2d { bones: vec![], attachments: vec![] }, &[], [0.0, 0.0], false, None, 0.0);
+
+        let mut cage = MeshCage2d::new(2, 2, [10.0, 20.0], [40.0, 40.0]);
+        cage.set_offset(1, 1, [8.0, -10.0]); // Pull center control point!
+        let before_corner = mesh.vertices[0].pos_px;
+        let before_center = mesh.vertices[12].pos_px; // (2,2) in 5x5 grid
+        cage.warp_mesh(&mut mesh);
+
+        assert_eq!(mesh.vertices[0].pos_px, before_corner);
+        assert!((mesh.vertices[12].pos_px[0] - (before_center[0] + 8.0)).abs() < 1e-4);
+        assert!((mesh.vertices[12].pos_px[1] - (before_center[1] - 10.0)).abs() < 1e-4);
+    }
+}

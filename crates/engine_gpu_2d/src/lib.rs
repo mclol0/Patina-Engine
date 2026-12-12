@@ -28,6 +28,7 @@ pub mod renderer;
 pub mod rig;
 pub mod sdf_font;
 pub mod shapes;
+pub mod skinned_mesh;
 pub mod sort_key;
 pub mod spline;
 pub mod text;
@@ -90,6 +91,9 @@ pub use shapes::{
     GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d,
     ShapePickHit2d, VectorShape2d, pack_gpu_sdf_shape, pick_shapes_2d, pick_sprites_2d,
     pick_top_shape_2d, pick_top_sprite_2d, sprite_contains_world_point,
+};
+pub use skinned_mesh::{
+    MAX_MESH_CAGE_CELLS_2D, MAX_SKINNED_GRID_SUBDIV_2D, MeshCage2d, SkinnedMesh2d, SkinnedVertex2d,
 };
 pub use sort_key::{Layer2d, SortKey2d};
 pub use spline::{
