@@ -647,8 +647,7 @@ pub const BILLBOARD_3D_WGSL: &str = r#"
 struct FrameUniform3d {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
-    light_view_proj_near: mat4x4<f32>,
-    light_view_proj_far: mat4x4<f32>,
+    light_view_projs: array<mat4x4<f32>, 4>,
     sun_dir_intensity: vec4<f32>,
     sun_color_shadow: vec4<f32>,
     sky_horizon_near: vec4<f32>,

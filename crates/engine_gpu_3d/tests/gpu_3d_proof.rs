@@ -447,7 +447,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert!(stats.cel_outlines_enabled);
     assert!(stats.bloom_enabled);
     assert_eq!(stats.msaa_samples, 1);
-    assert_eq!(stats.shadow_draws, 14); // 7 shadow casters x 2 CSM cascades
+    assert_eq!(stats.shadow_draws, 28); // 7 shadow casters x 4 CSM cascades
     let expected_gpu_cull = caps.has_compute && caps.has_storage_buffers && caps.has_indirect_draw;
     assert_eq!(stats.used_gpu_frustum_culling, expected_gpu_cull);
     if expected_gpu_cull {
@@ -1419,8 +1419,8 @@ fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling
         stats.forward_draws
     );
     assert_eq!(
-        stats.shadow_draws, 2,
-        "expected 1 instanced shadow draw per CSM cascade (2 total), got {}",
+        stats.shadow_draws, 4,
+        "expected 1 instanced shadow draw per CSM cascade (4 total), got {}",
         stats.shadow_draws
     );
     let origin_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
@@ -3159,6 +3159,78 @@ fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
         "[gpu_3d_proof] terrain_ok: backend={:?} grass_px={grass_px} snow_px={snow_px} shadow_px={shadowed_px} pick_err={:.5} 100km_exact=true",
         gpu.capabilities().backend,
         (pick_hit.hit.point_world[1] - sampled_y).abs(),
+    );
+
+    // 4-Cascade 2x2 CSM Vista proof: verify ALL 4 cascades (C0=emerald, C1=azure, C2=gold, C3=crimson)
+    // appear across a 42m ground plane with shadows active!
+    let runway_mesh = renderer
+        .upload_mesh(&mut gpu, "csm4_runway", &generate_ground_plane(18.0, 26.0))
+        .unwrap();
+    let csm4_scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 4.2, 18.0],
+            target_world: [0.0, 0.0, -10.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 48.0_f32.to_radians(),
+            near: 0.2,
+            far: 90.0,
+        },
+        sun: DirectionalLight3d {
+            direction_to_light: [0.45, 0.85, 0.35],
+            shadow_extent: 8.5,
+            shadow_far_extent: 22.0,
+            csm_split_distance: 10.0,
+            csm_max_distance: 40.0,
+            shadow_focus_world: [0.0, 0.0, 0.0],
+            stabilize_texels: true,
+            ..DirectionalLight3d::default()
+        },
+        debug_view: DebugView3d::ShadowCascades,
+        items: vec![DrawItem3d {
+            mesh: runway_mesh,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.8),
+            casts_shadow: true,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    let (csm4_stats, _) = renderer.render_frame(&mut gpu, &csm4_scene, None).unwrap();
+    assert_eq!(csm4_stats.shadow_draws, 4);
+    let csm4_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let c0_emerald = csm4_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > px[0].saturating_add(45) && px[1] > px[2].saturating_add(25))
+        .count();
+    let c1_azure = csm4_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[2] > px[0].saturating_add(45) && px[2] > px[1].saturating_add(15))
+        .count();
+    let c2_gold = csm4_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 170 && px[1] > 140 && px[2] < 110)
+        .count();
+    let c3_crimson = csm4_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 170 && px[2] > 100 && px[0] > px[1].saturating_add(55))
+        .count();
+    assert!(
+        c0_emerald > 1000 && c1_azure > 1000 && c2_gold > 1000 && c3_crimson > 500,
+        "all 4 CSM cascades must render visibly across 40m vista: C0={c0_emerald} C1={c1_azure} C2={c2_gold} C3={c3_crimson}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] csm4_ok: backend={:?} C0={c0_emerald} C1={c1_azure} C2={c2_gold} C3={c3_crimson}",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();

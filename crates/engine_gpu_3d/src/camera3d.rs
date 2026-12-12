@@ -291,6 +291,46 @@ impl DirectionalLight3d {
         (near_vp, far_vp)
     }
 
+    /// Computes the 4 geometrically progressive orthographic half-extents `[C0, C1, C2, C3]`
+    /// covering near detail through wide horizon distances.
+    #[must_use]
+    pub fn csm_4_extents(&self) -> [f32; 4] {
+        let e0 = self.shadow_extent.max(1.0);
+        let e2 = self.shadow_far_extent.max(e0 * 2.2);
+        let e1 = (e0 * e2).sqrt();
+        let ratio = (e2 / e1).max(1.55);
+        let e3 = (e2 * ratio).max(self.csm_max_distance * 0.72);
+        [e0, e1, e2, e3]
+    }
+
+    /// Computes the 4 view-space split thresholds `[split_0_1, split_1_2, split_2_3, max_distance]`.
+    #[must_use]
+    pub fn csm_4_splits(&self) -> [f32; 4] {
+        let s0 = self.csm_split_distance.max(1.0);
+        let max_d = self.csm_max_distance.max(s0 * 2.4);
+        let span = max_d - s0;
+        let s1 = s0 + span * 0.34;
+        let s2 = s0 + span * 0.68;
+        [s0, s1, s2, max_d]
+    }
+
+    /// Computes all 4 texel-snapped camera-relative CSM orthographic `proj * view` matrices
+    /// `[C0, C1, C2, C3]` packed into a `2×2` shadow atlas (`C0` TL, `C1` TR, `C2` BL, `C3` BR).
+    #[must_use]
+    pub fn csm_4_view_projs_camera_relative(
+        &self,
+        camera: &Camera3d,
+        shadow_tile_res: u32,
+    ) -> [Mat4; 4] {
+        let ext = self.csm_4_extents();
+        [
+            self.cascade_view_proj_camera_relative(camera, ext[0], shadow_tile_res),
+            self.cascade_view_proj_camera_relative(camera, ext[1], shadow_tile_res),
+            self.cascade_view_proj_camera_relative(camera, ext[2], shadow_tile_res),
+            self.cascade_view_proj_camera_relative(camera, ext[3], shadow_tile_res),
+        ]
+    }
+
     /// Convenience alias returning Cascade 0's orthographic `proj * view` matrix.
     #[must_use]
     pub fn light_view_proj_camera_relative(&self, camera: &Camera3d) -> Mat4 {
