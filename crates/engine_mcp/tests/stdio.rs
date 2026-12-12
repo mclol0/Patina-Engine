@@ -381,3 +381,6 @@ mod validate;
 
 #[path = "cases/file_ops.rs"]
 mod file_ops;
+
+#[path = "cases/rename_references.rs"]
+mod rename_references;
