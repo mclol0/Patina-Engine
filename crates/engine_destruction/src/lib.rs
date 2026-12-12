@@ -13,7 +13,8 @@
 //! - the cooked structure model, validated with structured, actionable issues ([`model`]);
 //! - the support-and-stress graph ([`graph`]): load carried to anchors through bonds in
 //!   compression, tension, shear and bending, analysed incrementally under a work budget, so
-//!   one corner pillar cannot hold a floor the numbers say it cannot.
+//!   one corner pillar cannot hold a floor the numbers say it cannot;
+//! - the destruction journal and save diff, in a fixed-width binary form ([`journal`]).
 //!
 //! Nothing here simulates rigid bodies, fractures meshes or renders. Those join behind this
 //! core in later phases, through a solver boundary that does not decide the 3D solver.
@@ -22,6 +23,7 @@
 
 pub mod graph;
 pub mod ids;
+pub mod journal;
 pub mod material;
 pub mod model;
 pub mod preset;
@@ -29,6 +31,7 @@ mod vector;
 
 pub use graph::{Analysis, Analyzer, BondLoad, LoadMode, Structure, StructureSet};
 pub use ids::{BondId, PieceId, StructureId};
+pub use journal::{DamageKind, JournalEvent, SaveDiff};
 pub use material::{Material, MaterialPreset};
 pub use model::{BondDef, Issue, PieceDef, Role, StructureDef};
 pub use preset::{Budgets, Preset};

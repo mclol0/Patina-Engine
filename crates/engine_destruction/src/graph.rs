@@ -28,6 +28,7 @@
 //! budgeted steps across ticks, and [`StructureSet`] only analyses structures marked dirty.
 use crate::{
     ids::{BondId, PieceId, StructureId},
+    journal::SaveDiff,
     model::{Issue, Role, StructureDef},
     vector::{V3, add, cross, dot, length, scale, sub},
 };
@@ -74,6 +75,7 @@ pub struct Structure {
     offsets: Vec<u32>,
     adjacent: Vec<u32>,
     revision: u64,
+    cooked_hash: u64,
 }
 
 fn index(i: usize) -> u32 {
@@ -170,6 +172,7 @@ impl Structure {
             offsets,
             adjacent,
             revision: 0,
+            cooked_hash: def.content_hash(),
         })
     }
 
@@ -186,6 +189,67 @@ impl Structure {
 
     fn bond_slot(&self, id: BondId) -> Option<usize> {
         self.bonds.binary_search_by_key(&id, |b| b.id).ok()
+    }
+
+    /// [`StructureDef::content_hash`] of the cooked data this structure was built from.
+    #[must_use]
+    pub fn cooked_hash(&self) -> u64 {
+        self.cooked_hash
+    }
+
+    /// What a save or a late joiner needs to rebuild this structure's damage, at journal
+    /// position `journal_seq`.
+    #[must_use]
+    pub fn save_diff(&self, journal_seq: u64) -> SaveDiff {
+        SaveDiff {
+            structure: self.id,
+            cooked_hash: self.cooked_hash,
+            broken: self
+                .bonds
+                .iter()
+                .filter(|b| !b.intact)
+                .map(|b| b.id)
+                .collect(),
+            journal_seq,
+        }
+    }
+
+    /// Apply a save diff to this structure as cooked. Refuses, changing nothing, a diff for
+    /// another structure, for different cooked data, or naming a bond it does not have.
+    pub fn apply_diff(&mut self, diff: &SaveDiff) -> Result<(), Issue> {
+        if diff.structure != self.id || diff.cooked_hash != self.cooked_hash {
+            return Err(Issue::new(
+                "destruction.diff_mismatch",
+                "save_diff",
+                format!("{} with cooked hash {:#018x}", self.id, self.cooked_hash),
+                format!(
+                    "{} with cooked hash {:#018x}",
+                    diff.structure, diff.cooked_hash
+                ),
+                "Recook or migrate the save; the structure changed since it was saved.",
+            ));
+        }
+        let slots = diff
+            .broken
+            .iter()
+            .map(|&b| {
+                self.bond_slot(b).ok_or_else(|| {
+                    Issue::new(
+                        "destruction.unknown_bond",
+                        format!("save_diff.broken[id={}]", b.0),
+                        format!("a bond of {}", self.id),
+                        "no such bond",
+                        "The save is corrupt or from other cooked data.",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for i in slots {
+            if std::mem::replace(&mut self.bonds[i].intact, false) {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+        Ok(())
     }
 
     /// Whether `bond` is still intact; `None` if the structure has no such bond.
@@ -327,26 +391,30 @@ impl Analysis {
     }
 }
 
-struct Fnv(u64);
+/// FNV-1a over fixed-width bytes.
+pub(crate) struct Fnv(u64);
 impl Default for Fnv {
     fn default() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
     }
 }
 impl Fnv {
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn finish(&self) -> u64 {
+        self.0
+    }
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         for b in bytes {
             self.0 ^= u64::from(*b);
             self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    fn u32(&mut self, v: u32) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.bytes(&v.to_le_bytes());
     }
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.bytes(&v.to_le_bytes());
     }
-    fn len(&mut self, n: usize) {
+    pub(crate) fn len(&mut self, n: usize) {
         self.u64(u64::try_from(n).unwrap_or(u64::MAX));
     }
 }

@@ -456,9 +456,14 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - A quiet world does no work.
       - The pinned digest `0x9bc4_74ef_caba_6529` is identical native and on `wasm32-wasip1`.
       - Mutation: with bending removed, the corner-pillar, validation and side-view tests fail.
+    - **Journal and save diff (`journal.rs`, `tests/journal.rs`, 4 tests, native and `wasm32-wasip1`):**
+      - Fixed-width events (damage, bond broken, detached, reset) and `SaveDiff` (cooked content hash, sorted broken bonds, journal position).
+      - Bounded decoding: a `u32::MAX` count is refused before allocating, and truncated, trailing, unknown or unsorted data is refused with structured issues.
+      - A damaged structure is rebuilt from cooked data plus its diff with identical loads and islands. A diff for other cooked data is refused and changes nothing.
+      - Golden journal bytes were written independently with Python `struct`.
     - **Design, review and limits:** `docs/destruction.md`:
       - the command shapes Studio and MCP will share (planned, not built);
-      - the journal and save-diff model (codec and golden bytes come with their slice);
+      - the journal and save-diff model (codec built; `settled` transforms and resume-after-ack come later);
       - the render-seam correction for Antigravity's `4cc21a4` debris proof (a piece is `(structure u64, piece u32)`, not one `u64`);
       - the seams at HEAD (2D `engine.transform`, no 3D scene components or physics, net lanes and interest fit, the save section);
       - the missing 3D prerequisites.

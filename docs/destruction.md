@@ -100,7 +100,13 @@ None of these exist yet. They will be shared, undoable commands on the scene com
   - detached islands with their settled transforms;
   - the journal tail.
 
-  The codec and golden byte tests come with the slice that adds them.
+- **Built (`engine_destruction::journal`):**
+  - `JournalEvent` covers damage, bond broken, detached and reset. `encode_journal` and `decode_journal` use the fixed-width little-endian form, with the magic `PDJ1`, a version byte and `u32` counts.
+  - `SaveDiff` (`PDS1`) holds the structure, the cooked content hash, the sorted broken bonds and the journal position. `Structure::save_diff` and `apply_diff` produce and apply it; `apply_diff` refuses other cooked data or unknown bonds and then changes nothing.
+  - `StructureDef::content_hash` ignores listing order.
+  - Decoding is bounded. Counts are checked against named caps and the bytes left before anything is allocated (a `u32::MAX` count is refused at once), and truncated, trailing, unknown or unsorted data is refused with structured issues.
+  - Golden bytes are pinned in `tests/journal.rs`. The journal golden was written independently from this layout with Python `struct`, and it is identical native and on `wasm32-wasip1`.
+- **Not built yet:** the `settled` record (it needs the 3D transform seam) and the journal tail with resume-after-ack (it comes with Phase 4 networking).
 
 ## Render seam (Antigravity's debris proof, hub #2581)
 
