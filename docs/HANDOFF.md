@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-53.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53).
+- **Current: destruction Phase 1 (hub #2587), items 42-54.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Peter's order (#2601): art crops in Studio Play and MCP capture next, then the Explosive blast impulse.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -600,7 +600,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Mutations fail.
       - The `breaking_wall` save-mid-blast test, and an engine test through `SaveArchive` bytes.
     - **Not saved:** inspector recent events and solver contact caches (mid-fall continuation is deterministic, not bit for bit the unsaved run).
-    - **Next:** check in with Peter. The 2D A rendering and saves slices are done. Open candidates: art crops in Studio Play and MCP `capture`, and an engine blast impulse for explosives.
+    - **Next:** Peter answered (#2601). Order: the 3D structure view (item 54), then art crops in Studio Play and MCP `capture`, then the Explosive blast impulse.
+54. **Destruction 3D: the structure view on the gated boundary (hub #2587, #2601).**
+    - **`engine_destruction_3d`** (new, optional, linked by nothing yet; the gate script checks this). `StructureView3d` stands a cooked structure in `Bodies3d` as fixed boxes. Detached islands come loose as dynamic sections under the preset's 3D cap, and sleeping sections settle as fixed rubble. `chunks()` gives each piece's world pose by `PieceKey` for the render seam.
+    - **Big islands:** `engine_destruction::split_island` cuts an island over a body's part cap (64 in 3D, 256 in 2D) into touching slabs, deterministically. The 2D view uses it too; before, a 2D island over 256 pieces failed to spawn. No existing 2D pin changed.
+    - **Proof:**
+      - `tests/view.rs`, native and wasip1, final states pinned and identical: a tower cut from its mount falls and settles; a 125-piece block falls as capped sections in order; cap 0; refusals.
+      - The 2D 400-piece panel test.
+      - Mutations (no cut, in 3D and 2D) fail.
+    - **No MCP or Studio surface yet**, on purpose (#2601). It needs 3D scene components first. Then `debug_session` `hit`, `inspect` and `capture` should take 3D positions and chunks through their existing arguments, with no new tools, because the tool list has about 111 bytes left. Details are in `docs/destruction.md`.
+    - **Next:** art crops in Studio Play and MCP `capture` (#2601 b).
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

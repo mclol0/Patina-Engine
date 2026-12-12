@@ -332,11 +332,29 @@ These need to exist before any 3D destruction can be played:
 
 - 3D scene components and transforms
 - Studio and MCP 3D authoring
-- a 3D view that spawns loose sections into `engine_physics_rapier3d` (the rigid-body layer itself exists and passes its gates)
 - character collision in 3D
 - cooked 3D assets (convex colliders and fracture hierarchies)
 
 Phase 0 claims none of these.
+
+## 3D structure view (solver side, built)
+
+`engine_destruction_3d` is a separate optional crate. No engine feature links it yet, and `tools/check_destruction_off.sh` fails if the default engine graph does. `StructureView3d` stands a cooked structure in a `Bodies3d` world (the gated boundary below), the 3D twin of the side view. Structure metres are world metres, `y` up, offset by the view's origin; positions beyond 100,000 m are refused (`destruction.out_of_range_3d`).
+- **Intact pieces:** each structural piece is a fixed box, `destruct-{structure}-p{piece}`. Fixed pieces never test contacts with each other.
+- **Loose islands:** each `Detached` island comes loose as dynamic sections, `destruct-{structure}-c{first piece}`, each one body with every piece as a box part at its centre-of-mass offset.
+- **Big islands:** a body holds at most 64 parts in 3D (256 in 2D). A larger island is cut into touching slabs by `engine_destruction::split_island`: halved along the axis its piece centres spread furthest, ties broken by piece ID, until every section fits. The cut depends only on cooked centres and IDs, so it is the same on every target. The 2D view now uses the same cut; before, an island over 256 pieces failed to spawn.
+- **Cap, rubble and refusals:** these are as in 2D. At most the preset's 3D active-body cap move; sections over it wait in journal order and keep their fixed bodies. Sleeping sections become fixed rubble where they lie. A cap of zero removes loose pieces. Refused: shapeless structural pieces, out-of-range positions, and an island applied twice (`destruction.piece_not_intact`). Solver refusals come back as `destruction.solver_refused` with the boundary's code.
+- **Render seam:** `chunks()` gives every piece's world pose keyed by `PieceKey` (structure `u64`, piece `u32`), as the render input should carry it (see "Render seam"). Poses are rotated with quaternion products only, never platform trigonometry.
+- **Proof:** `tests/view.rs`, native and wasip1, with each final state pinned.
+  - A 6 m concrete tower anchored 1 m above the ground stands 120 ticks without an event. A charge at its foot cuts it loose; it falls and settles as rubble on the ground.
+  - A 125-piece block coming loose at once falls as sections of at most 64, one at a time under a cap of 1, in journal order, and every piece ends as rubble exactly once.
+  - A cap of zero, other structures' events and the refusals are covered.
+  - Mutation: without the cut, the big island is refused by the solver and the test fails.
+- **Not yet, and the surface it will need:** 3D scene components and transforms, so a 3D `engine.destructible` can stand from a scene. Then a 3D runtime beside `Destruction2d`. Then MCP and Studio:
+  - `debug_session` `hit` taking a 3D position;
+  - `inspect` counting 3D structures;
+  - `capture` drawing `chunks()` through the 3D renderer.
+  These should reuse the existing tools' arguments rather than add tools, because the MCP tool list has about 111 bytes of budget left. Character collision in 3D and cooked convex fragments come later.
 
 ## 3D rigid-body gates
 

@@ -1,0 +1,14 @@
+[package]
+name = "engine_destruction_3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional 3D destruction view on the gated rigid-body boundary: intact pieces as fixed boxes, loose islands as sections within the preset's cap, settled sections as rubble, and each piece's pose for renderers."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_destruction = { workspace = true, features = ["structure-3d"] }
+engine_physics_rapier3d = { workspace = true, features = ["solver"] }
