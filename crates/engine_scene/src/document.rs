@@ -192,6 +192,11 @@ pub struct TileLayerDoc {
     pub visible: bool,
     /// Sparse `16×16` chunks keyed as `"cx,cy"` for clean JSON map serialization (`0` = empty).
     pub chunks: BTreeMap<String, Vec<i32>>,
+    /// Keys this Patina does not know, kept as they were loaded so that saving never drops
+    /// them. Known fields are always written from the typed fields, so a kept key can never
+    /// stand in for an edited one.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl TileLayerDoc {
@@ -209,6 +214,7 @@ impl TileLayerDoc {
             int_grid_legend: BTreeMap::new(),
             visible: true,
             chunks: BTreeMap::new(),
+            extra: BTreeMap::new(),
         }
     }
 
@@ -327,6 +333,11 @@ pub struct EntityRecord {
     pub prefab: Option<String>,
     /// Component overrides (or full components when `prefab` is `None`).
     pub components: BTreeMap<String, Value>,
+    /// Keys this Patina does not know, kept as they were loaded so that saving never drops
+    /// them. Known fields are always written from the typed fields, so a kept key can never
+    /// stand in for an edited one.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl EntityRecord {
@@ -395,6 +406,11 @@ pub struct SceneDocument {
     pub tile_layers: Vec<TileLayerDoc>,
     /// Placed scene entities in deterministic `SceneEntityId` order.
     pub entities: BTreeMap<SceneEntityId, EntityRecord>,
+    /// Keys this Patina does not know, kept as they were loaded so that saving never drops
+    /// them. Known fields are always written from the typed fields, so a kept key can never
+    /// stand in for an edited one.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl SceneDocument {
@@ -414,6 +430,7 @@ impl SceneDocument {
                 TileLayerDoc::new_int_grid("Collision", 0.0),
             ],
             entities: BTreeMap::new(),
+            extra: BTreeMap::new(),
         }
     }
 

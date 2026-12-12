@@ -1067,6 +1067,7 @@ mod tests {
             doc.entities.insert(
                 SceneEntityId(id),
                 EntityRecord {
+                    extra: Default::default(),
                     id: SceneEntityId(id),
                     prefab: None,
                     components: serde_json::from_value(components).unwrap(),

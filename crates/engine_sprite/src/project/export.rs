@@ -540,6 +540,12 @@ fn prepare(
         artwork += 1;
     }
     let mut flattened = doc.clone();
+    // A game reads only what this Patina knows: keys it does not know (`SceneDocument::extra`)
+    // stay in the project's map and are not exported.
+    flattened.extra.clear();
+    for layer in &mut flattened.tile_layers {
+        layer.extra.clear();
+    }
     let mut source_paths = BTreeSet::new();
     let mut verified = BTreeMap::new();
     let mut checked = BTreeSet::new();
@@ -551,6 +557,7 @@ fn prepare(
             .resolve_components(registry, prefabs)
             .map_err(|e| e.to_string())?;
         record.prefab = None;
+        record.extra.clear();
         for (name, value) in &record.components {
             if !matches!(
                 name.as_str(),

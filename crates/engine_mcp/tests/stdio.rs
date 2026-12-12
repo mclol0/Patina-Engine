@@ -96,6 +96,7 @@ fn initial() -> SceneDocument {
     d.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: Default::default(),
@@ -384,3 +385,6 @@ mod file_ops;
 
 #[path = "cases/rename_references.rs"]
 mod rename_references;
+
+#[path = "cases/save_unknown_keys.rs"]
+mod save_unknown_keys;

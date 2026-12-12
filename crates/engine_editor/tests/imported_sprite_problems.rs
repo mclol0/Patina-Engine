@@ -45,6 +45,7 @@ fn broken_imports_are_problems_and_working_ones_are_not() {
         studio.doc.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: None,
                 components: [(component.to_owned(), value)].into(),

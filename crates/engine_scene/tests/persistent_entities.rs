@@ -21,6 +21,7 @@ fn document() -> (SceneDocument, PrefabRegistry) {
         doc.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: Some("chest".to_owned()),
                 components: Default::default(),

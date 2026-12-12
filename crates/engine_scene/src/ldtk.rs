@@ -617,6 +617,7 @@ fn convert_level_to_scene(
             entities.insert(
                 assigned_id,
                 EntityRecord {
+                    extra: Default::default(),
                     id: assigned_id,
                     prefab: preserved_rec.and_then(|r| r.prefab.clone()),
                     components: comps,
@@ -626,6 +627,7 @@ fn convert_level_to_scene(
     }
 
     Ok(SceneDocument {
+        extra: Default::default(),
         schema_version: SCENE_SCHEMA_VERSION,
         name: level.identifier.clone(),
         tile_size,

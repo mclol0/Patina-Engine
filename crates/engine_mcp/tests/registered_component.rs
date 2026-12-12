@@ -53,6 +53,7 @@ fn custom_game_type_flows_through_discovery_docs_validation_history_and_readback
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: Default::default(),

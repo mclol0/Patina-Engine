@@ -96,6 +96,7 @@ fn a_missing_prefab_is_the_same_error_over_mcp_as_in_studio() {
     doc.entities.insert(
         engine_scene::SceneEntityId(7),
         engine_scene::EntityRecord {
+            extra: Default::default(),
             id: engine_scene::SceneEntityId(7),
             prefab: Some("missing.prefab".into()),
             components: Default::default(),

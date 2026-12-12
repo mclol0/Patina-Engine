@@ -14,6 +14,7 @@ fn authored_npcs_activate_atomically_and_keep_runtime_memory_when_reentered() {
         doc.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: None,
                 components: [

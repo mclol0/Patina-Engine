@@ -339,6 +339,7 @@ mod tests {
         studio.doc.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: None,
                 components: Default::default(),

@@ -429,6 +429,7 @@ mod tests {
         let mut doc = SceneDocument::new_template("Masks", 16);
         let id = SceneEntityId(1);
         let mut rec = EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: Default::default(),

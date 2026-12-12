@@ -9,6 +9,7 @@ fn author_preview_undo_and_redo_an_animated_gate() {
     document.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: [("engine.transform".to_owned(), json!({"xy":[0,0]}))].into(),
@@ -104,6 +105,7 @@ fn a_scene_with_tween_clips_exports_from_studio_and_mcp_alike() {
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: [

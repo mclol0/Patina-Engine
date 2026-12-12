@@ -899,13 +899,9 @@ impl Session {
                 "Reopen the externally edited scene before reapplying your edits.",
             ));
         }
-        let json_error = |e| scene_error(SceneSdkError::Json(e));
-        let mut raw: Value = serde_json::from_str(&self.baseline).map_err(json_error)?;
-        let previous = SceneDocument::from_json(&self.baseline).map_err(scene_error)?;
-        let before = serde_json::to_value(previous).map_err(json_error)?;
-        let after = serde_json::to_value(&self.doc).map_err(json_error)?;
-        merge_scene_changes(&mut raw, &before, &after);
-        let text = serde_json::to_string_pretty(&raw).map_err(json_error)?;
+        // The same text Studio's save writes: the typed scene, with the keys this Patina does
+        // not know kept from the file (`SceneDocument::extra`).
+        let text = self.doc.to_json_pretty().map_err(scene_error)?;
         if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SCENE_BYTES {
             return Err(failure(
                 "scene_too_large",
@@ -920,39 +916,5 @@ impl Session {
         self.history.mark_saved();
         self.record("scene_save", "Save scene");
         Ok(json!({"revision":self.history.revision().to_string(),"dirty":false}))
-    }
-}
-
-/// Replay typed scene differences onto the original JSON. Scene readers accept extension keys.
-/// Re-serializing the whole typed scene would silently drop those keys from an edited file.
-fn merge_scene_changes(raw: &mut Value, before: &Value, after: &Value) {
-    if before == after {
-        return;
-    }
-    match (raw, before, after) {
-        (Value::Object(raw), Value::Object(before), Value::Object(after)) => {
-            for key in before.keys() {
-                if !after.contains_key(key) {
-                    raw.remove(key);
-                }
-            }
-            for (key, value) in after {
-                match (raw.get_mut(key), before.get(key)) {
-                    (Some(target), Some(prior)) => merge_scene_changes(target, prior, value),
-                    (_, prior) if prior != Some(value) => {
-                        raw.insert(key.clone(), value.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (Value::Array(raw), Value::Array(before), Value::Array(after))
-            if raw.len() == before.len() && before.len() == after.len() =>
-        {
-            for ((target, prior), updated) in raw.iter_mut().zip(before).zip(after) {
-                merge_scene_changes(target, prior, updated);
-            }
-        }
-        (raw, _, after) => raw.clone_from(after),
     }
 }

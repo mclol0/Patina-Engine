@@ -9,6 +9,7 @@ fn author_and_undo_a_keyed_message_using_reflected_fields() {
     document.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: Default::default(),

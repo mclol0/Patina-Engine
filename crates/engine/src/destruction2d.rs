@@ -391,6 +391,7 @@ mod tests {
         doc.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: None,
                 components,

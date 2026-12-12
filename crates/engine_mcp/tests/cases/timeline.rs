@@ -8,6 +8,7 @@ fn author_timeline_preview_seek_and_undo_through_real_stdio() {
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: Default::default(),

@@ -43,6 +43,7 @@ fn destructible_component_and_checks_discover_edit_validate_undo_over_stdio_and_
         baseline.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: None,
                 components: Default::default(),
@@ -319,6 +320,7 @@ fn a_recipe_cooks_a_wall_and_a_sledgehammer_preview_makes_a_hole_without_changin
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: Default::default(),
@@ -502,6 +504,7 @@ fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components,
@@ -511,6 +514,7 @@ fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a
     doc.entities.insert(
         other,
         EntityRecord {
+            extra: Default::default(),
             id: other,
             prefab: None,
             components: Default::default(),
@@ -523,6 +527,7 @@ fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a
     doc.entities.insert(
         runner,
         EntityRecord {
+            extra: Default::default(),
             id: runner,
             prefab: None,
             components: legs,
@@ -767,6 +772,7 @@ fn a_cut_dollhouse_sags_over_mcp_before_it_gives_way() {
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components,
@@ -876,6 +882,7 @@ fn walled_project(root: &Path) -> (SceneDocument, SceneEntityId, SceneEntityId) 
         doc.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: None,
                 components,

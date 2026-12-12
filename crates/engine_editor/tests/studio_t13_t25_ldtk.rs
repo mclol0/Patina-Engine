@@ -787,6 +787,7 @@ end
     scene.entities.insert(
         spawn_id,
         engine_scene::EntityRecord {
+            extra: Default::default(),
             id: spawn_id,
             prefab: Some("game.player_spawn".to_owned()),
             components: std::collections::BTreeMap::from([(
@@ -799,6 +800,7 @@ end
     scene.entities.insert(
         guide_id,
         engine_scene::EntityRecord {
+            extra: Default::default(),
             id: guide_id,
             prefab: Some("game.harbor_guide".to_owned()),
             components: std::collections::BTreeMap::from([(
@@ -811,6 +813,7 @@ end
     scene.entities.insert(
         portal_id,
         engine_scene::EntityRecord {
+            extra: Default::default(),
             id: portal_id,
             prefab: None,
             components: std::collections::BTreeMap::from([
@@ -952,6 +955,7 @@ fn t53_camera_clamp_missing_asset_diagnostics_and_starter_provenance() {
     }
     let spawn_id = doc.allocate_entity_id();
     let mut spawn_rec = engine_scene::EntityRecord {
+        extra: Default::default(),
         id: spawn_id,
         prefab: None,
         components: std::collections::BTreeMap::new(),
@@ -968,6 +972,7 @@ fn t53_camera_clamp_missing_asset_diagnostics_and_starter_provenance() {
 
     let missing_prop_id = doc.allocate_entity_id();
     let mut prop_rec = engine_scene::EntityRecord {
+        extra: Default::default(),
         id: missing_prop_id,
         prefab: None,
         components: std::collections::BTreeMap::new(),

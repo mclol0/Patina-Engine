@@ -88,6 +88,7 @@ fn scene(prefab: Option<&str>, name: &str) -> SceneDocument {
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: prefab.map(str::to_owned),
             components,
@@ -212,6 +213,7 @@ fn failed_incoming_scene_rolls_back_keeps_previous_area_and_can_retry() {
     invalid.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: BTreeMap::from([("unknown".into(), json!({}))]),

@@ -49,6 +49,7 @@ fn scene() -> SceneDocument {
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components,
@@ -529,6 +530,7 @@ mod tests {
                         doc.entities.insert(
                             id,
                             EntityRecord {
+                                extra: Default::default(),
                                 id,
                                 prefab: None,
                                 components,

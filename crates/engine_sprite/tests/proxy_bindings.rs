@@ -244,6 +244,7 @@ mod desktop {
         scene.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: Some("prop".into()),
                 components: Default::default(),

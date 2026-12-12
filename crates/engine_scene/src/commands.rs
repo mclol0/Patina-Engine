@@ -351,6 +351,7 @@ impl EditorCommand for PlaceEntityCommand {
         doc.entities.insert(
             id,
             EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: self.prefab_id.clone(),
                 components: comps,

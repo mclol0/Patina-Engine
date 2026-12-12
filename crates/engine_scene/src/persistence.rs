@@ -57,6 +57,7 @@ impl PersistentScene {
                             replacement.entities.insert(
                                 id,
                                 EntityRecord {
+                                    extra: Default::default(),
                                     id,
                                     prefab: None,
                                     components: components.clone(),

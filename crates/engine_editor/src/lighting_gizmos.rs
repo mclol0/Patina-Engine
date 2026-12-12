@@ -358,6 +358,7 @@ mod tests {
         let mut scene = SceneDocument::new_template("yard", 16);
         let id = scene.allocate_entity_id();
         let rec = EntityRecord {
+            extra: Default::default(),
             id,
             prefab: Some("lamp".into()),
             components: BTreeMap::from([

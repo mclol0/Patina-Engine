@@ -342,6 +342,7 @@ mod tests {
         studio.doc.entities.insert(
             id,
             engine_scene::EntityRecord {
+                extra: Default::default(),
                 id,
                 prefab: None,
                 components,

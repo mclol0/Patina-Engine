@@ -9,6 +9,7 @@ fn guard_brain_authors_over_stdio_through_the_studio_command_bus() {
     doc.entities.insert(
         id,
         EntityRecord {
+            extra: Default::default(),
             id,
             prefab: None,
             components: Default::default(),
