@@ -14,11 +14,11 @@ use engine_gpu_2d::{
     AseTagDirection, AsepriteDoc2d, AtlasPackConfig2d, Bone2d, BoneChannel2d, BoneTransform2d,
     Camera2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings, NineSlice2d, Palette2d,
     PixelFont2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, Renderer2d,
-    Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, Spline2d, SplineTerrainStyle2d, Sprite2d,
-    SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d, TILE_FLIP_X,
-    TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d, emit_psd_layer_sprites,
-    emit_spline_terrain_sprites, encode_aseprite, encode_psd, generate_ui_frame_rgba8,
-    parse_aseprite, parse_psd, solve_two_bone_ik_2d,
+    Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, ShadowSegment2d, Spline2d,
+    SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d,
+    SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
+    emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite, encode_psd,
+    generate_ui_frame_rgba8, parse_aseprite, parse_psd, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -112,12 +112,12 @@ fn build_courtyard(
     };
     let lighting = Lighting2dSettings {
         ambient_rgb: [0.22, 0.26, 0.36],
-        lights: vec![PointLight2d {
-            pos_px: [54.0, 46.0],
-            radius_px: 52.0,
-            intensity: 1.15,
-            color_rgb: [1.0, 0.85, 0.60],
-        }],
+        lights: vec![PointLight2d::point(
+            [54.0, 46.0],
+            52.0,
+            1.15,
+            [1.0, 0.85, 0.60],
+        )],
         occluders: Vec::new(),
     };
     (renderer, camera, sprites, lighting)
@@ -324,12 +324,12 @@ fn tilemap_2d_shadows_rotation_resize_and_device_loss_recovery_live() {
     // Point light on the LEFT of the pillar at (40, 48), radius 90px
     let lighting_shadowed = Lighting2dSettings {
         ambient_rgb: [0.16, 0.18, 0.24],
-        lights: vec![PointLight2d {
-            pos_px: [40.0, 48.0],
-            radius_px: 90.0,
-            intensity: 1.35,
-            color_rgb: [1.0, 0.94, 0.80],
-        }],
+        lights: vec![PointLight2d::point(
+            [40.0, 48.0],
+            90.0,
+            1.35,
+            [1.0, 0.94, 0.80],
+        )],
         occluders,
     };
 
@@ -945,12 +945,12 @@ fn spline_2d_terrain_and_hill_shadows_live() {
     // the extracted hill-crest ShadowSegment2d blocks rays from reaching the RIGHT valley (124, 52)!
     let lighting = Lighting2dSettings {
         ambient_rgb: [0.16, 0.18, 0.24],
-        lights: vec![PointLight2d {
-            pos_px: [36.0, 52.0],
-            radius_px: 135.0,
-            color_rgb: [1.0, 0.90, 0.72],
-            intensity: 1.6,
-        }],
+        lights: vec![PointLight2d::point(
+            [36.0, 52.0],
+            135.0,
+            1.6,
+            [1.0, 0.90, 0.72],
+        )],
         occluders,
     };
     let cam = Camera2d {
@@ -1341,6 +1341,147 @@ fn aseprite_zlib_atlas_pack_tag_animation_and_nine_slice_live() {
         atlas.height,
         stats0.sprite_draw_calls,
         pixel(&rgba1, 40, 46),
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D soft penumbra & spotlight proof"
+)]
+fn soft_penumbra_and_directional_spotlight_2d_render_cleanly_on_gpu() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    let white_tex = renderer
+        .register_rgba8_texture(&mut gpu, "white_floor", 4, 4, &[240u8; 4 * 4 * 4])
+        .unwrap();
+    let mut floor = Sprite2d::new(white_tex, [0.0, 0.0], [W as f32, H as f32]);
+    floor.layer = Layer2d::GROUND;
+    floor.stable_id = 1;
+    let cam = Camera2d {
+        center: [W as f32 * 0.5, H as f32 * 0.5],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // 1. Soft penumbra area light at (40, 45) casting a shadow across a vertical wall at x=72, y=30..60.
+    let wall = ShadowSegment2d::new([72.0, 30.0], [72.0, 60.0]);
+    let hard_settings = Lighting2dSettings {
+        ambient_rgb: [0.10, 0.10, 0.12],
+        lights: vec![PointLight2d::point(
+            [40.0, 45.0],
+            130.0,
+            1.35,
+            [1.0, 0.95, 0.85],
+        )],
+        occluders: vec![wall],
+    };
+    let soft_settings = Lighting2dSettings {
+        ambient_rgb: [0.10, 0.10, 0.12],
+        lights: vec![PointLight2d::soft_point(
+            [40.0, 45.0],
+            130.0,
+            10.0,
+            1.35,
+            [1.0, 0.95, 0.85],
+        )],
+        occluders: vec![wall],
+    };
+
+    let (hard_tex, _) = renderer
+        .render(&mut gpu, &cam, &[floor], Some(&hard_settings))
+        .unwrap();
+    let hard_rgba = gpu.readback_rgba8(hard_tex).unwrap();
+    let (soft_tex, _) = renderer
+        .render(&mut gpu, &cam, &[floor], Some(&soft_settings))
+        .unwrap();
+    let soft_rgba = gpu.readback_rgba8(soft_tex).unwrap();
+
+    // Deep umbra behind wall center at (104, 45) stays dark in BOTH hard & soft modes.
+    let hard_umbra = pixel(&hard_rgba, 104, 45)[0];
+    let soft_umbra = pixel(&soft_rgba, 104, 45)[0];
+    assert!(
+        hard_umbra < 35 && soft_umbra < 35,
+        "deep umbra must stay dark: hard={hard_umbra} soft={soft_umbra}"
+    );
+    // Open lit region at (104, 4) stays brightly lit in BOTH modes.
+    let soft_lit = pixel(&soft_rgba, 104, 4)[0];
+    assert!(
+        soft_lit > 140,
+        "open area must be brightly lit, got {soft_lit}"
+    );
+
+    // Along the top shadow boundary column x=104 (y=4..45), soft penumbra produces smooth intermediate
+    // half-lit shades strictly between umbra (<40) and lit (>120), whereas hard shadows step abruptly!
+    let soft_penumbra_px = (4..45)
+        .filter(|&y| {
+            let r = pixel(&soft_rgba, 104, y)[0];
+            r > 42 && r < 130
+        })
+        .count();
+    let hard_penumbra_px = (4..45)
+        .filter(|&y| {
+            let r = pixel(&hard_rgba, 104, y)[0];
+            r > 42 && r < 130
+        })
+        .count();
+    assert!(
+        soft_penumbra_px >= 8 && soft_penumbra_px > hard_penumbra_px + 4,
+        "soft area light must produce smooth penumbra gradient (>8 mid-shade pixels), got soft={soft_penumbra_px} hard={hard_penumbra_px}"
+    );
+
+    // 2. Directional 2D spotlight at (80, 45) pointing right (+X, angle 0), cone 15..35 deg!
+    let spot_settings = Lighting2dSettings {
+        ambient_rgb: [0.08, 0.08, 0.10],
+        lights: vec![
+            PointLight2d::spot(
+                [80.0, 45.0],
+                95.0,
+                1.5,
+                [0.45, 0.92, 1.0],
+                0.0,
+                15.0_f32.to_radians(),
+                35.0_f32.to_radians(),
+            )
+            .with_source_radius(4.0),
+        ],
+        occluders: Vec::new(),
+    };
+    let (spot_tex, _) = renderer
+        .render(&mut gpu, &cam, &[floor], Some(&spot_settings))
+        .unwrap();
+    let spot_rgba = gpu.readback_rgba8(spot_tex).unwrap();
+    let in_beam = pixel(&spot_rgba, 120, 45);
+    let behind_beam = pixel(&spot_rgba, 40, 45);
+    let above_beam = pixel(&spot_rgba, 80, 10);
+    assert!(
+        in_beam[2] > 140 && behind_beam[2] < 35 && above_beam[2] < 35,
+        "2D spotlight must illuminate +X beam ({in_beam:?}) while keeping behind ({behind_beam:?}) and side ({above_beam:?}) dark"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] soft_penumbra_spot_ok: backend={:?} soft_penumbra_px={soft_penumbra_px} hard_penumbra_px={hard_penumbra_px} umbra={soft_umbra} lit={soft_lit} spot_beam={in_beam:?} behind={behind_beam:?}",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();

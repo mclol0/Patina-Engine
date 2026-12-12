@@ -83,12 +83,12 @@ fn build_scene(
     };
     let lighting = Lighting2dSettings {
         ambient_rgb: [0.22, 0.26, 0.36],
-        lights: vec![PointLight2d {
-            pos_px: [54.0, 46.0],
-            radius_px: 52.0,
-            intensity: 1.15,
-            color_rgb: [1.0, 0.85, 0.60],
-        }],
+        lights: vec![PointLight2d::point(
+            [54.0, 46.0],
+            52.0,
+            1.15,
+            [1.0, 0.85, 0.60],
+        )],
         occluders: Vec::new(),
     };
     Ok((

@@ -514,12 +514,12 @@ fn build_village(
 
     let lighting = Lighting2dSettings {
         ambient_rgb: [0.22, 0.26, 0.38],
-        lights: vec![PointLight2d {
-            pos_px: [68.0, 50.0],
-            radius_px: 88.0,
-            intensity: 1.45,
-            color_rgb: [1.0, 0.88, 0.58],
-        }],
+        lights: vec![PointLight2d::point(
+            [68.0, 50.0],
+            88.0,
+            1.45,
+            [1.0, 0.88, 0.58],
+        )],
         occluders,
     };
 

@@ -1,4 +1,5 @@
-//! Removable dual-tier dynamic 2D lighting feature (`RenderFeature`).
+//! Removable dual-tier dynamic 2D lighting feature (`RenderFeature`) with hard/soft penumbra
+//! shadows and directional 2D spotlight cones.
 //!
 //! - On `Tier1WebGpuCore` / `Tier2` / `Tier3` (`has_compute && has_storage_buffers`):
 //!   a `@compute` pass preprocesses active [`PointLight2d`]s (clamping radii, premultiplying
@@ -6,6 +7,9 @@
 //!   the resulting storage buffer.
 //! - On `Tier0WebGl2Compat` (WebGL2 / GLES 3.0): CPU performs the exact same preprocessing
 //!   and uploads the uniform block to a GLSL ES 3.00-verified fragment shader.
+//! - Setting [`PointLight2d::source_radius_px`] `> 0.0` enables analytic 2D area-light soft
+//!   penumbra shadows (with `0.0` preserving crisp 1-ray pixel-art hard shadows); setting
+//!   [`PointLight2d::spot_outer_half_angle_rad`] `< PI` enables smooth Hermite 2D spotlight cones.
 //! - Disabling or unregistering [`DynamicLighting2dFeature`] leaves core 2D rendering valid
 //!   with zero edits to core code.
 
@@ -15,7 +19,7 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Maximum dynamic 2D point lights evaluated per frame.
+/// Maximum dynamic 2D point/spot lights evaluated per frame.
 pub const MAX_LIGHTS_2D: usize = 16;
 
 /// Maximum 2D shadow-caster occluder line segments evaluated per frame.
@@ -53,7 +57,7 @@ impl ShadowSegment2d {
     }
 }
 
-/// CPU mirror of the GPU 2D ray-segment shadow occlusion test (`true` if `seg` blocks `origin -> target`).
+/// CPU mirror of the GPU 2D hard ray-segment shadow occlusion test (`true` if `seg` blocks `origin -> target`).
 #[must_use]
 pub fn segment_occludes_ray_2d(origin: [f32; 2], target: [f32; 2], seg: ShadowSegment2d) -> bool {
     let dx = target[0] - origin[0];
@@ -71,7 +75,108 @@ pub fn segment_occludes_ray_2d(origin: [f32; 2], target: [f32; 2], seg: ShadowSe
     t > 0.002 && t < 0.998 && (0.0..=1.0).contains(&u)
 }
 
-/// One 2D dynamic point light in logical scene-pixel coordinates.
+/// CPU mirror of the GPU analytic 2D disk-segment soft penumbra occlusion fraction (`0.0` = lit, `1.0` = full umbra).
+///
+/// When `source_radius_px <= 0.01`, reduces identically to [`segment_occludes_ray_2d`].
+#[must_use]
+pub fn segment_penumbra_occlusion_2d(
+    light_pos: [f32; 2],
+    source_radius_px: f32,
+    frag_px: [f32; 2],
+    seg: ShadowSegment2d,
+) -> f32 {
+    if source_radius_px <= 0.01 {
+        return if segment_occludes_ray_2d(light_pos, frag_px, seg) {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    let tlx = light_pos[0] - frag_px[0];
+    let tly = light_pos[1] - frag_px[1];
+    let dist = (tlx * tlx + tly * tly).sqrt();
+    if dist <= source_radius_px + 0.01 {
+        return 0.0;
+    }
+    let fwd_x = tlx / dist;
+    let fwd_y = tly / dist;
+    let perp_x = -fwd_y;
+    let perp_y = fwd_x;
+
+    let rax = seg.a_px[0] - frag_px[0];
+    let ray = seg.a_px[1] - frag_px[1];
+    let rbx = seg.b_px[0] - frag_px[0];
+    let rby = seg.b_px[1] - frag_px[1];
+
+    let mut ax = rax * fwd_x + ray * fwd_y;
+    let mut ay = rax * perp_x + ray * perp_y;
+    let mut bx = rbx * fwd_x + rby * fwd_y;
+    let mut by = rbx * perp_x + rby * perp_y;
+
+    let eps = 0.05_f32;
+    let x_max = dist - 0.05;
+    if (ax <= eps && bx <= eps) || (ax >= x_max && bx >= x_max) {
+        return 0.0;
+    }
+    if ax < eps {
+        let t = (eps - ax) / (bx - ax).max(1e-5);
+        ay += (by - ay) * t;
+        ax = eps;
+    } else if bx < eps {
+        let t = (eps - bx) / (ax - bx).max(1e-5);
+        by += (ay - by) * t;
+        bx = eps;
+    }
+    if ax > x_max {
+        let t = (x_max - ax) / (bx - ax).min(-1e-5);
+        ay += (by - ay) * t;
+        ax = x_max;
+    } else if bx > x_max {
+        let t = (x_max - bx) / (ax - bx).min(-1e-5);
+        by += (ay - by) * t;
+        bx = x_max;
+    }
+    let y0 = ay * (dist / ax.max(eps));
+    let y1 = by * (dist / bx.max(eps));
+    let lo = y0.min(y1).clamp(-source_radius_px, source_radius_px);
+    let hi = y0.max(y1).clamp(-source_radius_px, source_radius_px);
+    ((hi - lo) / (2.0 * source_radius_px)).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of the GPU 2D smooth Hermite spotlight cone attenuation factor in `[0.0, 1.0]`.
+#[must_use]
+pub fn spot_cone_attenuation_2d(
+    light_pos: [f32; 2],
+    frag_px: [f32; 2],
+    direction_rad: f32,
+    inner_half_angle_rad: f32,
+    outer_half_angle_rad: f32,
+) -> f32 {
+    if outer_half_angle_rad >= std::f32::consts::PI - 1e-4 {
+        return 1.0;
+    }
+    let dx = frag_px[0] - light_pos[0];
+    let dy = frag_px[1] - light_pos[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-6 {
+        return 1.0;
+    }
+    let inv_len = len2.sqrt().recip();
+    let cos_ang = (dx * inv_len) * direction_rad.cos() + (dy * inv_len) * direction_rad.sin();
+    let outer = outer_half_angle_rad.clamp(0.01, std::f32::consts::PI);
+    let inner = inner_half_angle_rad.clamp(0.0, outer);
+    let cos_outer = outer.cos();
+    let cos_inner = inner.cos();
+    let inv_span = 1.0 / (cos_inner - cos_outer).max(1e-4);
+    let t = ((cos_ang - cos_outer) * inv_span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn default_omni_half_angle() -> f32 {
+    std::f32::consts::PI
+}
+
+/// One 2D dynamic point or directional spotlight in logical scene-pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PointLight2d {
     /// Light center in logical pixels `(x, y)` relative to the scene target top-left.
@@ -82,6 +187,106 @@ pub struct PointLight2d {
     pub intensity: f32,
     /// Linear RGB light color.
     pub color_rgb: [f32; 3],
+    /// Emitter disk radius in logical pixels for analytic soft penumbra shadows (`0.0` = hard shadows).
+    #[serde(default)]
+    pub source_radius_px: f32,
+    /// Spotlight aim angle in radians (`0.0` = `+X` right, `+PI/2` = `+Y` down in screen coordinates).
+    #[serde(default)]
+    pub spot_direction_rad: f32,
+    /// Spotlight full-brightness inner cone half-angle in radians (`PI` = omnidirectional point light).
+    #[serde(default = "default_omni_half_angle")]
+    pub spot_inner_half_angle_rad: f32,
+    /// Spotlight outer falloff cone half-angle in radians (`PI` = omnidirectional point light).
+    #[serde(default = "default_omni_half_angle")]
+    pub spot_outer_half_angle_rad: f32,
+}
+
+impl Default for PointLight2d {
+    fn default() -> Self {
+        Self {
+            pos_px: [0.0, 0.0],
+            radius_px: 64.0,
+            intensity: 1.0,
+            color_rgb: [1.0, 1.0, 1.0],
+            source_radius_px: 0.0,
+            spot_direction_rad: 0.0,
+            spot_inner_half_angle_rad: std::f32::consts::PI,
+            spot_outer_half_angle_rad: std::f32::consts::PI,
+        }
+    }
+}
+
+impl PointLight2d {
+    /// Constructs a crisp omnidirectional 2D point light (`source_radius_px = 0.0`).
+    #[must_use]
+    pub const fn point(
+        pos_px: [f32; 2],
+        radius_px: f32,
+        intensity: f32,
+        color_rgb: [f32; 3],
+    ) -> Self {
+        Self {
+            pos_px,
+            radius_px,
+            intensity,
+            color_rgb,
+            source_radius_px: 0.0,
+            spot_direction_rad: 0.0,
+            spot_inner_half_angle_rad: std::f32::consts::PI,
+            spot_outer_half_angle_rad: std::f32::consts::PI,
+        }
+    }
+
+    /// Constructs an omnidirectional area-disk 2D point light with analytic soft penumbra shadows.
+    #[must_use]
+    pub const fn soft_point(
+        pos_px: [f32; 2],
+        radius_px: f32,
+        source_radius_px: f32,
+        intensity: f32,
+        color_rgb: [f32; 3],
+    ) -> Self {
+        Self {
+            pos_px,
+            radius_px,
+            intensity,
+            color_rgb,
+            source_radius_px,
+            spot_direction_rad: 0.0,
+            spot_inner_half_angle_rad: std::f32::consts::PI,
+            spot_outer_half_angle_rad: std::f32::consts::PI,
+        }
+    }
+
+    /// Constructs a directional 2D spotlight / flashlight cone with smooth inner-to-outer falloff.
+    #[must_use]
+    pub const fn spot(
+        pos_px: [f32; 2],
+        radius_px: f32,
+        intensity: f32,
+        color_rgb: [f32; 3],
+        direction_rad: f32,
+        inner_half_angle_rad: f32,
+        outer_half_angle_rad: f32,
+    ) -> Self {
+        Self {
+            pos_px,
+            radius_px,
+            intensity,
+            color_rgb,
+            source_radius_px: 0.0,
+            spot_direction_rad: direction_rad,
+            spot_inner_half_angle_rad: inner_half_angle_rad,
+            spot_outer_half_angle_rad: outer_half_angle_rad,
+        }
+    }
+
+    /// Sets the physical area-light emitter disk radius in logical pixels for soft penumbra shadows.
+    #[must_use]
+    pub const fn with_source_radius(mut self, source_radius_px: f32) -> Self {
+        self.source_radius_px = source_radius_px;
+        self
+    }
 }
 
 /// Scene-wide 2D lighting parameters shared identically by modern compute and WebGL2 fallback paths.
@@ -89,9 +294,9 @@ pub struct PointLight2d {
 pub struct Lighting2dSettings {
     /// Ambient base RGB illumination (`[1, 1, 1]` = unlit fullbright).
     pub ambient_rgb: [f32; 3],
-    /// Active point lights (at most [`MAX_LIGHTS_2D`]).
+    /// Active point/spot lights (at most [`MAX_LIGHTS_2D`]).
     pub lights: Vec<PointLight2d>,
-    /// Optional 2D shadow-casting line segments blocking point lights (at most [`MAX_SHADOW_SEGMENTS_2D`]).
+    /// Optional 2D shadow-casting line segments blocking lights (at most [`MAX_SHADOW_SEGMENTS_2D`]).
     #[serde(default)]
     pub occluders: Vec<ShadowSegment2d>,
 }
@@ -106,17 +311,19 @@ impl Default for Lighting2dSettings {
     }
 }
 
-/// GPU-packed single light entry (`32` bytes, std140 & std430 compatible).
+/// GPU-packed single light entry (`48` bytes, std140 & std430 compatible).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuLight2d {
-    /// `(pos_x, pos_y, inv_radius_sq, intensity)`.
+    /// `(pos_x, pos_y, inv_radius_sq, intensity)` (input `.z` = `radius_px` prior to prep).
     pub pos_inv_r2_intensity: [f32; 4],
-    /// `(r, g, b, enabled_flag)`.
-    pub color_enabled: [f32; 4],
+    /// `(r, g, b, source_radius_px)` (`.rgb` premultiplied by `intensity` during prep).
+    pub color_source_radius: [f32; 4],
+    /// `(spot_dir_x, spot_dir_y, cos_outer, inv_cos_span)` (`cos_outer <= -1.5` = omnidirectional).
+    pub spot_dir_cos: [f32; 4],
 }
 
-/// GPU-packed lighting + shadow-occluder uniform/storage block (`32 + 512 + 512 = 1,056` bytes).
+/// GPU-packed lighting + shadow-occluder uniform/storage block (`32 + 768 + 512 = 1,312` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuLighting2dBlock {
@@ -131,8 +338,8 @@ pub struct GpuLighting2dBlock {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<GpuLight2d>() == 32);
-    assert!(std::mem::size_of::<GpuLighting2dBlock>() == 1056);
+    assert!(std::mem::size_of::<GpuLight2d>() == 48);
+    assert!(std::mem::size_of::<GpuLighting2dBlock>() == 1312);
 };
 
 /// Packs raw lights and shadow occluders into a GPU input block prior to compute or CPU preprocessing.
@@ -147,7 +354,28 @@ pub fn pack_raw_lights(settings: &Lighting2dSettings, viewport_px: [u32; 2]) -> 
             src.radius_px.max(1.0),
             src.intensity.max(0.0),
         ];
-        dst.color_enabled = [src.color_rgb[0], src.color_rgb[1], src.color_rgb[2], 1.0];
+        dst.color_source_radius = [
+            src.color_rgb[0],
+            src.color_rgb[1],
+            src.color_rgb[2],
+            src.source_radius_px.max(0.0),
+        ];
+        let outer = src.spot_outer_half_angle_rad;
+        if outer >= std::f32::consts::PI - 1e-4 {
+            dst.spot_dir_cos = [1.0, 0.0, -2.0, 0.0];
+        } else {
+            let clamped_outer = outer.clamp(0.01, std::f32::consts::PI);
+            let clamped_inner = src.spot_inner_half_angle_rad.clamp(0.0, clamped_outer);
+            let cos_outer = clamped_outer.cos();
+            let cos_inner = clamped_inner.cos();
+            let inv_span = 1.0 / (cos_inner - cos_outer).max(1e-4);
+            dst.spot_dir_cos = [
+                src.spot_direction_rad.cos(),
+                src.spot_direction_rad.sin(),
+                cos_outer,
+                inv_span,
+            ];
+        }
     }
     let occ_count = settings.occluders.len().min(MAX_SHADOW_SEGMENTS_2D);
     let mut occluders = [[0.0_f32; 4]; MAX_SHADOW_SEGMENTS_2D];
@@ -185,15 +413,17 @@ pub fn pack_raw_lights(settings: &Lighting2dSettings, viewport_px: [u32; 2]) -> 
 #[must_use]
 pub fn preprocess_lights_cpu(raw: &GpuLighting2dBlock) -> GpuLighting2dBlock {
     let mut out = *raw;
-    for light in &mut out.lights {
-        if light.color_enabled[3] > 0.5 {
-            let r = light.pos_inv_r2_intensity[2].max(1.0);
-            let intensity = light.pos_inv_r2_intensity[3].max(0.0);
-            light.pos_inv_r2_intensity[2] = 1.0 / (r * r);
-            light.color_enabled[0] *= intensity;
-            light.color_enabled[1] *= intensity;
-            light.color_enabled[2] *= intensity;
-        }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let count = (raw.ambient_count[3].max(0.0) + 0.5) as usize;
+    let active = count.min(MAX_LIGHTS_2D);
+    for light in &mut out.lights[..active] {
+        let r = light.pos_inv_r2_intensity[2].max(1.0);
+        let intensity = light.pos_inv_r2_intensity[3].max(0.0);
+        light.pos_inv_r2_intensity[2] = 1.0 / (r * r);
+        light.color_source_radius[0] *= intensity;
+        light.color_source_radius[1] *= intensity;
+        light.color_source_radius[2] *= intensity;
+        light.color_source_radius[3] = light.color_source_radius[3].max(0.0);
     }
     out
 }
@@ -244,5 +474,55 @@ impl RenderFeature for DynamicLighting2dFeature {
             ],
             ..FeatureManifest::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_penumbra_and_spot_cone_match_physical_bounds() {
+        // Horizontal wall from x=40..80 at y=40; light at (40, 20) with disk radius R=8px.
+        let wall = ShadowSegment2d::new([40.0, 40.0], [80.0, 40.0]);
+        let light = [40.0, 20.0];
+
+        // Deep behind the wall center at (60, 60) -> full umbra (occlusion = 1.0).
+        let umbra = segment_penumbra_occlusion_2d(light, 8.0, [60.0, 60.0], wall);
+        assert!(
+            (umbra - 1.0).abs() < 1e-4,
+            "expected full umbra, got {umbra}"
+        );
+
+        // Directly below the wall's left endpoint x=40 at (40, 60) -> exact 50% penumbra!
+        let edge = segment_penumbra_occlusion_2d(light, 8.0, [40.0, 60.0], wall);
+        assert!(
+            (edge - 0.5).abs() < 1e-3,
+            "expected 50% penumbra at edge, got {edge}"
+        );
+
+        // Far outside left of the wall at (10, 60) -> completely unoccluded (0.0).
+        let lit = segment_penumbra_occlusion_2d(light, 8.0, [10.0, 60.0], wall);
+        assert!(lit < 1e-4, "expected fully lit outside penumbra, got {lit}");
+
+        // Hard shadow mode (source_radius = 0.0) gives binary 0.0 or 1.0.
+        assert_eq!(
+            segment_penumbra_occlusion_2d(light, 0.0, [60.0, 60.0], wall),
+            1.0
+        );
+        assert_eq!(
+            segment_penumbra_occlusion_2d(light, 0.0, [10.0, 60.0], wall),
+            0.0
+        );
+
+        // 2D spotlight pointing right (+X, angle 0) with 20..40 deg cone.
+        let inner = 20.0_f32.to_radians();
+        let outer = 40.0_f32.to_radians();
+        let center_beam = spot_cone_attenuation_2d([0.0, 0.0], [50.0, 0.0], 0.0, inner, outer);
+        let edge_beam = spot_cone_attenuation_2d([0.0, 0.0], [50.0, 28.8], 0.0, inner, outer);
+        let behind_beam = spot_cone_attenuation_2d([0.0, 0.0], [-50.0, 0.0], 0.0, inner, outer);
+        assert!((center_beam - 1.0).abs() < 1e-5);
+        assert!(edge_beam > 0.15 && edge_beam < 0.85, "got {edge_beam}");
+        assert_eq!(behind_beam, 0.0);
     }
 }

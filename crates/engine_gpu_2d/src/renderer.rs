@@ -281,11 +281,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Tier1+ GPU compute pass preprocessing active 2D point lights + shadow occluders into storage.
+/// Tier1+ GPU compute pass preprocessing active 2D point/spot lights + shadow occluders into storage.
 pub const LIGHTING_COMPUTE_PREP_WGSL: &str = r#"
 struct GpuLight2d {
     pos_inv_r2_intensity: vec4<f32>,
-    color_enabled: vec4<f32>,
+    color_source_radius: vec4<f32>,
+    spot_dir_cos: vec4<f32>,
 };
 
 struct GpuLighting2dBlock {
@@ -305,13 +306,17 @@ fn cs_prepare_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
         prepared_lights.ambient_count = raw_lights.ambient_count;
         prepared_lights.viewport_pad = raw_lights.viewport_pad;
     }
+    let count = min(u32(max(raw_lights.ambient_count.w, 0.0) + 0.5), 16u);
     if (i < 16u) {
         var light = raw_lights.lights[i];
-        if (light.color_enabled.w > 0.5) {
+        if (i < count) {
             let r = max(light.pos_inv_r2_intensity.z, 1.0);
             let intensity = max(light.pos_inv_r2_intensity.w, 0.0);
             light.pos_inv_r2_intensity.z = 1.0 / (r * r);
-            light.color_enabled = vec4<f32>(light.color_enabled.rgb * intensity, 1.0);
+            light.color_source_radius = vec4<f32>(
+                light.color_source_radius.rgb * intensity,
+                max(light.color_source_radius.w, 0.0),
+            );
         }
         prepared_lights.lights[i] = light;
         prepared_lights.occluders[i] = raw_lights.occluders[i];
@@ -320,11 +325,12 @@ fn cs_prepare_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// Tier1+ lit composite reading prepared lights + shadow occluders directly from `var<storage, read>`.
+/// Tier1+ lit composite reading prepared lights + soft/hard shadow occluders directly from `var<storage, read>`.
 pub const LIGHTING_COMPOSITE_STORAGE_WGSL: &str = r#"
 struct GpuLight2d {
     pos_inv_r2_intensity: vec4<f32>,
-    color_enabled: vec4<f32>,
+    color_source_radius: vec4<f32>,
+    spot_dir_cos: vec4<f32>,
 };
 
 struct GpuLighting2dBlock {
@@ -370,6 +376,58 @@ fn segment_occludes(light_pos: vec2<f32>, frag_px: vec2<f32>, seg: vec4<f32>) ->
     return t > 0.002 && t < 0.998 && u >= 0.0 && u <= 1.0;
 }
 
+fn segment_penumbra_occlusion(
+    light_pos: vec2<f32>,
+    source_radius: f32,
+    frag_px: vec2<f32>,
+    seg: vec4<f32>,
+) -> f32 {
+    if (source_radius <= 0.01) {
+        return select(0.0, 1.0, segment_occludes(light_pos, frag_px, seg));
+    }
+    let to_light = light_pos - frag_px;
+    let dist = length(to_light);
+    if (dist <= source_radius + 0.01) {
+        return 0.0;
+    }
+    let fwd = to_light / dist;
+    let perp = vec2<f32>(-fwd.y, fwd.x);
+    let ra = seg.xy - frag_px;
+    let rb = seg.zw - frag_px;
+    var ax = dot(ra, fwd);
+    var ay = dot(ra, perp);
+    var bx = dot(rb, fwd);
+    var by = dot(rb, perp);
+    let eps = 0.05;
+    let x_max = dist - 0.05;
+    if ((ax <= eps && bx <= eps) || (ax >= x_max && bx >= x_max)) {
+        return 0.0;
+    }
+    if (ax < eps) {
+        let t = (eps - ax) / max(bx - ax, 1e-5);
+        ay = mix(ay, by, t);
+        ax = eps;
+    } else if (bx < eps) {
+        let t = (eps - bx) / max(ax - bx, 1e-5);
+        by = mix(by, ay, t);
+        bx = eps;
+    }
+    if (ax > x_max) {
+        let t = (x_max - ax) / min(bx - ax, -1e-5);
+        ay = mix(ay, by, t);
+        ax = x_max;
+    } else if (bx > x_max) {
+        let t = (x_max - bx) / min(ax - bx, -1e-5);
+        by = mix(by, ay, t);
+        bx = x_max;
+    }
+    let y0 = ay * (dist / max(ax, eps));
+    let y1 = by * (dist / max(bx, eps));
+    let lo = clamp(min(y0, y1), -source_radius, source_radius);
+    let hi = clamp(max(y0, y1), -source_radius, source_radius);
+    return clamp((hi - lo) / (2.0 * source_radius), 0.0, 1.0);
+}
+
 @fragment
 fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(scene_tex, scene_samp, in.uv);
@@ -386,19 +444,36 @@ fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
         let dist2 = dot(d, d);
         let norm2 = clamp(dist2 * l.pos_inv_r2_intensity.z, 0.0, 1.0);
         if (norm2 < 1.0) {
-            var blocked = false;
-            for (var s = 0u; s < 32u; s = s + 1u) {
-                if (s >= occ_count) {
-                    break;
-                }
-                if (segment_occludes(l.pos_inv_r2_intensity.xy, px, lighting.occluders[s])) {
-                    blocked = true;
-                    break;
-                }
+            let cos_outer = l.spot_dir_cos.z;
+            var spot_factor = 1.0;
+            if (cos_outer > -1.5 && dist2 > 1e-6) {
+                let cos_ang = dot(normalize(d), l.spot_dir_cos.xy);
+                let raw_t = clamp((cos_ang - cos_outer) * l.spot_dir_cos.w, 0.0, 1.0);
+                spot_factor = raw_t * raw_t * (3.0 - 2.0 * raw_t);
             }
-            if (!blocked) {
-                let falloff = (1.0 - norm2) * (1.0 - norm2);
-                accum = accum + l.color_enabled.rgb * falloff;
+            if (spot_factor > 0.001) {
+                let src_r = l.color_source_radius.w;
+                var occ_total = 0.0;
+                for (var s = 0u; s < 32u; s = s + 1u) {
+                    if (s >= occ_count || occ_total >= 0.999) {
+                        break;
+                    }
+                    occ_total = clamp(
+                        occ_total + segment_penumbra_occlusion(
+                            l.pos_inv_r2_intensity.xy,
+                            src_r,
+                            px,
+                            lighting.occluders[s],
+                        ),
+                        0.0,
+                        1.0,
+                    );
+                }
+                let vis = 1.0 - occ_total;
+                if (vis > 0.001) {
+                    let falloff = (1.0 - norm2) * (1.0 - norm2);
+                    accum = accum + l.color_source_radius.rgb * (falloff * spot_factor * vis);
+                }
             }
         }
     }
@@ -406,11 +481,12 @@ fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Tier0WebGl2Compat lit composite reading CPU-prepared lights + occluders from `var<uniform>`.
+/// Tier0WebGl2Compat lit composite reading CPU-prepared lights + soft/hard occluders from `var<uniform>`.
 pub const LIGHTING_COMPOSITE_UNIFORM_WGSL: &str = r#"
 struct GpuLight2d {
     pos_inv_r2_intensity: vec4<f32>,
-    color_enabled: vec4<f32>,
+    color_source_radius: vec4<f32>,
+    spot_dir_cos: vec4<f32>,
 };
 
 struct GpuLighting2dBlock {
@@ -456,6 +532,58 @@ fn segment_occludes(light_pos: vec2<f32>, frag_px: vec2<f32>, seg: vec4<f32>) ->
     return t > 0.002 && t < 0.998 && u >= 0.0 && u <= 1.0;
 }
 
+fn segment_penumbra_occlusion(
+    light_pos: vec2<f32>,
+    source_radius: f32,
+    frag_px: vec2<f32>,
+    seg: vec4<f32>,
+) -> f32 {
+    if (source_radius <= 0.01) {
+        return select(0.0, 1.0, segment_occludes(light_pos, frag_px, seg));
+    }
+    let to_light = light_pos - frag_px;
+    let dist = length(to_light);
+    if (dist <= source_radius + 0.01) {
+        return 0.0;
+    }
+    let fwd = to_light / dist;
+    let perp = vec2<f32>(-fwd.y, fwd.x);
+    let ra = seg.xy - frag_px;
+    let rb = seg.zw - frag_px;
+    var ax = dot(ra, fwd);
+    var ay = dot(ra, perp);
+    var bx = dot(rb, fwd);
+    var by = dot(rb, perp);
+    let eps = 0.05;
+    let x_max = dist - 0.05;
+    if ((ax <= eps && bx <= eps) || (ax >= x_max && bx >= x_max)) {
+        return 0.0;
+    }
+    if (ax < eps) {
+        let t = (eps - ax) / max(bx - ax, 1e-5);
+        ay = mix(ay, by, t);
+        ax = eps;
+    } else if (bx < eps) {
+        let t = (eps - bx) / max(ax - bx, 1e-5);
+        by = mix(by, ay, t);
+        bx = eps;
+    }
+    if (ax > x_max) {
+        let t = (x_max - ax) / min(bx - ax, -1e-5);
+        ay = mix(ay, by, t);
+        ax = x_max;
+    } else if (bx > x_max) {
+        let t = (x_max - bx) / min(ax - bx, -1e-5);
+        by = mix(by, ay, t);
+        bx = x_max;
+    }
+    let y0 = ay * (dist / max(ax, eps));
+    let y1 = by * (dist / max(bx, eps));
+    let lo = clamp(min(y0, y1), -source_radius, source_radius);
+    let hi = clamp(max(y0, y1), -source_radius, source_radius);
+    return clamp((hi - lo) / (2.0 * source_radius), 0.0, 1.0);
+}
+
 @fragment
 fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(scene_tex, scene_samp, in.uv);
@@ -472,19 +600,36 @@ fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
         let dist2 = dot(d, d);
         let norm2 = clamp(dist2 * l.pos_inv_r2_intensity.z, 0.0, 1.0);
         if (norm2 < 1.0) {
-            var blocked = false;
-            for (var s = 0u; s < 32u; s = s + 1u) {
-                if (s >= occ_count) {
-                    break;
-                }
-                if (segment_occludes(l.pos_inv_r2_intensity.xy, px, lighting.occluders[s])) {
-                    blocked = true;
-                    break;
-                }
+            let cos_outer = l.spot_dir_cos.z;
+            var spot_factor = 1.0;
+            if (cos_outer > -1.5 && dist2 > 1e-6) {
+                let cos_ang = dot(normalize(d), l.spot_dir_cos.xy);
+                let raw_t = clamp((cos_ang - cos_outer) * l.spot_dir_cos.w, 0.0, 1.0);
+                spot_factor = raw_t * raw_t * (3.0 - 2.0 * raw_t);
             }
-            if (!blocked) {
-                let falloff = (1.0 - norm2) * (1.0 - norm2);
-                accum = accum + l.color_enabled.rgb * falloff;
+            if (spot_factor > 0.001) {
+                let src_r = l.color_source_radius.w;
+                var occ_total = 0.0;
+                for (var s = 0u; s < 32u; s = s + 1u) {
+                    if (s >= occ_count || occ_total >= 0.999) {
+                        break;
+                    }
+                    occ_total = clamp(
+                        occ_total + segment_penumbra_occlusion(
+                            l.pos_inv_r2_intensity.xy,
+                            src_r,
+                            px,
+                            lighting.occluders[s],
+                        ),
+                        0.0,
+                        1.0,
+                    );
+                }
+                let vis = 1.0 - occ_total;
+                if (vis > 0.001) {
+                    let falloff = (1.0 - norm2) * (1.0 - norm2);
+                    accum = accum + l.color_source_radius.rgb * (falloff * spot_factor * vis);
+                }
             }
         }
     }
@@ -1650,7 +1795,11 @@ mod shader_tests {
                         "pos_inv_r2_intensity",
                         offset_of!(GpuLight2d, pos_inv_r2_intensity),
                     ),
-                    ("color_enabled", offset_of!(GpuLight2d, color_enabled)),
+                    (
+                        "color_source_radius",
+                        offset_of!(GpuLight2d, color_source_radius),
+                    ),
+                    ("spot_dir_cos", offset_of!(GpuLight2d, spot_dir_cos)),
                 ],
             )
             .unwrap();
