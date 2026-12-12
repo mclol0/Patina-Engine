@@ -129,6 +129,11 @@ fn load(world: &mut World, res: &mut Resources) {
                 .filter(|(_, rec)| rec.components.contains_key(COMPONENT))
                 .map(|(id, _)| live.scene_to_ecs[id])
                 .collect::<Vec<_>>();
+            #[cfg(feature = "destruction-2d")]
+            let destructibles = destruction::ids(doc, &live.scene_to_ecs);
+            // Destructibles are structures the runtime moves, never driven actors.
+            #[cfg(feature = "destruction-2d")]
+            actor_ids.retain(|e| !destructibles.values().any(|d| d == e));
             let origin_id = actor_ids
                 .first()
                 .copied()
@@ -204,6 +209,10 @@ fn load(world: &mut World, res: &mut Resources) {
                 Ok(_) => {}
                 Err(e) => eprintln!("Could not read the scene's scripts: {e}"),
             }
+            // Destructibles stand now, before the scene's first fixed tick, as in Studio's Play
+            // and MCP's debug_session; only their art may arrive later.
+            #[cfg(feature = "destruction-2d")]
+            destruction::start(world, res, destructibles);
             res.insert(Cast {
                 actors: actor_ids,
                 active: 0,
@@ -635,7 +644,170 @@ fn select_actor(world: &mut World, res: &mut Resources) {
         }
     }
 }
-fn main() {
+/// 2D destruction, in the player built with it (`authored_scene_destruction`, which Studio and
+/// MCP export use for scenes with `engine.destructible`). The scene's destructibles stand when
+/// it is instantiated, before its first fixed tick, through the same runtime Studio's Play and
+/// MCP's `debug_session` run; each is drawn piece by piece from its own art once that loads.
+#[cfg(feature = "destruction-2d")]
+mod destruction {
+    // The smoke hit and report are native-only, like the rest of the smoke flags.
+    #[cfg(not(target_family = "wasm"))]
+    use engine::destruction::StructureId;
+    use engine::destruction2d;
+    #[cfg(not(target_family = "wasm"))]
+    use engine::destruction2d::Destruction2d;
+    #[cfg(not(target_family = "wasm"))]
+    use engine::dynamics::DynamicsWorld;
+    use engine::prelude::*;
+    use engine::scene_sdk::{SceneDocument, SceneEntityId};
+    use std::collections::{BTreeMap, HashMap};
+
+    pub const COMPONENT: &str = "engine.destructible";
+
+    /// Frames to keep looking for destructibles' art. Only drawing waits: the simulation
+    /// runs from the first tick whenever the art arrives.
+    const ART_WAIT_FRAMES: u32 = 600;
+
+    /// Destructibles whose art has not loaded yet.
+    struct WaitingArt {
+        ids: BTreeMap<u64, Entity>,
+        frames: u32,
+    }
+
+    /// The scene's destructibles, by scene entity ID.
+    pub fn ids(
+        doc: &SceneDocument,
+        live: &HashMap<SceneEntityId, Entity>,
+    ) -> BTreeMap<u64, Entity> {
+        doc.entities
+            .iter()
+            .filter(|(_, record)| record.components.contains_key(COMPONENT))
+            .map(|(id, _)| (id.0, live[id]))
+            .collect()
+    }
+
+    pub fn plugins(app: &mut App) {
+        app.add_plugin(engine::dynamics::DynamicsPlugin::default())
+            .add_plugin(destruction2d::Destruction2dPlugin)
+            .add_plugin(destruction2d::DestructionSpritesPlugin)
+            .add_system(Stage::Update, take_art);
+    }
+
+    /// Stand the scene's destructibles now.
+    pub fn start(world: &mut World, res: &mut Resources, ids: BTreeMap<u64, Entity>) {
+        if ids.is_empty() {
+            return;
+        }
+        match destruction2d::start(world, res, &ids, None) {
+            Ok(skipped) => {
+                for k in skipped {
+                    log::warn!(
+                        "Destructible {} does not stand: {} at {} ({}). {}",
+                        k.entity,
+                        k.code,
+                        k.path,
+                        k.message,
+                        k.hint
+                    );
+                }
+            }
+            Err(i) => {
+                log::warn!(
+                    "Destruction did not start: {}: {} ({})",
+                    i.code,
+                    i.got,
+                    i.hint
+                );
+                return;
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(hit) = res.remove::<SmokeHit>()
+            && let Some(d) = res.get_mut::<Destruction2d>()
+            && let Err(i) = d.hit(StructureId(hit.entity), hit.kind, hit.amount, hit.at_px, 0)
+        {
+            eprintln!("--smoke-hit refused: {}: {} ({})", i.code, i.got, i.hint);
+        }
+        res.insert(WaitingArt { ids, frames: 0 });
+    }
+
+    /// Draw each destructible piece by piece once its art has loaded.
+    fn take_art(world: &mut World, res: &mut Resources) {
+        let Some(mut waiting) = res.remove::<WaitingArt>() else {
+            return;
+        };
+        let left = destruction2d::take_loaded_art(world, res, &waiting.ids);
+        waiting.frames = waiting.frames.saturating_add(1);
+        if left == 0 {
+            return;
+        }
+        if waiting.frames > ART_WAIT_FRAMES {
+            log::warn!("{left} destructible(s) never loaded their art; they stand undrawn.");
+            return;
+        }
+        res.insert(waiting);
+    }
+
+    /// `--smoke-hit ENTITY,X,Y,KIND,AMOUNT`: hit destructible scene entity `ENTITY` at world
+    /// pixel (X, Y) with AMOUNT joules of KIND (`melee`, `explosive`, ...) as it stands.
+    #[cfg(not(target_family = "wasm"))]
+    pub struct SmokeHit {
+        entity: u64,
+        at_px: [f32; 2],
+        kind: engine::destruction::journal::DamageKind,
+        amount: f32,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn smoke_hit_arg() -> Option<SmokeHit> {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--smoke-hit" {
+                let value = args.next()?;
+                let v: Vec<&str> = value.split(',').collect();
+                let [entity, x, y, kind, amount] = v.as_slice() else {
+                    return None;
+                };
+                return Some(SmokeHit {
+                    entity: entity.parse().ok()?,
+                    at_px: [x.parse().ok()?, y.parse().ok()?],
+                    kind: serde_json::from_value(serde_json::Value::String((*kind).to_owned()))
+                        .ok()?,
+                    amount: amount.parse().ok()?,
+                });
+            }
+        }
+        None
+    }
+
+    /// Whether `limit` of destruction's ticks have run, once it has started.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn ready(res: &Resources, limit: u32) -> Option<bool> {
+        res.get::<Destruction2d>()
+            .map(|d| d.tick() >= u64::from(limit))
+    }
+
+    /// The smoke report's destruction fields: the runtime's digest and its sections.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn report(res: &Resources) -> String {
+        let (Some(d), Some(sim)) = (res.get::<Destruction2d>(), res.get::<DynamicsWorld>()) else {
+            return " destruction=none".into();
+        };
+        let (mut intact, mut falling, mut rubble) = (0, 0, 0);
+        for s in d.summary() {
+            intact += s.intact;
+            falling += s.falling;
+            rubble += s.rubble;
+        }
+        format!(
+            " destruction={:#018x} destruction_tick={} intact={intact} falling={falling} rubble={rubble}",
+            d.digest(sim),
+            d.tick()
+        )
+    }
+}
+
+pub(crate) fn main() {
     const SIZE: UVec2 = UVec2::new(320, 180);
     let mut app = App::new(AppConfig {
         title: "Patina 2D scene".into(),
@@ -688,6 +860,8 @@ fn main() {
         .add_system(Stage::FixedUpdate, run_scripts)
         .add_system(Stage::FixedUpdate, interact)
         .add_system(Stage::FixedUpdate, patrol);
+    #[cfg(feature = "destruction-2d")]
+    destruction::plugins(&mut app);
     #[cfg(not(target_family = "wasm"))]
     if let Some(limit) = smoke_ticks {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -697,6 +871,10 @@ fn main() {
         if std::env::args().any(|a| a == "--smoke-interact") {
             app.resources.insert(SmokeInteract);
         }
+        #[cfg(feature = "destruction-2d")]
+        if let Some(hit) = destruction::smoke_hit_arg() {
+            app.resources.insert(hit);
+        }
         app.run_startup_if_needed();
         loop {
             app.tick_frame_with_dt(std::time::Duration::from_millis(17));
@@ -704,6 +882,10 @@ fn main() {
                 .resources
                 .get::<Cast>()
                 .is_some_and(|c| c.ticks >= limit);
+            // A destructible scene reports after `limit` of destruction's own ticks, so the
+            // report does not depend on how long its art took to load.
+            #[cfg(feature = "destruction-2d")]
+            let ready = destruction::ready(&app.resources, limit).unwrap_or(ready);
             if ready {
                 let hitboxes: usize = app
                     .world
@@ -725,14 +907,24 @@ fn main() {
                     .resources
                     .get::<engine::render::particles::ParticleSystem>()
                     .map_or(0, |s| s.live_count());
-                if (hitboxes > 0 && tilemaps > 0)
+                // A destructible scene reports once its ticks are done, whatever else it has.
+                #[cfg(feature = "destruction-2d")]
+                let destruction_done = destruction::ready(&app.resources, limit).is_some();
+                #[cfg(not(feature = "destruction-2d"))]
+                let destruction_done = false;
+                if destruction_done
+                    || (hitboxes > 0 && tilemaps > 0)
                     || app
                         .resources
                         .get::<Cast>()
                         .is_some_and(|c| c.ticks >= limit + 120)
                 {
+                    #[cfg(not(feature = "destruction-2d"))]
+                    let destruction = "";
+                    #[cfg(feature = "destruction-2d")]
+                    let destruction = destruction::report(&app.resources);
                     println!(
-                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} tile_colliders={tile_colliders} particles={particles} sprites={sprites} player={player}"
+                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} tile_colliders={tile_colliders} particles={particles} sprites={sprites} player={player}{destruction}"
                     );
                     return;
                 }
