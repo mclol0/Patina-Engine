@@ -304,4 +304,309 @@ mod tests {
         let err = destruction2d::load(&mut a.resources, &text).unwrap_err();
         assert_eq!(err.code, "destruction.bad_save");
     }
+    /// Draw calls the renderer submits for the reference collapses, counted by the renderer
+    /// itself (`RenderFrameStats`), in this game's own draw path: the same plugins, extract
+    /// systems and `Renderer`, onto an offscreen target instead of a window. Needs a GPU
+    /// adapter, so it is ignored by default: `cargo test --release -p engine --features
+    /// destruction-2d,render,input --example breaking_wall -- --ignored --nocapture`.
+    mod draws {
+        use super::*;
+        use engine::destruction::{StructureId, preset::gates};
+        use engine::render::{
+            ExternalTarget, GpuContext, RenderSettings, RenderTarget, Renderer, extract_lighting,
+            extract_look, extract_sprites, extract_view_zoom, wgpu,
+        };
+        use engine::scene_sdk::{ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument};
+
+        /// One frame's counts: all draw calls, sprite batches, sprites drawn.
+        type Counts = (u32, u32, u32);
+
+        fn viewport(size: UVec2) -> ViewportConfig {
+            ViewportConfig {
+                internal_size: size,
+                scaling_mode: ScalingMode::Letterbox,
+                ..Default::default()
+            }
+        }
+
+        /// `RenderPlugin`'s extract systems, without its window.
+        fn renders(app: &mut App) {
+            app.add_extract_system(extract_look);
+            app.add_extract_system(extract_lighting);
+            app.add_extract_system(engine::render::oblique::extract_oblique_meshes);
+            app.add_extract_system(extract_sprites);
+            app.add_extract_system(extract_view_zoom);
+        }
+
+        struct Gpu {
+            renderer: Renderer,
+            target: RenderTarget,
+            _texture: wgpu::Texture,
+        }
+        impl Gpu {
+            fn new(size: UVec2) -> Self {
+                let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
+                    .expect("a GPU adapter");
+                let info = gpu.adapter.get_info();
+                println!(
+                    "DRAWS adapter {:?} {} ({} {})",
+                    info.backend, info.name, info.driver, info.driver_info
+                );
+                let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+                let out = size * 2;
+                let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("draw_count_output"),
+                    size: wgpu::Extent3d {
+                        width: out.x,
+                        height: out.y,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let target = RenderTarget::External(ExternalTarget {
+                    view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    size: out,
+                    format,
+                });
+                Self {
+                    renderer: Renderer::new(gpu, None, &viewport(size)),
+                    target,
+                    _texture: texture,
+                }
+            }
+            /// Run one frame and draw it.
+            fn frame(&mut self, app: &mut App) -> Counts {
+                app.tick_frame_with_dt(std::time::Duration::from_secs_f64(1. / 60.));
+                let s = self
+                    .renderer
+                    .render_frame(&app.render_world, &app.resources, &self.target);
+                assert!(s.rendered);
+                (s.draw_calls, s.sprites.batches, s.sprites.drawn)
+            }
+        }
+
+        fn falling(app: &App, id: StructureId) -> usize {
+            let d = app.resources.get::<Destruction2d>().unwrap();
+            let sim = app.resources.get::<DynamicsWorld>().unwrap();
+            d.bodies_of(id, sim)
+                .iter()
+                .filter(|b| b.state == PieceState::Falling)
+                .count()
+        }
+
+        /// Count draws standing (the frame before the hit), through the collapse (the most of
+        /// any frame while pieces fall) and settled (the last frame, nothing falling).
+        fn collapse(
+            name: &str,
+            app: &mut App,
+            gpu: &mut Gpu,
+            id: StructureId,
+            hit: impl FnOnce(&mut App),
+            without: Counts,
+        ) {
+            let mut standing = (0, 0, 0);
+            for _ in 0..30 {
+                standing = gpu.frame(app);
+            }
+            hit(app);
+            let (mut peak, mut peak_at, mut fell) = ((0, 0, 0), 0, false);
+            let mut last = (0, 0, 0);
+            for f in 1..=900 {
+                last = gpu.frame(app);
+                if falling(app, id) > 0 {
+                    fell = true;
+                    if last.0 > peak.0 {
+                        (peak, peak_at) = (last, f);
+                    }
+                }
+            }
+            assert!(fell, "{name}: something must come loose");
+            assert_eq!(falling(app, id), 0, "{name}: settled by the last frame");
+            let added = peak.0.saturating_sub(standing.0);
+            println!(
+                "DRAWS {name} | without destruction {} draws, {} batches, {} sprites | standing {} draws, {} batches, {} sprites | collapse peak {} draws, {} batches, {} sprites (frame {peak_at}) | settled {} draws, {} batches, {} sprites | collapse adds {added} draws, gate {} (WebGL2 {})",
+                without.0,
+                without.1,
+                without.2,
+                standing.0,
+                standing.1,
+                standing.2,
+                peak.0,
+                peak.1,
+                peak.2,
+                last.0,
+                last.1,
+                last.2,
+                gates::COLLAPSE_EXTRA_DRAWS,
+                gates::COLLAPSE_EXTRA_DRAWS_WEBGL2,
+            );
+            assert!(added < gates::COLLAPSE_EXTRA_DRAWS_WEBGL2, "{name}");
+        }
+
+        #[test]
+        #[ignore = "needs a GPU adapter; counts the renderer's draws"]
+        fn the_wall_collapse_adds_draws_within_the_gate() {
+            let mut gpu = Gpu::new(SIZE);
+            let mut app = game();
+            renders(&mut app);
+            let id = app.resources.get::<Wall>().unwrap().id;
+            // The same scene with the wall drawn as one authored sprite, no destruction.
+            let without = {
+                let mut plain = App::new(AppConfig {
+                    fixed_hz: 60.,
+                    ..Default::default()
+                });
+                plain.add_plugin(AssetPlugin::default());
+                plain.add_system(Stage::Startup, |world: &mut World, res: &mut Resources| {
+                    let assets = res.get_mut::<AssetServer>().unwrap();
+                    world.spawn((
+                        Sprite::new(assets.insert(view::backdrop())),
+                        Transform::default(),
+                        RenderLayer::PARALLAX_BG,
+                    ));
+                    let art = assets.insert(view::wall());
+                    world.spawn((
+                        Sprite::new(art).with_pivot(Vec2::new(64.0, 64.0)),
+                        Transform::from_xy(WALL_AT[0], WALL_AT[1]),
+                        RenderLayer::ACTORS,
+                    ));
+                    world.spawn((Camera2d::new(SIZE.as_vec2() * 0.5),));
+                });
+                renders(&mut plain);
+                plain.run_startup_if_needed();
+                gpu.frame(&mut plain)
+            };
+            collapse(
+                "2D wall, 60 kJ charge",
+                &mut app,
+                &mut gpu,
+                id,
+                |app| app.resources.get_mut::<Wall>().unwrap().charge = true,
+                without,
+            );
+        }
+
+        /// The 2D A dollhouse fixture as a game destructible, wearing a plain 192 by 160 frame
+        /// whose pivot (96, 152) sits at its foot, cut by a sledgehammer through the left
+        /// ground-floor column 1 m up.
+        #[test]
+        #[ignore = "needs a GPU adapter; counts the renderer's draws"]
+        fn the_dollhouse_collapse_adds_draws_within_the_gate() {
+            const SCREEN: UVec2 = UVec2::new(640, 400);
+            const AT: [f32; 2] = [320.0, 300.0];
+            let mut gpu = Gpu::new(SCREEN);
+            let start = |destructible: bool| {
+                let mut app = App::new(AppConfig {
+                    fixed_hz: 60.,
+                    ..Default::default()
+                });
+                app.add_plugin(AssetPlugin::default());
+                if destructible {
+                    app.add_plugin(engine::dynamics::DynamicsPlugin::default())
+                        .add_plugin(destruction2d::Destruction2dPlugin)
+                        .add_plugin(destruction2d::DestructionSpritesPlugin);
+                }
+                app.add_system(
+                    Stage::Startup,
+                    move |world: &mut World, res: &mut Resources| {
+                        let mut doc = SceneDocument::new_template("Dollhouse", 16);
+                        let id = doc.allocate_entity_id();
+                        let mut components = BTreeMap::new();
+                        components
+                            .insert("engine.transform".to_owned(), serde_json::json!({"xy": AT}));
+                        if destructible {
+                            components.insert(
+                                "engine.destructible".to_owned(),
+                                serde_json::json!({"preset":"structural","material":"concrete",
+                                "structure":"dollhouse.structure.json","recipe":null}),
+                            );
+                        }
+                        doc.entities.insert(
+                            id,
+                            EntityRecord {
+                                id,
+                                prefab: None,
+                                components,
+                            },
+                        );
+                        let instance = doc
+                            .instantiate(
+                                world,
+                                &ComponentRegistry::with_engine_defaults(),
+                                &PrefabRegistry::default(),
+                            )
+                            .unwrap();
+                        let assets = res.get_mut::<AssetServer>().unwrap();
+                        world.spawn((
+                            Sprite::new(assets.insert(view::backdrop())),
+                            Transform::default(),
+                            RenderLayer::PARALLAX_BG,
+                        ));
+                        let art = assets.insert(ImageAsset::solid(192, 160, [150, 150, 160, 255]));
+                        let house = instance.scene_to_ecs[&id];
+                        world
+                            .insert(
+                                house,
+                                (
+                                    Sprite::new(art).with_pivot(Vec2::new(96.0, 152.0)),
+                                    RenderLayer::ACTORS,
+                                ),
+                            )
+                            .unwrap();
+                        world.spawn((Camera2d::new(SCREEN.as_vec2() * 0.5),));
+                        if destructible {
+                            let ground = RigidBody2d {
+                                id: "ground".into(),
+                                kind: BodyKind::Fixed,
+                                collider: Collider2d {
+                                    shape: Shape::Box {
+                                        half: [800.0, 16.0],
+                                    },
+                                    ..Collider2d::default()
+                                },
+                                ..RigidBody2d::default()
+                            };
+                            let sim = res.get_mut::<DynamicsWorld>().unwrap();
+                            sim.spawn(&ground, [AT[0], AT[1] + 16.0], 0.0).unwrap();
+                            let ids = BTreeMap::from([(id.0, house)]);
+                            let root = std::path::Path::new(concat!(
+                                env!("CARGO_MANIFEST_DIR"),
+                                "/../../testdata/destruction"
+                            ));
+                            let skipped =
+                                destruction2d::start(world, res, &ids, Some(root)).unwrap();
+                            assert!(skipped.is_empty(), "{skipped:?}");
+                            res.insert(StructureId(id.0));
+                        }
+                    },
+                );
+                renders(&mut app);
+                app.run_startup_if_needed();
+                app
+            };
+            let without = gpu.frame(&mut start(false));
+            let mut app = start(true);
+            let id = *app.resources.get::<StructureId>().unwrap();
+            collapse(
+                "2D dollhouse support cut",
+                &mut app,
+                &mut gpu,
+                id,
+                |app| {
+                    let at = [AT[0] - 2.2 * 32.0, AT[1] - 32.0];
+                    app.resources
+                        .get_mut::<Destruction2d>()
+                        .unwrap()
+                        .hit(id, DamageKind::Melee, 400.0, at, 1)
+                        .unwrap();
+                },
+                without,
+            );
+        }
+    }
 }
