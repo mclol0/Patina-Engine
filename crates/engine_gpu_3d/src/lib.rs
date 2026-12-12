@@ -50,6 +50,7 @@ pub mod particles3d;
 pub mod picking;
 pub mod point_shadows;
 pub mod renderer3d;
+pub mod selection3d;
 pub mod skinning;
 pub mod sky3d;
 pub mod spot_shadows;
@@ -143,6 +144,11 @@ pub use renderer3d::{
     PostFx3dSettings, Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d,
     ShadowCascadeUniform3d, SKY_WGSL, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
     cross_width_golden_digest,
+};
+pub use selection3d::{
+    GpuObjectPick3d, OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,
+    SelectionOutline3dSettings, SelectionOutlineUniform3d, decode_object_id_rgba8,
+    encode_instance_id_rgba8, encode_item_id_rgba8,
 };
 pub use skinning::{
     AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, FabrikIk3d,

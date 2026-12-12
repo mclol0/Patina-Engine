@@ -65,6 +65,12 @@ use crate::lut3d::{
 use crate::particles3d::{
     BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::selection3d::{GpuObjectPick3d, decode_object_id_rgba8};
+use crate::selection3d::{
+    OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,
+    SelectionOutline3dSettings, SelectionOutlineUniform3d,
+};
 use crate::skinning::SkinPalette3d;
 use crate::sky3d::SkyAtmosphere3d;
 use crate::point_shadows::{
@@ -749,6 +755,8 @@ pub struct Scene3d {
     pub dof: DepthOfField3dSettings,
     /// Edge-aware FXAA 3.11 post-process anti-aliasing settings (`enabled: false` by default).
     pub fxaa: Fxaa3dSettings,
+    /// Studio / gameplay GPU entity selection silhouette outline settings (`enabled: false` by default).
+    pub selection: SelectionOutline3dSettings,
     /// Optional camera-relative `f64` GPU wind-animated instanced foliage/grass meadows (up to 4 fields).
     pub foliage_fields: Vec<FoliageField3d>,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
@@ -790,6 +798,7 @@ impl Default for Scene3d {
             volumetric_light: VolumetricLight3dSettings::default(),
             dof: DepthOfField3dSettings::default(),
             fxaa: Fxaa3dSettings::default(),
+            selection: SelectionOutline3dSettings::default(),
             foliage_fields: Vec::new(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
@@ -922,6 +931,8 @@ pub struct Frame3dStats {
     pub dof_enabled: bool,
     /// Whether edge-aware FXAA 3.11 anti-aliasing executed this frame.
     pub fxaa_enabled: bool,
+    /// Whether the GPU Object-ID & screen-space selection silhouette outline pass executed this frame.
+    pub selection_outline_enabled: bool,
     /// Whether the `16×16×16` 3D color-grading LUT was blended during `TonemapPass` (`lut_intensity > 0`).
     pub color_lut_active: bool,
     /// Total hardware-instanced wind-animated 3D foliage tufts rendered this frame.
@@ -986,11 +997,24 @@ impl InstanceGpu3d {
     /// Builds a hardware-instanced record with per-instance camera-relative model matrix and linear tint.
     #[must_use]
     pub fn batched(object_index: u32, model: Mat4, tint: [f32; 3]) -> Self {
+        Self::batched_with_pick_id(object_index, 0, 0, model, tint)
+    }
+
+    /// Builds a hardware-instanced record preserving pre-cull `batch_index` and `instance_index`
+    /// in `_pad0`/`_pad1` for pixel-exact GPU object/instance-ID picking.
+    #[must_use]
+    pub fn batched_with_pick_id(
+        object_index: u32,
+        batch_index: u32,
+        instance_index: u32,
+        model: Mat4,
+        tint: [f32; 3],
+    ) -> Self {
         let cols = model.to_cols_array_2d();
         Self {
             object_index,
-            _pad0: 0,
-            _pad1: 0,
+            _pad0: batch_index,
+            _pad1: instance_index,
             _pad2: 0,
             model_c0: cols[0],
             model_c1: cols[1],
@@ -2965,6 +2989,26 @@ struct Fxaa3dResources {
 }
 
 #[derive(Debug)]
+struct SelectionId3dResources {
+    object_id_tex: TextureHandle,
+    object_id_depth_tex: TextureHandle,
+    ldr_snapshot_tex: TextureHandle,
+    nearest_sampler: SamplerHandle,
+    id_pass_ubo: BufferHandle,
+    outline_ubo: BufferHandle,
+    id_pass_bgl: engine_gpu::BindGroupLayoutHandle,
+    id_pass_bg: BindGroupHandle,
+    id_shader: ShaderHandle,
+    id_pipeline: RenderPipelineHandle,
+    id_double_sided_pipeline: RenderPipelineHandle,
+    outline_bgl: engine_gpu::BindGroupLayoutHandle,
+    outline_bg: BindGroupHandle,
+    outline_shader: ShaderHandle,
+    outline_ldr_pipeline: RenderPipelineHandle,
+    outline_present_pipeline: Option<RenderPipelineHandle>,
+}
+
+#[derive(Debug)]
 struct Foliage3dResources {
     tuft_vtx_buf: BufferHandle,
     tuft_idx_buf: BufferHandle,
@@ -3196,6 +3240,7 @@ pub struct Renderer3d {
     volumetric: Option<Volumetric3dResources>,
     dof: Option<Dof3dResources>,
     fxaa: Option<Fxaa3dResources>,
+    selection_id: Option<SelectionId3dResources>,
     foliage: Option<Foliage3dResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
@@ -6304,6 +6349,7 @@ impl Renderer3d {
             volumetric: None,
             dof: None,
             fxaa: None,
+            selection_id: None,
             foliage: None,
             probe_capture,
             meshes: Vec::new(),
@@ -7374,6 +7420,68 @@ impl Renderer3d {
             gpu.destroy_texture(old_snap)?;
         }
 
+        // 2i. Rebuild full-resolution GPU Object-ID + Selection Silhouette targets & bind group if initialized.
+        if let Some(sel) = &mut self.selection_id {
+            let new_id_tex = gpu.create_texture(&TextureDesc {
+                label: "object_id_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })?;
+            let new_id_depth = gpu.create_texture(&TextureDesc {
+                label: "object_id_depth_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let new_snap = gpu.create_texture(&TextureDesc {
+                label: "selection_ldr_snapshot_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "selection_outline_bg_3d".to_owned(),
+                layout: sel.outline_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_snap),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(new_id_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(sel.nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Buffer {
+                            buffer: sel.outline_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let old_bg = std::mem::replace(&mut sel.outline_bg, new_bg);
+            let old_snap = std::mem::replace(&mut sel.ldr_snapshot_tex, new_snap);
+            let old_dep = std::mem::replace(&mut sel.object_id_depth_tex, new_id_depth);
+            let old_id = std::mem::replace(&mut sel.object_id_tex, new_id_tex);
+            gpu.destroy_bind_group(old_bg)?;
+            gpu.destroy_texture(old_snap)?;
+            gpu.destroy_texture(old_dep)?;
+            gpu.destroy_texture(old_id)?;
+        }
+
         // 3. Rebuild tonemap + probe-stitch bind groups pointing at new HDR + bloom + SSR textures.
         let new_probe_stitch_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "ibl_probe_stitch_bg_3d".to_owned(),
@@ -7487,6 +7595,13 @@ impl Renderer3d {
     #[must_use]
     pub const fn ldr_output_texture(&self) -> TextureHandle {
         self.ldr_color_tex
+    }
+
+    /// Returns the GPU Object/Instance-ID buffer (`Rgba8Unorm`, `COPY_SRC`) once lazily allocated
+    /// by either [`Self::render_object_id_buffer`] or an active [`SelectionOutline3dSettings`] frame.
+    #[must_use]
+    pub fn object_id_texture(&self) -> Option<TextureHandle> {
+        self.selection_id.as_ref().map(|s| s.object_id_tex)
     }
 
     /// Uploads a packed `16×16×16` [`ColorLut3d`] (`256×16` `Rgba8Unorm` strip) into the live
@@ -7629,6 +7744,7 @@ impl Renderer3d {
         probe_scene.debug_view = DebugView3d::Lit;
         probe_scene.ssr_intensity = 0.0;
         probe_scene.post_fx = PostFx3dSettings::default();
+        probe_scene.selection = SelectionOutline3dSettings::default();
         if !config.skip_item_indices.is_empty() {
             let mut skip = config.skip_item_indices.clone();
             skip.sort_unstable();
@@ -9338,6 +9454,567 @@ impl Renderer3d {
         Ok(())
     }
 
+    fn ensure_selection_id_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.selection_id.is_some() {
+            return Ok(());
+        }
+        let object_id_tex = gpu.create_texture(&TextureDesc {
+            label: "object_id_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let object_id_depth_tex = gpu.create_texture(&TextureDesc {
+            label: "object_id_depth_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })?;
+        let ldr_snapshot_tex = gpu.create_texture(&TextureDesc {
+            label: "selection_ldr_snapshot_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "selection_nearest_sampler_3d".to_owned(),
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let id_pass_ubo = gpu.create_buffer_init(
+            "object_id_pass_ubo_3d",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&ObjectIdPassUniform3d::default()),
+        )?;
+        let outline_ubo = gpu.create_buffer_init(
+            "selection_outline_ubo_3d",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&SelectionOutlineUniform3d::default()),
+        )?;
+        let id_pass_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "object_id_pass_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let id_pass_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "object_id_pass_bg_3d".to_owned(),
+            layout: id_pass_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: id_pass_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })?;
+        let id_shader = gpu.create_shader(&ShaderDesc {
+            label: "object_id_3d".to_owned(),
+            wgsl: OBJECT_ID_3D_WGSL.to_owned(),
+        })?;
+        let id_vtx_layout = VertexBufferLayout {
+            array_stride: 56,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
+                },
+            ],
+        };
+        let id_inst_layout = VertexBufferLayout {
+            array_stride: INSTANCE_GPU_3D_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 4,
+                    shader_location: 1,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 8,
+                    shader_location: 2,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let id_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "object_id_pipeline_3d".to_owned(),
+            shader: id_shader,
+            vertex_entry: "vs_object_id".to_owned(),
+            fragment_entry: Some("fs_object_id".to_owned()),
+            bind_group_layouts: vec![id_pass_bgl, self.object_bgl],
+            vertex_buffers: vec![id_vtx_layout.clone(), id_inst_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let id_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "object_id_ds_pipeline_3d".to_owned(),
+            shader: id_shader,
+            vertex_entry: "vs_object_id".to_owned(),
+            fragment_entry: Some("fs_object_id".to_owned()),
+            bind_group_layouts: vec![id_pass_bgl, self.object_bgl],
+            vertex_buffers: vec![id_vtx_layout, id_inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let outline_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "selection_outline_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let outline_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "selection_outline_bg_3d".to_owned(),
+            layout: outline_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(ldr_snapshot_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(object_id_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Buffer {
+                        buffer: outline_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })?;
+        let outline_shader = gpu.create_shader(&ShaderDesc {
+            label: "selection_outline_3d".to_owned(),
+            wgsl: SELECTION_OUTLINE_3D_WGSL.to_owned(),
+        })?;
+        let outline_ldr_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "selection_outline_ldr_pipeline_3d".to_owned(),
+            shader: outline_shader,
+            vertex_entry: "vs_selection_outline".to_owned(),
+            fragment_entry: Some("fs_selection_outline".to_owned()),
+            bind_group_layouts: vec![outline_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let outline_present_pipeline = if let Some(surface_fmt) = self.config.present_format {
+            Some(gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "selection_outline_present_pipeline_3d".to_owned(),
+                shader: outline_shader,
+                vertex_entry: "vs_selection_outline".to_owned(),
+                fragment_entry: Some("fs_selection_outline".to_owned()),
+                bind_group_layouts: vec![outline_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: surface_fmt,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?)
+        } else {
+            None
+        };
+        self.selection_id = Some(SelectionId3dResources {
+            object_id_tex,
+            object_id_depth_tex,
+            ldr_snapshot_tex,
+            nearest_sampler,
+            id_pass_ubo,
+            outline_ubo,
+            id_pass_bgl,
+            id_pass_bg,
+            id_shader,
+            id_pipeline,
+            id_double_sided_pipeline,
+            outline_bgl,
+            outline_bg,
+            outline_shader,
+            outline_ldr_pipeline,
+            outline_present_pipeline,
+        });
+        Ok(())
+    }
+
+    /// Renders ONLY the lightweight GPU Object/Instance-ID pass (`OBJECT_ID_3D_WGSL`) for `scene`
+    /// into `object_id_tex` (`Rgba8Unorm`, `COPY_SRC`) and returns its handle.
+    ///
+    /// Honors GPU skeletal skinning, dynamic morph targets, hardware instancing (preserving exact
+    /// pre-cull `batch_index` and `instance_index` even after frustum culling), `double_sided`,
+    /// and camera-relative `f64` precision across WebGPU, Vulkan, GL, and WebGL2.
+    pub fn render_object_id_buffer(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+    ) -> Result<TextureHandle, GpuError> {
+        self.ensure_selection_id_resources(gpu)?;
+        let width_f = f32::from(u16::try_from(self.config.width).unwrap_or(u16::MAX));
+        let height_f = f32::from(u16::try_from(self.config.height).unwrap_or(u16::MAX));
+        let aspect = width_f / height_f.max(1.0);
+        let view = scene.camera.view_matrix_camera_relative();
+        let view_proj = scene.camera.view_proj_camera_relative(aspect);
+        let frustum_planes = FrustumPlanes3d::from_view_proj(view_proj);
+
+        let max_objs = usize::try_from(MAX_OBJECTS_3D).unwrap_or(64);
+        let active_item_count = scene.items.len().min(max_objs);
+        let mut object_table = ObjectTable3d::default();
+        let mut regular_instances = Vec::with_capacity(active_item_count);
+        for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+            let _mesh = self
+                .meshes
+                .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "DrawItem3d.mesh",
+                    detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                })?;
+            let model = scene.camera.model_matrix_camera_relative(
+                item.position_world,
+                item.rotation_y_radians,
+                item.scale,
+            );
+            object_table.items[i] =
+                self.pack_object_uniform(model, item.material, item.skin_joint_base);
+            regular_instances.push(InstanceGpu3d::regular(u32::try_from(i).unwrap_or(0)));
+        }
+
+        self.instance_ring.begin_frame();
+        let instance_slice = if !regular_instances.is_empty() {
+            Some(
+                self.instance_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&regular_instances))?,
+            )
+        } else {
+            None
+        };
+
+        struct PickBatch {
+            mesh_index: usize,
+            double_sided: bool,
+            visible_slice: engine_gpu::RingSlice,
+            visible_count: u32,
+        }
+        let mut pick_batches = Vec::with_capacity(scene.instanced_batches.len());
+        let mut next_obj_slot = active_item_count;
+        for (batch_idx, batch) in scene.instanced_batches.iter().enumerate() {
+            if batch.instances.is_empty() || next_obj_slot >= max_objs {
+                continue;
+            }
+            let mesh_index = usize::try_from(batch.mesh.0).unwrap_or(usize::MAX);
+            let mesh = self
+                .meshes
+                .get(mesh_index)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "InstancedBatch3d.mesh",
+                    detail: format!("unknown MeshHandle3d({})", batch.mesh.0),
+                })?;
+            let obj_slot_u32 = u32::try_from(next_obj_slot).unwrap_or(0);
+            object_table.items[next_obj_slot] =
+                self.pack_object_uniform(Mat4::IDENTITY, batch.material, None);
+            next_obj_slot += 1;
+
+            let batch_idx_u32 = u32::try_from(batch_idx).unwrap_or(0);
+            let mut visible_records = Vec::with_capacity(batch.instances.len());
+            for (inst_idx, inst) in batch.instances.iter().enumerate() {
+                let model = scene.camera.model_matrix_camera_relative(
+                    inst.position_world,
+                    inst.rotation_y_radians,
+                    inst.scale,
+                );
+                let sphere = world_bounding_sphere_from_model(
+                    mesh.local_bound_center,
+                    mesh.local_bound_radius,
+                    model,
+                    false,
+                );
+                if frustum_planes.sphere_visible([sphere[0], sphere[1], sphere[2]], sphere[3]) {
+                    let inst_idx_u32 = u32::try_from(inst_idx).unwrap_or(0);
+                    visible_records.push(InstanceGpu3d::batched_with_pick_id(
+                        obj_slot_u32,
+                        batch_idx_u32,
+                        inst_idx_u32,
+                        model,
+                        inst.tint,
+                    ));
+                }
+            }
+            if !visible_records.is_empty() {
+                let visible_count = u32::try_from(visible_records.len()).unwrap_or(0);
+                let visible_slice = self
+                    .instance_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?;
+                pick_batches.push(PickBatch {
+                    mesh_index,
+                    double_sided: batch.material.double_sided,
+                    visible_slice,
+                    visible_count,
+                });
+            }
+        }
+
+        let frame_u = FrameUniform3d {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            ..FrameUniform3d::default()
+        };
+        gpu.write_buffer(self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_u))?;
+        gpu.write_buffer(self.object_table_buf, 0, bytemuck::bytes_of(&object_table))?;
+        gpu.write_buffer(
+            self.skin_palette_buf,
+            0,
+            bytemuck::bytes_of(&scene.skin_palette),
+        )?;
+
+        let id_u = scene.selection.to_id_pass_uniform();
+        let (object_id_tex, object_id_depth_tex, id_pass_bg, id_pipe, id_ds_pipe) = {
+            let sel = self
+                .selection_id
+                .as_ref()
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "selection_id",
+                    detail: "selection ID resources missing after ensure".to_owned(),
+                })?;
+            gpu.write_buffer(sel.id_pass_ubo, 0, bytemuck::bytes_of(&id_u))?;
+            (
+                sel.object_id_tex,
+                sel.object_id_depth_tex,
+                sel.id_pass_bg,
+                sel.id_pipeline,
+                sel.id_double_sided_pipeline,
+            )
+        };
+
+        let mut enc = gpu.create_encoder("object_id_pick_3d");
+        let id_desc = RenderPassDesc {
+            label: "object_id_3d".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(
+                object_id_tex,
+                ClearColor::TRANSPARENT,
+            )],
+            depth_attachment: Some(DepthAttachment::clear(object_id_depth_tex, 1.0)),
+        };
+        enc.render_pass(gpu, None, &id_desc, |pass| {
+            let mut cur_ds = false;
+            pass.set_pipeline(id_pipe)?;
+            pass.set_bind_group(0, id_pass_bg)?;
+            pass.set_bind_group(1, self.object_bg)?;
+            if let Some(ring_slice) = instance_slice {
+                for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                    if item.material.double_sided != cur_ds {
+                        cur_ds = item.material.double_sided;
+                        pass.set_pipeline(if cur_ds { id_ds_pipe } else { id_pipe })?;
+                    }
+                    let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                    let inst_off = ring_slice
+                        .offset
+                        .checked_add(
+                            u64::try_from(i)
+                                .unwrap_or(0)
+                                .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                        )
+                        .ok_or(GpuError::ArithmeticOverflow {
+                            context: "object_id::item_instance_offset",
+                        })?;
+                    pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                    pass.set_vertex_buffer_slice(
+                        1,
+                        ring_slice.buffer,
+                        inst_off,
+                        Some(INSTANCE_GPU_3D_STRIDE),
+                    )?;
+                    pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            }
+            for pb in &pick_batches {
+                if pb.double_sided != cur_ds {
+                    cur_ds = pb.double_sided;
+                    pass.set_pipeline(if cur_ds { id_ds_pipe } else { id_pipe })?;
+                }
+                let mesh = &self.meshes[pb.mesh_index];
+                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                pass.set_vertex_buffer_slice(
+                    1,
+                    pb.visible_slice.buffer,
+                    pb.visible_slice.offset,
+                    Some(pb.visible_slice.size_bytes),
+                )?;
+                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                pass.draw_indexed(0..mesh.index_count, 0, 0..pb.visible_count);
+            }
+            Ok(())
+        })?;
+        gpu.try_submit(enc)?;
+        Ok(object_id_tex)
+    }
+
+    /// Renders the GPU Object/Instance-ID buffer and decodes the exact item or instanced-batch
+    /// instance at viewport pixel `(x, y)` (native only; returns `Ok(None)` for empty sky or
+    /// out-of-bounds pixels).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn pick_object_at_pixel(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        x: u32,
+        y: u32,
+    ) -> Result<Option<GpuObjectPick3d>, GpuError> {
+        if x >= self.config.width || y >= self.config.height {
+            return Ok(None);
+        }
+        let tex = self.render_object_id_buffer(gpu, scene)?;
+        let rgba = gpu.readback_rgba8(tex)?;
+        let idx = usize::try_from(y)
+            .ok()
+            .and_then(|yu| yu.checked_mul(usize::try_from(self.config.width).ok()?))
+            .and_then(|row| row.checked_add(usize::try_from(x).ok()?))
+            .and_then(|p| p.checked_mul(4))
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "pick_object_at_pixel::offset",
+            })?;
+        if idx + 4 > rgba.len() {
+            return Ok(None);
+        }
+        Ok(decode_object_id_rgba8([
+            rgba[idx],
+            rgba[idx + 1],
+            rgba[idx + 2],
+            rgba[idx + 3],
+        ]))
+    }
+
     fn ensure_foliage_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
         if self.foliage.is_some() {
             return Ok(());
@@ -9779,7 +10456,7 @@ impl Renderer3d {
         let mut prepared_batches = Vec::with_capacity(scene.instanced_batches.len());
         let mut instanced_instances_culled = 0u32;
         let mut next_obj_slot = active_item_count;
-        for batch in &scene.instanced_batches {
+        for (batch_idx, batch) in scene.instanced_batches.iter().enumerate() {
             if batch.instances.is_empty() || next_obj_slot >= max_objs {
                 continue;
             }
@@ -9796,6 +10473,7 @@ impl Renderer3d {
                 self.pack_object_uniform(Mat4::IDENTITY, batch.material, None);
             next_obj_slot += 1;
 
+            let batch_idx_u32 = u32::try_from(batch_idx).unwrap_or(0);
             let is_transparent = matches!(batch.material.alpha_mode, AlphaMode3d::Blend);
             let mut shadow_records: Vec<InstanceGpu3d> = if batch.casts_shadow {
                 Vec::with_capacity(batch.instances.len())
@@ -9804,13 +10482,20 @@ impl Renderer3d {
             };
             let mut visible_with_dist: Vec<(InstanceGpu3d, f32)> =
                 Vec::with_capacity(batch.instances.len());
-            for inst in &batch.instances {
+            for (inst_idx, inst) in batch.instances.iter().enumerate() {
                 let model = scene.camera.model_matrix_camera_relative(
                     inst.position_world,
                     inst.rotation_y_radians,
                     inst.scale,
                 );
-                let rec = InstanceGpu3d::batched(obj_slot_u32, model, inst.tint);
+                let inst_idx_u32 = u32::try_from(inst_idx).unwrap_or(0);
+                let rec = InstanceGpu3d::batched_with_pick_id(
+                    obj_slot_u32,
+                    batch_idx_u32,
+                    inst_idx_u32,
+                    model,
+                    inst.tint,
+                );
                 if batch.casts_shadow {
                     shadow_records.push(rec);
                 }
@@ -10413,6 +11098,19 @@ impl Renderer3d {
             if let Some(fxaa) = &self.fxaa {
                 let fxaa_u = scene.fxaa.to_uniform(self.config.width, self.config.height);
                 gpu.write_buffer(fxaa.fxaa_ubo, 0, bytemuck::bytes_of(&fxaa_u))?;
+            }
+        }
+        let selection_outline_enabled =
+            scene.selection.is_active() && !scene.debug_view.is_diagnostic();
+        if selection_outline_enabled {
+            self.ensure_selection_id_resources(gpu)?;
+            if let Some(sel) = &self.selection_id {
+                let id_u = scene.selection.to_id_pass_uniform();
+                let out_u = scene
+                    .selection
+                    .to_outline_uniform(self.config.width, self.config.height);
+                gpu.write_buffer(sel.id_pass_ubo, 0, bytemuck::bytes_of(&id_u))?;
+                gpu.write_buffer(sel.outline_ubo, 0, bytemuck::bytes_of(&out_u))?;
             }
         }
 
@@ -12229,7 +12927,7 @@ impl Renderer3d {
             Ok(())
         })?;
 
-        // Optional FXAA 3.11 pass on tonemapped LDR (and swapchain present)
+        // Optional FXAA 3.11 pass on tonemapped LDR
         if fxaa_enabled && let Some(fxaa) = &self.fxaa {
             enc.copy_texture_to_texture_mip(
                 gpu,
@@ -12254,7 +12952,126 @@ impl Renderer3d {
                 pass.draw(0..3, 0..1);
                 Ok(())
             })?;
-            if let (Some(frame), Some(present_pipe)) = (surface, fxaa.fxaa_present_pipeline) {
+        }
+
+        // Optional GPU Object/Instance-ID + Screen-Space 3D Entity Selection Silhouette Outline Pass
+        if selection_outline_enabled && let Some(sel) = &self.selection_id {
+            let id_desc = RenderPassDesc {
+                label: "object_id_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    sel.object_id_tex,
+                    ClearColor::TRANSPARENT,
+                )],
+                depth_attachment: Some(DepthAttachment::clear(sel.object_id_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &id_desc, |pass| {
+                let mut cur_ds = false;
+                pass.set_pipeline(sel.id_pipeline)?;
+                pass.set_bind_group(0, sel.id_pass_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if item.material.double_sided != cur_ds {
+                            cur_ds = item.material.double_sided;
+                            pass.set_pipeline(if cur_ds {
+                                sel.id_double_sided_pipeline
+                            } else {
+                                sel.id_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(
+                                u64::try_from(i)
+                                    .unwrap_or(0)
+                                    .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                            )
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "selection_object_id::item_instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
+                for pb in &prepared_batches {
+                    if let Some(vis_slice) = pb.visible_slice {
+                        if pb.material.double_sided != cur_ds {
+                            cur_ds = pb.material.double_sided;
+                            pass.set_pipeline(if cur_ds {
+                                sel.id_double_sided_pipeline
+                            } else {
+                                sel.id_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[pb.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            vis_slice.buffer,
+                            vis_slice.offset,
+                            Some(vis_slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..pb.visible_count);
+                    }
+                }
+                Ok(())
+            })?;
+
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                self.ldr_color_tex,
+                0,
+                sel.ldr_snapshot_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            let sel_desc = RenderPassDesc {
+                label: "selection_outline_ldr_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.ldr_color_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &sel_desc, |pass| {
+                pass.set_pipeline(sel.outline_ldr_pipeline)?;
+                pass.set_bind_group(0, sel.outline_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        }
+
+        // Present the final post-LDR stage (Selection Outline > FXAA > Tonemap) to swapchain surface once.
+        if let Some(frame) = surface {
+            if selection_outline_enabled
+                && let Some(sel) = &self.selection_id
+                && let Some(present_pipe) = sel.outline_present_pipeline
+            {
+                let present_desc = RenderPassDesc {
+                    label: "selection_outline_present_3d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_surface(ClearColor::BLACK)],
+                    depth_attachment: None,
+                };
+                enc.render_pass(gpu, Some(frame), &present_desc, |pass| {
+                    pass.set_pipeline(present_pipe)?;
+                    pass.set_bind_group(0, sel.outline_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                })?;
+            } else if fxaa_enabled
+                && let Some(fxaa) = &self.fxaa
+                && let Some(present_pipe) = fxaa.fxaa_present_pipeline
+            {
                 let present_desc = RenderPassDesc {
                     label: "fxaa_present_3d".to_owned(),
                     color_attachments: vec![ColorAttachment::clear_surface(ClearColor::BLACK)],
@@ -12266,19 +13083,19 @@ impl Renderer3d {
                     pass.draw(0..3, 0..1);
                     Ok(())
                 })?;
+            } else if let Some(present_pipe) = self.tonemap_present_pipeline {
+                let present_desc = RenderPassDesc {
+                    label: "tonemap_present_3d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_surface(ClearColor::BLACK)],
+                    depth_attachment: None,
+                };
+                enc.render_pass(gpu, Some(frame), &present_desc, |pass| {
+                    pass.set_pipeline(present_pipe)?;
+                    pass.set_bind_group(0, self.tonemap_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                })?;
             }
-        } else if let (Some(frame), Some(present_pipe)) = (surface, self.tonemap_present_pipeline) {
-            let present_desc = RenderPassDesc {
-                label: "tonemap_present_3d".to_owned(),
-                color_attachments: vec![ColorAttachment::clear_surface(ClearColor::BLACK)],
-                depth_attachment: None,
-            };
-            enc.render_pass(gpu, Some(frame), &present_desc, |pass| {
-                pass.set_pipeline(present_pipe)?;
-                pass.set_bind_group(0, self.tonemap_bg)?;
-                pass.draw(0..3, 0..1);
-                Ok(())
-            })?;
         }
 
         let ts_sub = enc.resolve_timestamps(gpu);
@@ -12336,6 +13153,7 @@ impl Renderer3d {
                 volumetric_light_enabled,
                 dof_enabled,
                 fxaa_enabled,
+                selection_outline_enabled,
                 color_lut_active: !scene.debug_view.is_diagnostic() && pfx.lut_intensity > 0.0001,
                 foliage_instances_drawn,
                 foliage_instances_culled,
@@ -12406,6 +13224,26 @@ impl Renderer3d {
             gpu.destroy_buffer(fol.inst_buf)?;
             gpu.destroy_buffer(fol.tuft_idx_buf)?;
             gpu.destroy_buffer(fol.tuft_vtx_buf)?;
+        }
+        if let Some(sel) = self.selection_id.take() {
+            if let Some(p) = sel.outline_present_pipeline {
+                gpu.destroy_render_pipeline(p)?;
+            }
+            gpu.destroy_render_pipeline(sel.outline_ldr_pipeline)?;
+            gpu.destroy_shader(sel.outline_shader)?;
+            gpu.destroy_bind_group(sel.outline_bg)?;
+            gpu.destroy_bind_group_layout(sel.outline_bgl)?;
+            gpu.destroy_render_pipeline(sel.id_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(sel.id_pipeline)?;
+            gpu.destroy_shader(sel.id_shader)?;
+            gpu.destroy_bind_group(sel.id_pass_bg)?;
+            gpu.destroy_bind_group_layout(sel.id_pass_bgl)?;
+            gpu.destroy_buffer(sel.outline_ubo)?;
+            gpu.destroy_buffer(sel.id_pass_ubo)?;
+            gpu.destroy_sampler(sel.nearest_sampler)?;
+            gpu.destroy_texture(sel.ldr_snapshot_tex)?;
+            gpu.destroy_texture(sel.object_id_depth_tex)?;
+            gpu.destroy_texture(sel.object_id_tex)?;
         }
         if let Some(fxaa) = self.fxaa.take() {
             if let Some(p) = fxaa.fxaa_present_pipeline {
@@ -13561,6 +14399,78 @@ mod shader_contract_tests {
             .assert_struct_layout::<PointShadowFaceUniform3d>(
                 "PointShadowFaceUniform3d",
                 &[("view_proj", offset_of!(PointShadowFaceUniform3d, view_proj))],
+            )
+            .unwrap();
+
+        let object_id_val = validate_contract(&ShaderContract {
+            name: "object_id_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: OBJECT_ID_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_object_id"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_object_id"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("object_id_3d must validate for GLSL ES 3.00");
+        object_id_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        object_id_val
+            .assert_struct_layout::<ObjectUniform3d>("ObjectUniform3d", obj_fields)
+            .unwrap();
+        object_id_val
+            .assert_struct_layout::<ObjectIdPassUniform3d>(
+                "ObjectIdPassUniform3d",
+                &[
+                    (
+                        "selected_item_lo",
+                        offset_of!(ObjectIdPassUniform3d, selected_item_lo),
+                    ),
+                    (
+                        "selected_item_hi",
+                        offset_of!(ObjectIdPassUniform3d, selected_item_hi),
+                    ),
+                    (
+                        "selected_batch_lo",
+                        offset_of!(ObjectIdPassUniform3d, selected_batch_lo),
+                    ),
+                    (
+                        "selected_batch_hi",
+                        offset_of!(ObjectIdPassUniform3d, selected_batch_hi),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let sel_outline_val = validate_contract(&ShaderContract {
+            name: "selection_outline_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SELECTION_OUTLINE_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_selection_outline"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_selection_outline"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("selection_outline_3d must validate for GLSL ES 3.00");
+        sel_outline_val
+            .assert_struct_layout::<SelectionOutlineUniform3d>(
+                "SelectionOutlineUniform3d",
+                &[
+                    (
+                        "inv_wh_width_pad",
+                        offset_of!(SelectionOutlineUniform3d, inv_wh_width_pad),
+                    ),
+                    (
+                        "outline_color",
+                        offset_of!(SelectionOutlineUniform3d, outline_color),
+                    ),
+                    (
+                        "fill_tint",
+                        offset_of!(SelectionOutlineUniform3d, fill_tint),
+                    ),
+                ],
             )
             .unwrap();
 

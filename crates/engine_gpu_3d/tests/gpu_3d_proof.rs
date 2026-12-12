@@ -298,6 +298,7 @@ fn build_showcase_scene(
         volumetric_light: engine_gpu_3d::VolumetricLight3dSettings::default(),
         dof: engine_gpu_3d::DepthOfField3dSettings::default(),
         fxaa: engine_gpu_3d::Fxaa3dSettings::default(),
+        selection: engine_gpu_3d::SelectionOutline3dSettings::default(),
         foliage_fields: Vec::new(),
         instanced_batches: Vec::new(),
         items: vec![
@@ -6672,6 +6673,419 @@ fn live_3d_omnidirectional_point_light_shadows_all_directions_pbr_cel_and_100km(
         gpu.capabilities().backend,
         stats_sh.point_shadow_lights_active,
         stats_sh.point_shadow_draws,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create Renderer3d for GPU picking & selection outline proof");
+
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "sel_floor", &generate_ground_plane(16.0, 16.0))
+        .unwrap();
+    let sphere_mesh = renderer
+        .upload_mesh(&mut gpu, "sel_sphere", &generate_uv_sphere(0.85, 24, 16))
+        .unwrap();
+    let cube_mesh = renderer
+        .upload_mesh(&mut gpu, "sel_cube", &generate_box([0.9, 0.9, 0.9]))
+        .unwrap();
+    let (pillar_mesh_data, pillar_skel, _pillar_clip) =
+        generate_articulated_pillar(2.4, 0.34, 12, 12);
+    let pillar_mesh = renderer
+        .upload_mesh(&mut gpu, "sel_skinned_pillar", &pillar_mesh_data)
+        .unwrap();
+
+    // Strongly bend joints 1 & 2 toward +X so the skinned tip moves cleanly into open space well away from its rest pose and from instanced cubes!
+    let mut bent_locals: Vec<engine_gpu_3d::JointTransform3d> =
+        pillar_skel.joints.iter().map(|j| j.rest_local).collect();
+    bent_locals[1].rotation = glam::Quat::from_rotation_z(-0.45).to_array();
+    bent_locals[2].rotation = glam::Quat::from_rotation_z(-0.45).to_array();
+    let mut bent_palette = engine_gpu_3d::SkinPalette3d::default();
+    pillar_skel.compute_skin_palette(&bent_locals, &mut bent_palette, 0);
+    let bent_tip_local = glam::Mat4::from_cols_array_2d(&bent_palette.joints[2])
+        .transform_point3(glam::Vec3::new(0.0, 2.25, 0.0));
+
+    let project_px = |cam: &Camera3d, world_pt: [f64; 3], vw: u32, vh: u32| -> (u32, u32) {
+        let proj = cam
+            .project_world_to_screen(world_pt, vw, vh)
+            .expect("target point must project inside viewport");
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let px = proj[0].round().clamp(0.0, f32::from(u16::try_from(vw - 1).unwrap_or(0))) as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let py = proj[1].round().clamp(0.0, f32::from(u16::try_from(vh - 1).unwrap_or(0))) as u32;
+        (px, py)
+    };
+
+    let build_scene = |offset: [f64; 3],
+                       selection: engine_gpu_3d::SelectionOutline3dSettings,
+                       fxaa_on: bool|
+     -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        let cam = Camera3d {
+            position_world: shift([0.0, 2.4, 8.6]),
+            target_world: shift([0.2, 1.3, 0.0]),
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 44.0_f32.to_radians(),
+            near: 0.1,
+            far: 80.0,
+        };
+        let floor_mat = Material3d::pbr([0.22, 0.25, 0.30], 0.0, 0.85);
+        let sphere_mat = Material3d::pbr([0.18, 0.50, 0.90], 0.15, 0.35);
+        let pillar_mat = Material3d::pbr([0.22, 0.72, 0.42], 0.1, 0.40);
+        let cube_mat = Material3d::pbr([0.76, 0.28, 0.72], 0.2, 0.45);
+        // First 3 instances sit BEHIND the camera (frustum-culled!) to prove pre-cull instance_index
+        // survives culling identically for visible instances 3, 4, and 5!
+        let batch_instances = vec![
+            MeshInstance3d {
+                position_world: shift([-2.0, 1.0, 30.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                tint: [1.0, 1.0, 1.0],
+            },
+            MeshInstance3d {
+                position_world: shift([0.0, 1.0, 30.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                tint: [1.0, 1.0, 1.0],
+            },
+            MeshInstance3d {
+                position_world: shift([2.0, 1.0, 30.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                tint: [1.0, 1.0, 1.0],
+            },
+            MeshInstance3d {
+                position_world: shift([2.5, 0.85, 0.0]),
+                rotation_y_radians: 0.2,
+                scale: [1.0, 1.0, 1.0],
+                tint: [1.0, 0.9, 0.9],
+            },
+            MeshInstance3d {
+                position_world: shift([2.5, 2.35, 0.0]),
+                rotation_y_radians: 0.5,
+                scale: [1.0, 1.0, 1.0],
+                tint: [0.9, 1.0, 0.9],
+            },
+            MeshInstance3d {
+                position_world: shift([3.9, 1.20, 0.2]),
+                rotation_y_radians: 0.35,
+                scale: [1.0, 1.0, 1.0],
+                tint: [0.9, 0.95, 1.0],
+            },
+        ];
+        Scene3d {
+            camera: cam,
+            sun: DirectionalLight3d {
+                direction_to_light: [0.4, 0.8, 0.5],
+                color: [1.0, 0.97, 0.92],
+                intensity: 2.6,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.10, 0.16, 0.28],
+            sky_zenith: [0.04, 0.07, 0.16],
+            ground_ambient: [0.06, 0.07, 0.09],
+            skin_palette: bent_palette,
+            fxaa: engine_gpu_3d::Fxaa3dSettings {
+                enabled: fxaa_on,
+                ..engine_gpu_3d::Fxaa3dSettings::default()
+            },
+            selection,
+            instanced_batches: vec![InstancedBatch3d {
+                mesh: cube_mesh,
+                material: cube_mat,
+                casts_shadow: false,
+                instances: batch_instances,
+            }],
+            items: vec![
+                DrawItem3d {
+                    mesh: floor_mesh,
+                    position_world: shift([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: floor_mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: sphere_mesh,
+                    position_world: shift([-2.5, 1.35, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: sphere_mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: pillar_mesh,
+                    position_world: shift([-0.6, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: pillar_mat,
+                    casts_shadow: false,
+                    skin_joint_base: Some(0),
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Default scene has selection disabled -> zero lazy allocations!
+    let scene_base = build_scene(
+        [0.0, 0.0, 0.0],
+        engine_gpu_3d::SelectionOutline3dSettings::default(),
+        false,
+    );
+    let (stats_base, _) = renderer
+        .render_frame(&mut gpu, &scene_base, None)
+        .expect("render base scene without selection");
+    assert!(!stats_base.selection_outline_enabled);
+    assert!(
+        renderer.object_id_texture().is_none(),
+        "selection_id GPU resources must remain unallocated until picking or selection outline is used"
+    );
+    let rgba_base = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 2. Pixel-exact GPU picking across sky, static sphere, DEFORMED skinned tip, and frustum-surviving instanced cubes!
+    let sky_pick = renderer
+        .pick_object_at_pixel(&mut gpu, &scene_base, 10, 10)
+        .expect("pick sky");
+    assert_eq!(sky_pick, None, "sky pixel must decode as None");
+
+    let sphere_px = project_px(&scene_base.camera, [-2.5, 1.35, 0.0], w, h);
+    let sphere_pick = renderer
+        .pick_object_at_pixel(&mut gpu, &scene_base, sphere_px.0, sphere_px.1)
+        .expect("pick static sphere");
+    assert_eq!(
+        sphere_pick,
+        Some(engine_gpu_3d::GpuObjectPick3d::Item { item_index: 1 }),
+        "static sphere at {sphere_px:?} must pick Item 1"
+    );
+
+    let bent_tip_world = [
+        -0.6 + f64::from(bent_tip_local.x),
+        f64::from(bent_tip_local.y),
+        f64::from(bent_tip_local.z),
+    ];
+    let bent_tip_px = project_px(&scene_base.camera, bent_tip_world, w, h);
+    let rest_top_px = project_px(&scene_base.camera, [-0.6, 2.30, 0.0], w, h);
+    let bent_pick = renderer
+        .pick_object_at_pixel(&mut gpu, &scene_base, bent_tip_px.0, bent_tip_px.1)
+        .expect("pick deformed skinned tip");
+    let rest_pick = renderer
+        .pick_object_at_pixel(&mut gpu, &scene_base, rest_top_px.0, rest_top_px.1)
+        .expect("pick old unbent rest top");
+    assert_eq!(
+        bent_pick,
+        Some(engine_gpu_3d::GpuObjectPick3d::Item { item_index: 2 }),
+        "deformed skinned pillar tip at {bent_tip_px:?} must pick Item 2"
+    );
+    assert_eq!(
+        rest_pick, None,
+        "old unbent rest-pose top at {rest_top_px:?} must be empty sky after skinning bend"
+    );
+
+    let inst3_px = project_px(&scene_base.camera, [2.5, 0.85, 0.0], w, h);
+    let inst4_px = project_px(&scene_base.camera, [2.5, 2.35, 0.0], w, h);
+    let inst5_px = project_px(&scene_base.camera, [3.9, 1.20, 0.2], w, h);
+    assert_eq!(
+        renderer
+            .pick_object_at_pixel(&mut gpu, &scene_base, inst3_px.0, inst3_px.1)
+            .unwrap(),
+        Some(engine_gpu_3d::GpuObjectPick3d::Instance {
+            batch_index: 0,
+            instance_index: 3,
+        }),
+        "visible instance #3 must preserve pre-cull index 3 after instances 0..3 were culled"
+    );
+    assert_eq!(
+        renderer
+            .pick_object_at_pixel(&mut gpu, &scene_base, inst4_px.0, inst4_px.1)
+            .unwrap(),
+        Some(engine_gpu_3d::GpuObjectPick3d::Instance {
+            batch_index: 0,
+            instance_index: 4,
+        }),
+    );
+    assert_eq!(
+        renderer
+            .pick_object_at_pixel(&mut gpu, &scene_base, inst5_px.0, inst5_px.1)
+            .unwrap(),
+        Some(engine_gpu_3d::GpuObjectPick3d::Instance {
+            batch_index: 0,
+            instance_index: 5,
+        }),
+    );
+
+    // 3. Screen-Space Selection Silhouette Outline Pass on skinned Item 2 + InstancedBatch 0!
+    let sel_cfg = engine_gpu_3d::SelectionOutline3dSettings {
+        enabled: true,
+        selected_items: vec![2],
+        selected_batches: vec![0],
+        outline_color: [1.0, 0.55, 0.05, 1.0],
+        outline_width_px: 2.0,
+        fill_tint: [1.0, 0.65, 0.15, 0.15],
+    };
+    let scene_sel = build_scene([0.0, 0.0, 0.0], sel_cfg.clone(), false);
+    let (stats_sel, _) = renderer
+        .render_frame(&mut gpu, &scene_sel, None)
+        .expect("render scene with selection outline");
+    assert!(stats_sel.selection_outline_enabled);
+    let rgba_sel = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let count_orange_outline = |base: &[u8], outlined: &[u8]| -> u32 {
+        let mut count = 0u32;
+        for (bp, op) in base
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(outlined.as_chunks::<4>().0.iter())
+        {
+            let is_orange = op[0] >= 220 && op[1] >= 110 && op[1] <= 185 && op[2] <= 45;
+            let was_orange = bp[0] >= 220 && bp[1] >= 110 && bp[1] <= 185 && bp[2] <= 45;
+            if is_orange && !was_orange {
+                count += 1;
+            }
+        }
+        count
+    };
+    let outline_px = count_orange_outline(&rgba_base, &rgba_sel);
+    assert!(
+        outline_px >= 250,
+        "selection silhouette outline must paint crisp orange halo around skinned item 2 & instanced batch 0 (got {outline_px} px)"
+    );
+
+    // Unselected static sphere & far-left sky must remain 100% bit-identical to baseline!
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * w + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    assert_eq!(
+        px_at(&rgba_base, sphere_px.0, sphere_px.1),
+        px_at(&rgba_sel, sphere_px.0, sphere_px.1),
+        "unselected static sphere center must remain bit-identical"
+    );
+    assert_eq!(
+        px_at(&rgba_base, 10, 10),
+        px_at(&rgba_sel, 10, 10),
+        "far-left sky must remain bit-identical"
+    );
+
+    // 3b. Verify FXAA + Selection Outline compose cleanly!
+    let scene_fxaa_sel = build_scene([0.0, 0.0, 0.0], sel_cfg.clone(), true);
+    let (stats_fxaa_sel, _) = renderer
+        .render_frame(&mut gpu, &scene_fxaa_sel, None)
+        .expect("render FXAA + selection outline");
+    assert!(stats_fxaa_sel.fxaa_enabled && stats_fxaa_sel.selection_outline_enabled);
+    let rgba_fxaa_sel = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let fxaa_outline_px = count_orange_outline(&rgba_base, &rgba_fxaa_sel);
+    assert!(
+        fxaa_outline_px >= 250,
+        "FXAA + selection outline must preserve crisp orange silhouette (got {fxaa_outline_px} px)"
+    );
+
+    // 4. +100 km camera-relative bit-identity for BOTH GPU picking & selection outline rendering!
+    let far_off = [100_000.0, -5_000.0, 100_000.0];
+    let scene_far = build_scene(far_off, sel_cfg.clone(), false);
+    assert_eq!(
+        renderer
+            .pick_object_at_pixel(&mut gpu, &scene_far, bent_tip_px.0, bent_tip_px.1)
+            .unwrap(),
+        Some(engine_gpu_3d::GpuObjectPick3d::Item { item_index: 2 }),
+        "GPU picking of deformed skinned tip must match at +100 km"
+    );
+    assert_eq!(
+        renderer
+            .pick_object_at_pixel(&mut gpu, &scene_far, inst5_px.0, inst5_px.1)
+            .unwrap(),
+        Some(engine_gpu_3d::GpuObjectPick3d::Instance {
+            batch_index: 0,
+            instance_index: 5,
+        }),
+        "GPU picking of instanced cube #5 must match at +100 km"
+    );
+    renderer
+        .render_frame(&mut gpu, &scene_far, None)
+        .expect("render +100km selection outline");
+    let rgba_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_sel, rgba_far,
+        "selection outline LDR framebuffer must be 100% bit-identical at +100 km"
+    );
+
+    // 5. Live viewport resize() roundtrip (320x180 -> 256x144 -> 320x180)!
+    renderer.resize(&mut gpu, 256, 144).expect("resize down");
+    let inst5_small_px = project_px(&scene_sel.camera, [3.9, 1.20, 0.2], 256, 144);
+    assert_eq!(
+        renderer
+            .pick_object_at_pixel(&mut gpu, &scene_sel, inst5_small_px.0, inst5_small_px.1)
+            .unwrap(),
+        Some(engine_gpu_3d::GpuObjectPick3d::Instance {
+            batch_index: 0,
+            instance_index: 5,
+        }),
+        "GPU picking must stay exact after live viewport resize"
+    );
+    renderer.resize(&mut gpu, w, h).expect("resize back");
+    renderer
+        .render_frame(&mut gpu, &scene_sel, None)
+        .expect("render after resize roundtrip");
+    let rgba_resized = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_sel, rgba_resized,
+        "selection outline must be bit-identical after resize roundtrip"
+    );
+
+    // 6. Live device-loss recovery reproduces bit-identical selection outline & exact GPU picking!
+    gpu.recreate_device_blocking()
+        .expect("device-loss recovery for selection outline");
+    renderer
+        .render_frame(&mut gpu, &scene_sel, None)
+        .expect("render after recovery");
+    let rgba_rec = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_sel, rgba_rec,
+        "selection outline must be bit-identical after live device-loss recovery"
+    );
+    assert_eq!(
+        renderer
+            .pick_object_at_pixel(&mut gpu, &scene_sel, bent_tip_px.0, bent_tip_px.1)
+            .unwrap(),
+        Some(engine_gpu_3d::GpuObjectPick3d::Item { item_index: 2 }),
+        "GPU picking must stay exact after live device-loss recovery"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_gpu_object_id_and_selection_outline_ok: backend={:?} outline_px={outline_px} fxaa_outline_px={fxaa_outline_px} bent_tip_px={bent_tip_px:?} inst5_px={inst5_px:?} 100km_exact=true resize_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();
