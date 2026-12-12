@@ -401,6 +401,8 @@ mod rename_recovery_references;
 mod rename_references;
 #[path = "cases/script_params.rs"]
 mod script_params;
+#[path = "cases/sound_sidecars.rs"]
+mod sound_sidecars;
 #[path = "cases/structure_files.rs"]
 mod structure_files;
 #[path = "cases/uncompilable_script.rs"]

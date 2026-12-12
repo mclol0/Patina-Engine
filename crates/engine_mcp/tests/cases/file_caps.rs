@@ -15,7 +15,7 @@ use std::path::Path;
 
 const FILE_CAP: u64 = 64 << 20;
 const MATERIAL_CAP: u64 = 64 << 10;
-const BELL: &str = "audio/bell.ogg";
+pub(super) const BELL: &str = "audio/bell.ogg";
 const SPARK: &str = "fx/spark.png";
 const INK: &str = "materials/ink.material.json";
 const BIG_SHADER: &str = "shaders/big.wgsl";
@@ -23,7 +23,7 @@ const NOISE: &str = "art/noise.png";
 const WATER: &str = include_str!("../../../../testdata/materials/water.material.json");
 const SHADER: &str = include_str!("../../../../testdata/materials/water.wgsl");
 
-fn edit_json(root: &Path, rel: &str, edit: impl FnOnce(&mut Value)) {
+pub(super) fn edit_json(root: &Path, rel: &str, edit: impl FnOnce(&mut Value)) {
     let mut v: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap();
     edit(&mut v);
@@ -31,7 +31,7 @@ fn edit_json(root: &Path, rel: &str, edit: impl FnOnce(&mut Value)) {
 }
 
 /// `id`'s default value with `patch`'s fields set.
-fn component(id: &str, patch: Value) -> Value {
+pub(super) fn component(id: &str, patch: Value) -> Value {
     let s = StudioState::new_with_sample();
     let mut v = (s.registry.get(id).unwrap().default_json)();
     for (k, x) in patch.as_object().unwrap() {
@@ -40,14 +40,14 @@ fn component(id: &str, patch: Value) -> Value {
     v
 }
 
-fn put(root: &Path, entity: &str, name: &str, value: Value) {
+pub(super) fn put(root: &Path, entity: &str, name: &str, value: Value) {
     edit_json(root, MAIN, |m| {
         m["entities"][entity]["components"][name] = value;
     });
 }
 
 /// A file of `len` bytes that takes no disk space.
-fn sparse(root: &Path, rel: &str, len: u64) {
+pub(super) fn sparse(root: &Path, rel: &str, len: u64) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::File::create(&path).unwrap().set_len(len).unwrap();
@@ -76,7 +76,7 @@ fn bind_water(root: &Path, shader: &str, len: Option<u64>) {
 
 /// The item 68 fixture with the water shader, a noise texture, a material on the spawn (#3), a
 /// sound on Rowan (#2) and a particle image on the signpost (#4), all within export's limits.
-fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+pub(super) fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let (project, root) = with_prefabs();
     std::fs::write(root.join("water.wgsl"), SHADER).unwrap();
     sparse(&root, NOISE, 16);
@@ -127,7 +127,7 @@ fn problem(id: u64, kind: &str, file: &str, bytes: u64, cap: u64, material: Opti
     p
 }
 
-fn export_for_real(c: &mut super::Client) -> Option<String> {
+pub(super) fn export_for_real(c: &mut super::Client) -> Option<String> {
     let out = c.rpc(
         "tools/call",
         json!({"name": "scene_export", "arguments":
