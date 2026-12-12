@@ -3,7 +3,8 @@
 //! materials, sounds and images components name that export reads ([`ASSET_MISSING`]), and
 //! material files that export refuses ([`MATERIAL_INVALID`]) or whose shader or texture is
 //! missing ([`MATERIAL_FILE_MISSING`]), and files larger than export reads
-//! ([`ASSET_TOO_LARGE`]).
+//! ([`ASSET_TOO_LARGE`]), and destructibles' cooked structure files that their check refuses
+//! ([`STRUCTURE_UNUSABLE`]).
 //!
 //! An entity's `engine.sprite_source` / `engine.tile_source` names an Aseprite file or
 //! `.sprite.json` that is imported when drawn. A broken import (missing file, bad settings, a
@@ -13,7 +14,8 @@
 use crate::project::export;
 use engine_scene::preview::{
     ASSET_MISSING, ASSET_TOO_LARGE, MATERIAL_FILE_MISSING, MATERIAL_INVALID, ProblemDiagnostic,
-    ProblemSeverity, ProblemSize, SceneValidator, ScriptCheck, ValidationProblem, validate_scene,
+    ProblemFinding, ProblemSeverity, ProblemSize, SceneValidator, ScriptCheck, ValidationProblem,
+    validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -69,19 +71,49 @@ fn stamped(files: Vec<PathBuf>) -> Vec<(PathBuf, Stamp)> {
         .collect()
 }
 
-struct Checked {
+struct Checked<T> {
     files: Vec<(PathBuf, Stamp)>,
     settled: bool,
-    error: Option<String>,
+    result: T,
     used: bool,
 }
 
-/// Cached import checks for one project. Keep one across validations so unchanged imports are
-/// not imported again.
+/// The cached `entries[key]` if none of the files it read has changed since, else `run`'s
+/// (the files it read, and its result), cached.
+fn cached<T: Clone>(
+    entries: &mut HashMap<String, Checked<T>>,
+    key: String,
+    run: impl FnOnce() -> (Vec<(PathBuf, Stamp)>, T),
+) -> T {
+    if let Some(e) = entries.get_mut(&key)
+        && e.settled
+        && e.files.iter().all(|(p, t)| stamp(p) == *t)
+    {
+        e.used = true;
+        return e.result.clone();
+    }
+    let read_at = SystemTime::now();
+    let (files, result) = run();
+    let settled = settled(&files, read_at);
+    entries.insert(
+        key,
+        Checked {
+            files,
+            settled,
+            result: result.clone(),
+            used: true,
+        },
+    );
+    result
+}
+
+/// Cached import and structure checks for one project. Keep one across validations so
+/// unchanged imports are not imported again, nor unchanged structures checked again.
 #[derive(Default)]
 pub struct ImportChecks {
     root: PathBuf,
-    entries: HashMap<String, Checked>,
+    entries: HashMap<String, Checked<Option<String>>>,
+    structures: HashMap<String, Checked<Option<ProblemFinding>>>,
 }
 
 impl ImportChecks {
@@ -89,9 +121,13 @@ impl ImportChecks {
     pub fn begin(&mut self, root: &Path) {
         if self.root != root {
             self.entries.clear();
+            self.structures.clear();
             root.clone_into(&mut self.root);
         }
         for e in self.entries.values_mut() {
+            e.used = false;
+        }
+        for e in self.structures.values_mut() {
             e.used = false;
         }
     }
@@ -99,6 +135,38 @@ impl ImportChecks {
     /// Forget checks no reference used in this pass.
     pub fn finish(&mut self) {
         self.entries.retain(|_, e| e.used);
+        self.structures.retain(|_, e| e.used);
+    }
+
+    /// The first error the check Studio's Play, MCP's `debug_session` and export stand
+    /// destructible `id` with ([`engine_scene::destruction::cooked`]) finds in it, with settings
+    /// `d`. Kept until the structure file or its folder changes.
+    #[cfg(feature = "destruction")]
+    pub fn structure(
+        &mut self,
+        id: u64,
+        d: &engine_scene::destruction::Destructible,
+    ) -> Option<ProblemFinding> {
+        let key = format!("{id}\0{}", serde_json::to_string(d).ok()?);
+        let root = self.root.clone();
+        cached(&mut self.structures, key, || {
+            let file = root.join(&d.structure);
+            let mut watch = vec![file.clone()];
+            if let Some(parent) = file.parent() {
+                watch.push(parent.to_path_buf());
+            }
+            let finding = engine_scene::destruction::cooked(Some(&root), id, d)
+                .err()
+                .and_then(|f| f.into_iter().next())
+                .map(|f| ProblemFinding {
+                    code: f.code.to_owned(),
+                    path: f.path,
+                    expected: f.expected,
+                    got: f.got,
+                    hint: f.hint,
+                });
+            (stamped(watch), finding)
+        })
     }
 
     /// Why `sprite` cannot be drawn, if it cannot.
@@ -131,32 +199,14 @@ impl ImportChecks {
         source: &str,
         run: impl FnOnce() -> Result<Vec<String>, String>,
     ) -> Option<String> {
-        if let Some(e) = self.entries.get_mut(&key)
-            && e.settled
-            && e.files.iter().all(|(p, t)| stamp(p) == *t)
-        {
-            e.used = true;
-            return e.error.clone();
-        }
-        let read_at = SystemTime::now();
-        let (files, error) = match run() {
+        let root = &self.root;
+        cached(&mut self.entries, key, || match run() {
             Ok(files) => (
-                stamped(files.into_iter().map(|f| self.root.join(f)).collect()),
+                stamped(files.into_iter().map(|f| root.join(f)).collect()),
                 None,
             ),
-            Err(error) => (failure_watch(&self.root, source), Some(error)),
-        };
-        let settled = settled(&files, read_at);
-        self.entries.insert(
-            key,
-            Checked {
-                files,
-                settled,
-                error: error.clone(),
-                used: true,
-            },
-        );
-        error
+            Err(error) => (failure_watch(root, source), Some(error)),
+        })
     }
 }
 
@@ -289,6 +339,7 @@ pub fn asset_problems(
                 parameter: None,
                 material: None,
                 size: None,
+                finding: None,
                 severity: ProblemSeverity::Warning,
                 message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
                 entity: Some(id),
@@ -296,6 +347,8 @@ pub fn asset_problems(
             });
         }
         missing_files(root, id, &resolved, out);
+        #[cfg(feature = "destruction")]
+        structure_file(id, &resolved, checks, out);
         let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
             continue;
         };
@@ -318,6 +371,7 @@ pub fn asset_problems(
                     parameter: None,
                     material: None,
                     size: None,
+                    finding: None,
                     severity: ProblemSeverity::Warning,
                     message: format!(
                         "{ident} (#{}) references missing {what} `{stem}.png` under `{}`.",
@@ -390,6 +444,7 @@ fn missing_files(
                             parameter: None,
                             material: None,
                             size: None,
+                            finding: None,
                         }),
                         Err(None) => {}
                     }
@@ -415,6 +470,7 @@ fn missing_files(
                 parameter: None,
                 material: None,
                 size: None,
+                finding: None,
             });
         }
     }
@@ -442,8 +498,53 @@ fn missing_files(
             parameter: None,
             material: Some(material),
             size: None,
+            finding: None,
         });
     }
+}
+
+/// One [`STRUCTURE_UNUSABLE`] problem when entity `id`'s `resolved` `engine.destructible`
+/// names a cooked structure file, and no recipe, that the check Studio's Play, MCP's
+/// `debug_session` and export stand it with refuses ([`ImportChecks::structure`]). That check
+/// reads the file confined to the project and bounded by its cap, from its metadata first, so
+/// an oversized file is not read; with no recipe every error it can give is about the file. The
+/// problem carries the first error, as export reports it. Settings that do not read, an
+/// uncooked destructible and a recipe are left to the component's own checks.
+#[cfg(feature = "destruction")]
+fn structure_file(
+    id: engine_scene::SceneEntityId,
+    resolved: &BTreeMap<String, Value>,
+    checks: &mut ImportChecks,
+    out: &mut Vec<ValidationProblem>,
+) {
+    use engine_scene::destruction::{self, Destructible};
+    use engine_scene::preview::STRUCTURE_UNUSABLE;
+    let Some(d) = resolved
+        .get(destruction::COMPONENT)
+        .and_then(|v| serde_json::from_value::<Destructible>(v.clone()).ok())
+        .filter(|d| d.recipe.is_none() && !d.structure.is_empty())
+    else {
+        return;
+    };
+    let Some(f) = checks.structure(id.0, &d) else {
+        return;
+    };
+    out.push(ValidationProblem {
+        severity: ProblemSeverity::Error,
+        message: format!(
+            "Entity #{}'s cooked structure `{}` cannot be used, so it does not stand in Play and export refuses this map: {} at {} (expected {}, got {}). {}",
+            id.0, d.structure, f.code, f.path, f.expected, f.got, f.hint
+        ),
+        entity: Some(id),
+        asset_ref: Some(d.structure),
+        code: Some(STRUCTURE_UNUSABLE),
+        diagnostic: None,
+        asset_kind: Some("structure"),
+        parameter: None,
+        material: None,
+        size: None,
+        finding: Some(f),
+    });
 }
 
 /// One [`ASSET_TOO_LARGE`] problem: entity `id`'s `kind` file `path`, named by `material`
@@ -484,6 +585,7 @@ fn too_large(
         parameter: None,
         material,
         size: Some(ProblemSize { bytes, cap }),
+        finding: None,
     }
 }
 

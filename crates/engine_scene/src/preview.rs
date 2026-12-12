@@ -110,7 +110,8 @@ pub struct ValidationProblem {
     pub diagnostic: Option<ProblemDiagnostic>,
     /// For [`ASSET_MISSING`], the kind of file the entity names: `material`, `audio` or
     /// `image`; `material` for [`MATERIAL_INVALID`]; `shader` or `texture` for
-    /// [`MATERIAL_FILE_MISSING`]; any of these for [`ASSET_TOO_LARGE`].
+    /// [`MATERIAL_FILE_MISSING`]; any of these for [`ASSET_TOO_LARGE`]; `structure` for
+    /// [`STRUCTURE_UNUSABLE`].
     pub asset_kind: Option<&'static str>,
     /// For [`SCRIPT_PARAM_UNKNOWN`] and [`SCRIPT_PARAM_INVALID`], the parameter override.
     pub parameter: Option<ProblemParameter>,
@@ -119,6 +120,24 @@ pub struct ValidationProblem {
     pub material: Option<String>,
     /// For [`ASSET_TOO_LARGE`], the file's size and export's limit for it.
     pub size: Option<ProblemSize>,
+    /// For [`STRUCTURE_UNUSABLE`], destruction's finding about the structure file.
+    pub finding: Option<ProblemFinding>,
+}
+
+/// A structured finding from the check a problem reports, as that check words it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemFinding {
+    /// The check's stable code, such as `destruction.structure_missing`.
+    pub code: String,
+    /// Where: a component field (`scene/entities/4/components/...`) or a value in the file
+    /// (`<file>#bonds[3].area_m2`).
+    pub path: String,
+    /// What the check expected there.
+    pub expected: String,
+    /// What it found.
+    pub got: String,
+    /// How to fix it.
+    pub hint: String,
 }
 
 /// A file's size and the most export reads for it, carried by a validation problem.
@@ -197,6 +216,13 @@ pub const MATERIAL_FILE_MISSING: &str = "scene.material_file_missing";
 /// file, `asset_kind` its kind, `size` its size and export's limit, and `material` the
 /// material that names it, when one does.
 pub const ASSET_TOO_LARGE: &str = "scene.asset_too_large";
+
+/// Problem code: an entity's `engine.destructible` names a cooked structure file, and no
+/// recipe, that its check refuses (missing, misnamed, too large, unreadable, invalid, or a
+/// structure that does not stand), so the destructible does not stand in Play and export
+/// refuses the scene. `asset_ref` is the file, `asset_kind` `structure`, and `finding` the
+/// check's first error, as export reports it.
+pub const STRUCTURE_UNUSABLE: &str = "scene.structure_unusable";
 
 /// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
 /// declare, so Play and export refuse the scene. `asset_ref` is the script, `parameter` the
@@ -310,6 +336,7 @@ pub fn script_problems(
             parameter: None,
             material: None,
             size: None,
+            finding: None,
         });
     }
 }
@@ -350,6 +377,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     parameter: None,
                     material: None,
                     size: None,
+                    finding: None,
                     severity: ProblemSeverity::Error,
                     message: format!("Entity {} references missing prefab `{pid}`", id.0),
                     entity: Some(id),
@@ -376,6 +404,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                         parameter: None,
                                         material: None,
                                         size: None,
+                                        finding: None,
                                         severity: ProblemSeverity::Error,
                                         message: err.to_string(),
                                         entity: Some(id),
@@ -393,6 +422,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                 parameter: None,
                                 material: None,
                                 size: None,
+                                finding: None,
                                 severity: ProblemSeverity::Error,
                                 message: format!(
                                     "Entity {} uses unregistered component `{comp_id}`",
@@ -411,6 +441,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     parameter: None,
                     material: None,
                     size: None,
+                    finding: None,
                     severity: ProblemSeverity::Error,
                     message: err.to_string(),
                     entity: Some(id),

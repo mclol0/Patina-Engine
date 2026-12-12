@@ -195,6 +195,7 @@ pub fn param_validation<'a>(
                 }),
                 material: None,
                 size: None,
+                finding: None,
             });
         }
     }
