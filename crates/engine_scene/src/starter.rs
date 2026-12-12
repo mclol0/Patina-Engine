@@ -778,6 +778,7 @@ impl SceneValidator for StarterSceneValidator {
         if uses_sample_pack && total_tiles == 0 {
             out.push(ValidationProblem {
                 code: None,
+                diagnostic: None,
                 severity: ProblemSeverity::Warning,
                 message: "No terrain tiles painted yet — select Brush (B) and paint on Ground."
                     .to_owned(),
@@ -842,6 +843,7 @@ impl SceneValidator for StarterSceneValidator {
                 if x.abs() > max_bound || y.abs() > max_bound {
                     out.push(ValidationProblem {
 code: None,
+diagnostic: None,
                         severity: ProblemSeverity::Warning,
                         message: format!(
                             "{entity_label} (#{}) is at ({x:.0}, {y:.0}), outside map bounds (±{max_bound:.0} px).",
@@ -866,6 +868,7 @@ code: None,
                 if mode != "idle" && speed <= 0.0001 {
                     out.push(ValidationProblem {
 code: None,
+diagnostic: None,
                         severity: ProblemSeverity::Warning,
                         message: format!(
                             "NPC '{npc_name}' (#{}) has Patrol Pattern '{mode}' but Walk Speed is 0.0.",
@@ -881,6 +884,7 @@ code: None,
         if uses_sample_pack && !has_player_spawn {
             out.push(ValidationProblem {
 code: None,
+diagnostic: None,
                 severity: ProblemSeverity::Warning,
                 message: "No 'Player Spawn' placed in scene — Play mode will spawn a temporary actor at (0, 0).".to_owned(),
                 entity: None,

@@ -1,6 +1,7 @@
 //! Play-In-Editor (`PreviewSession`) isolated world fork (`S4`) and scene `Validator` API (`S9`).
 
 use engine_core::{App, AppConfig, JobCancelToken, World};
+use std::collections::{BTreeMap, BTreeSet};
 use web_time::Instant;
 
 use crate::document::{InstantiatedScene, PrefabRegistry, SceneDocument, SceneEntityId};
@@ -105,22 +106,56 @@ pub struct ValidationProblem {
     /// Stable code for a problem an agent or tool may act on, such as [`SCRIPT_MISSING`];
     /// `None` for problems identified by their message only.
     pub code: Option<&'static str>,
+    /// For [`SCRIPT_UNCOMPILABLE`], the compiler's diagnostic.
+    pub diagnostic: Option<ProblemDiagnostic>,
+}
+
+/// A compiler diagnostic carried by a validation problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemDiagnostic {
+    /// The compiler's stable code, such as `PS0001`; `None` when the script could not be read
+    /// as text, or compiled without a diagnostic but produced no behavior.
+    pub code: Option<String>,
+    /// The compiler's headline, or why the script could not be read.
+    pub title: String,
+    /// 1-based line, when the compiler gives a location.
+    pub line: Option<u32>,
+    /// 1-based column, when the compiler gives a location.
+    pub column: Option<u32>,
+}
+
+/// Problem code: an entity's `patina.behavior` names a script that is present but does not
+/// compile (or cannot be read as text), so Play and export refuse the scene. `asset_ref` is the
+/// script's path and `diagnostic` the compiler's first error.
+pub const SCRIPT_UNCOMPILABLE: &str = "scene.script_uncompilable";
+
+/// What a host knows about one behavior script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptCheck {
+    /// The project does not have it.
+    Missing,
+    /// It compiles.
+    Compiles,
+    /// It is present but does not compile, with the first error.
+    Fails(ProblemDiagnostic),
 }
 
 /// Problem code: an entity's `patina.behavior` names a script the project does not have, so
 /// Play and export refuse the scene. `asset_ref` is the script's path.
 pub const SCRIPT_MISSING: &str = "scene.script_missing";
 
-/// One [`SCRIPT_MISSING`] error for each entity whose behavior script, resolved through its
-/// prefab as Play resolves it, `has_script` does not know. An entity's host decides what a known
-/// script is (Studio: its open scripts or a project file; MCP: a project file). A path outside
-/// the project is left to the component's own validation, which already reports it. Reports
-/// only; nothing is refused or changed.
-pub fn missing_script_problems(
+/// One problem for each entity whose behavior script, resolved through its prefab as Play
+/// resolves it, `check` reports missing ([`SCRIPT_MISSING`]) or failing to compile
+/// ([`SCRIPT_UNCOMPILABLE`]). `check` is asked once, for every script the scene uses; the host
+/// decides (Studio: the copy it holds, as its Play does, else the project file; MCP: the project
+/// file, compiled as export compiles it). A path outside the project is left to the
+/// component's own validation, which already reports it. Reports only; nothing is refused or
+/// changed.
+pub fn script_problems(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
-    has_script: &dyn Fn(&str) -> bool,
+    check: &mut dyn FnMut(&BTreeSet<String>) -> BTreeMap<String, ScriptCheck>,
     out: &mut Vec<ValidationProblem>,
 ) {
     const BEHAVIOR: &str = "patina.behavior";
@@ -129,6 +164,7 @@ pub fn missing_script_problems(
             .get("asset")
             .and_then(|a| a.as_str().map(str::to_owned))
     });
+    let mut attached = Vec::new();
     for (&id, rec) in &doc.entities {
         let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
             continue; // Reported by the built-in validator.
@@ -148,26 +184,64 @@ pub fn missing_script_problems(
         if !asset.is_empty() && crate::project_path::validate_rel(&asset).is_err() {
             continue; // Outside the project: the component's validation reports it.
         }
-        if !asset.is_empty() && has_script(&asset) {
-            continue;
-        }
-        let message = if asset.is_empty() {
-            format!(
-                "Entity #{} has a behavior with no script, so Play and export refuse this map. Choose a `.pscript` for it in the Inspector.",
-                id.0
-            )
+        attached.push((id, asset));
+    }
+    let used: BTreeSet<String> = attached
+        .iter()
+        .filter(|(_, asset)| !asset.is_empty())
+        .map(|(_, asset)| asset.clone())
+        .collect();
+    let known = if used.is_empty() {
+        BTreeMap::new()
+    } else {
+        check(&used)
+    };
+    for (id, asset) in attached {
+        let state = if asset.is_empty() {
+            &ScriptCheck::Missing
         } else {
-            format!(
-                "Entity #{}'s script `{asset}` is missing, so Play and export refuse this map. Restore or create it, or choose another script in the Inspector.",
-                id.0
-            )
+            known.get(&asset).unwrap_or(&ScriptCheck::Missing)
+        };
+        let (code, message, diagnostic) = match state {
+            ScriptCheck::Compiles => continue,
+            ScriptCheck::Missing if asset.is_empty() => (
+                SCRIPT_MISSING,
+                format!(
+                    "Entity #{} has a behavior with no script, so Play and export refuse this map. Choose a `.pscript` for it in the Inspector.",
+                    id.0
+                ),
+                None,
+            ),
+            ScriptCheck::Missing => (
+                SCRIPT_MISSING,
+                format!(
+                    "Entity #{}'s script `{asset}` is missing, so Play and export refuse this map. Restore or create it, or choose another script in the Inspector.",
+                    id.0
+                ),
+                None,
+            ),
+            ScriptCheck::Fails(d) => {
+                let what = match (&d.code, d.line) {
+                    (Some(code), Some(line)) => format!("line {line}: {code} {}", d.title),
+                    _ => d.title.clone(),
+                };
+                (
+                    SCRIPT_UNCOMPILABLE,
+                    format!(
+                        "Entity #{}'s script `{asset}` does not compile ({what}), so Play and export refuse this map. Fix it in the Script Workspace.",
+                        id.0
+                    ),
+                    Some(d.clone()),
+                )
+            }
         };
         out.push(ValidationProblem {
             severity: ProblemSeverity::Error,
             message,
             entity: Some(id),
             asset_ref: Some(asset),
-            code: Some(SCRIPT_MISSING),
+            code: Some(code),
+            diagnostic,
         });
     }
 }
@@ -203,6 +277,7 @@ impl SceneValidator for BuiltInSceneValidator {
             {
                 out.push(ValidationProblem {
                     code: None,
+                    diagnostic: None,
                     severity: ProblemSeverity::Error,
                     message: format!("Entity {} references missing prefab `{pid}`", id.0),
                     entity: Some(id),
@@ -219,6 +294,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                 if let Err(err) = desc.validate_object(val) {
                                     out.push(ValidationProblem {
                                         code: None,
+                                        diagnostic: None,
                                         severity: ProblemSeverity::Error,
                                         message: err.to_string(),
                                         entity: Some(id),
@@ -228,6 +304,7 @@ impl SceneValidator for BuiltInSceneValidator {
                             }
                             None => out.push(ValidationProblem {
                                 code: None,
+                                diagnostic: None,
                                 severity: ProblemSeverity::Error,
                                 message: format!(
                                     "Entity {} uses unregistered component `{comp_id}`",
@@ -241,6 +318,7 @@ impl SceneValidator for BuiltInSceneValidator {
                 }
                 Err(err) => out.push(ValidationProblem {
                     code: None,
+                    diagnostic: None,
                     severity: ProblemSeverity::Error,
                     message: err.to_string(),
                     entity: Some(id),

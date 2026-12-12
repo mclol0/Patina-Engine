@@ -6,11 +6,14 @@
 //! clip that no longer exists) used to show only as a blank entity. The check is the same one
 //! MCP placement uses ([`crate::project::binding_sources`]), and its result is kept
 //! until one of the files it read changes, so validating again is cheap.
-use engine_scene::preview::{ProblemSeverity, SceneValidator, ValidationProblem, validate_scene};
+use engine_scene::preview::{
+    ProblemDiagnostic, ProblemSeverity, SceneValidator, ScriptCheck, ValidationProblem,
+    validate_scene,
+};
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -156,38 +159,76 @@ impl ImportChecks {
 /// [`engine_scene::starter::StarterSceneValidator`]), then, when the scene belongs to a project
 /// at `root`, [`asset_problems`]. MCP's `scene_validate` calls this too.
 ///
-/// A behavior's script is known when the host holds it (`held_script`: Studio's open scripts,
-/// none in MCP) or it is a regular file in the project at `root`; any other is reported missing
-/// ([`engine_scene::preview::SCRIPT_MISSING`]).
+/// Behavior scripts ([`engine_scene::preview::script_problems`]): a script the host holds is
+/// judged by `held_script` (Studio: its copy, as its Play judges it; none in MCP). Any other is
+/// missing unless it is a regular file in the project at `root`, which is read and compiled as
+/// export reads and compiles it ([`crate::project::export::read_script`],
+/// [`engine_script::scene_play::failing_scripts`]).
 pub fn scene_problems(
     root: Option<&Path>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
     validators: &[&dyn SceneValidator],
-    held_script: &dyn Fn(&str) -> bool,
+    held_script: &dyn Fn(&str) -> Option<ScriptCheck>,
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     let mut problems = validate_scene(doc, registry, prefabs, validators);
     let root = root.filter(|r| r.exists());
-    let has_script = |rel: &str| {
-        held_script(rel)
-            || root.is_some_and(|root| {
-                engine_scene::project_path::confined_join(root, rel)
-                    .is_ok_and(|full| full.is_file())
-            })
-    };
-    engine_scene::preview::missing_script_problems(
-        doc,
-        registry,
-        prefabs,
-        &has_script,
-        &mut problems,
-    );
+    let mut check = |used: &BTreeSet<String>| project_scripts(root, used, held_script);
+    engine_scene::preview::script_problems(doc, registry, prefabs, &mut check, &mut problems);
     if let Some(root) = root {
         asset_problems(root, doc, registry, prefabs, checks, &mut problems);
     }
     problems
+}
+
+/// What validation knows about each script in `used`: held ones as the host judges them, the
+/// rest from the project at `root`, compiled together as an export compiles them.
+fn project_scripts(
+    root: Option<&Path>,
+    used: &BTreeSet<String>,
+    held_script: &dyn Fn(&str) -> Option<ScriptCheck>,
+) -> BTreeMap<String, ScriptCheck> {
+    let mut known = BTreeMap::new();
+    let mut sources = BTreeMap::new();
+    for rel in used {
+        if let Some(state) = held_script(rel) {
+            known.insert(rel.clone(), state);
+            continue;
+        }
+        let Some(root) = root.filter(|root| {
+            engine_scene::project_path::confined_join(root, rel).is_ok_and(|full| full.is_file())
+        }) else {
+            known.insert(rel.clone(), ScriptCheck::Missing);
+            continue;
+        };
+        match crate::project::export::read_script(root, rel) {
+            Ok(source) => {
+                sources.insert(rel.clone(), source);
+            }
+            Err(why) => {
+                known.insert(
+                    rel.clone(),
+                    ScriptCheck::Fails(ProblemDiagnostic {
+                        code: None,
+                        title: why,
+                        line: None,
+                        column: None,
+                    }),
+                );
+            }
+        }
+    }
+    let failing = engine_script::scene_play::failing_scripts(&sources);
+    for rel in sources.into_keys() {
+        let state = match failing.get(&rel) {
+            Some(error) => ScriptCheck::Fails(engine_script::scene_play::problem_diagnostic(error)),
+            None => ScriptCheck::Compiles,
+        };
+        known.insert(rel, state);
+    }
+    known
 }
 
 /// Asset problems in `doc`, whose project is `root`: imported sprites and tilemaps that cannot
@@ -221,6 +262,7 @@ pub fn asset_problems(
         if let Some((source, Some(error))) = reference {
             out.push(ValidationProblem {
                 code: None,
+                diagnostic: None,
                 severity: ProblemSeverity::Warning,
                 message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
                 entity: Some(id),
@@ -244,6 +286,7 @@ pub fn asset_problems(
             {
                 out.push(ValidationProblem {
                     code: None,
+                    diagnostic: None,
                     severity: ProblemSeverity::Warning,
                     message: format!(
                         "{ident} (#{}) references missing {what} `{stem}.png` under `{}`.",

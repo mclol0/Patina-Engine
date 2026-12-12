@@ -93,39 +93,131 @@ pub fn attachments(
 }
 
 /// Compile `sources` (path → `.pscript` text) as one package. Fails with the first error as
-/// `path line N: CODE title`.
+/// `path line N: CODE title`. The same check as [`check_scripts`], which says it in parts.
 pub fn compile_scripts(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, CompiledBehavior>, String> {
+    check_scripts(sources).map_err(|e| e.to_string())
+}
+
+/// Why [`check_scripts`] refused a set of scripts: the first error, and where it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptsError {
+    /// The script the error is in; `None` for an error found while linking the package.
+    pub path: Option<String>,
+    /// The compiler's diagnostic, with its code and location; `None` when a script compiled
+    /// without one but produced no behavior.
+    pub diagnostic: Option<Box<crate::ScriptDiagnostic>>,
+    /// For a linking error, the scripts that extend another and so were linked, in path order.
+    pub linked: Vec<String>,
+}
+
+impl std::fmt::Display for ScriptsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let place = self.path.as_deref().unwrap_or("script package");
+        match &self.diagnostic {
+            Some(e) => write!(f, "{place} line {}: {} {}", e.span.line, e.code, e.title),
+            None => write!(f, "{place} did not compile"),
+        }
+    }
+}
+
+/// Compile `sources` (path → `.pscript` text) as one package, as Play in an exported game and
+/// [`compile_scripts`] do. Each self-contained file is compiled alone first, so an error names
+/// its file; then the package links `extends` hierarchies.
+pub fn check_scripts(
+    sources: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, CompiledBehavior>, ScriptsError> {
     let registry = script_registry();
     let first_error = |diagnostics: &[crate::ScriptDiagnostic]| {
         diagnostics
             .iter()
             .find(|d| d.severity == DiagnosticSeverity::Error)
-            .map(|e| format!("line {}: {} {}", e.span.line, e.code, e.title))
+            .cloned()
     };
-    // Each self-contained file alone first, so an error names its file; then the package
-    // links `extends` hierarchies.
+    let mut linked = Vec::new();
     for (path, source) in sources {
         let single = compile_pscript(path, source, &registry);
         let extends = single
             .ast
             .as_ref()
             .is_some_and(|ast| ast.object.extends.is_some());
-        if !extends && let Some(error) = first_error(&single.diagnostics) {
-            return Err(format!("{path} {error}"));
+        if extends {
+            linked.push(path.clone());
+        } else if let Some(error) = first_error(&single.diagnostics) {
+            return Err(ScriptsError {
+                path: Some(path.clone()),
+                diagnostic: Some(Box::new(error)),
+                linked: Vec::new(),
+            });
         }
     }
     let package = compile_package(sources, &registry);
     if let Some(error) = first_error(&package.diagnostics) {
-        return Err(format!("script package {error}"));
+        return Err(ScriptsError {
+            path: None,
+            diagnostic: Some(Box::new(error)),
+            linked,
+        });
     }
     for path in sources.keys() {
         if !package.artifacts.contains_key(path) {
-            return Err(format!("{path} did not compile"));
+            return Err(ScriptsError {
+                path: Some(path.clone()),
+                diagnostic: None,
+                linked: Vec::new(),
+            });
         }
     }
     Ok(package.artifacts)
+}
+
+/// Every script in `sources` that [`check_scripts`] refuses, each with its first error. The
+/// scripts are checked together as an export checks them; after each refusal the refused
+/// script is set aside and the rest checked again, so one broken script does not hide another.
+/// A linking error is charged to the scripts that were linked (`extends`).
+pub fn failing_scripts(sources: &BTreeMap<String, String>) -> BTreeMap<String, ScriptsError> {
+    let mut left = sources.clone();
+    let mut failing = BTreeMap::new();
+    while !left.is_empty() {
+        let Err(error) = check_scripts(&left) else {
+            break;
+        };
+        let blamed = match &error.path {
+            Some(path) => vec![path.clone()],
+            None if !error.linked.is_empty() => error.linked.clone(),
+            None => left.keys().cloned().collect(),
+        };
+        for path in blamed {
+            left.remove(&path);
+            failing.insert(path, error.clone());
+        }
+    }
+    failing
+}
+
+/// `error` as a validation problem's diagnostic: its compiler code and location when it has
+/// them.
+pub fn problem_diagnostic(error: &ScriptsError) -> engine_scene::preview::ProblemDiagnostic {
+    match &error.diagnostic {
+        Some(d) => diagnostic_problem(d),
+        None => engine_scene::preview::ProblemDiagnostic {
+            code: None,
+            title: "did not compile".to_owned(),
+            line: None,
+            column: None,
+        },
+    }
+}
+
+/// Compiler diagnostic `d` as a validation problem's diagnostic.
+pub fn diagnostic_problem(d: &crate::ScriptDiagnostic) -> engine_scene::preview::ProblemDiagnostic {
+    engine_scene::preview::ProblemDiagnostic {
+        code: Some(d.code.clone()),
+        title: d.title.clone(),
+        line: Some(d.span.line),
+        column: Some(d.span.col),
+    }
 }
 
 /// A scene's running scripts.
@@ -222,6 +314,70 @@ mod tests {
 
     const GUIDE: &str =
         include_str!("../../../tools/distribution/templates/Meadowbrook/behaviors/guide.pscript");
+
+    const BROKEN: &str = "object Broken\n  on oops(\nend\n";
+
+    /// Export's refusal reads as before, and validation sees the same error in parts.
+    #[test]
+    fn check_scripts_says_in_parts_what_compile_scripts_says() {
+        let sources = BTreeMap::from([
+            ("behaviors/a.pscript".to_owned(), GUIDE.to_owned()),
+            ("behaviors/b.pscript".to_owned(), BROKEN.to_owned()),
+        ]);
+        let said = compile_scripts(&sources).unwrap_err();
+        assert_eq!(
+            said,
+            "behaviors/b.pscript line 4: PS0001 Unclosed `object Broken`"
+        );
+        let error = check_scripts(&sources).unwrap_err();
+        assert_eq!(error.to_string(), said);
+        assert_eq!(error.path.as_deref(), Some("behaviors/b.pscript"));
+        let d = problem_diagnostic(&error);
+        assert_eq!(
+            (d.code.as_deref(), d.line, d.column),
+            (Some("PS0001"), Some(4), Some(1))
+        );
+        assert!(
+            check_scripts(&BTreeMap::from([(
+                "g.pscript".to_owned(),
+                GUIDE.to_owned()
+            )]))
+            .is_ok()
+        );
+    }
+
+    /// Every refused script is found, each with its own first error; a linking error is
+    /// charged to the script that extends.
+    #[test]
+    fn failing_scripts_finds_every_refused_script() {
+        let sources = BTreeMap::from([
+            ("a.pscript".to_owned(), BROKEN.to_owned()),
+            ("b.pscript".to_owned(), GUIDE.to_owned()),
+            (
+                "c.pscript".to_owned(),
+                "object C\n  on interact(\nend\n".to_owned(),
+            ),
+            (
+                "d.pscript".to_owned(),
+                "object Child extends Nowhere\nend\n".to_owned(),
+            ),
+        ]);
+        let failing = failing_scripts(&sources);
+        assert_eq!(
+            failing.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["a.pscript", "c.pscript", "d.pscript"]
+        );
+        assert_eq!(failing["a.pscript"].path.as_deref(), Some("a.pscript"));
+        assert_eq!(failing["c.pscript"].path.as_deref(), Some("c.pscript"));
+        assert_eq!(failing["d.pscript"].linked, ["d.pscript"]);
+        assert!(
+            failing_scripts(&BTreeMap::from([(
+                "b.pscript".to_owned(),
+                GUIDE.to_owned()
+            )]))
+            .is_empty()
+        );
+    }
 
     #[test]
     fn the_guide_greets_once_then_gives_a_hint_on_the_next_interaction() {

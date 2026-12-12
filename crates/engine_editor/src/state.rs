@@ -1247,18 +1247,36 @@ impl StudioState {
     /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
-        // A behavior's script is known when Studio holds it, as Play checks.
+        // A script Studio holds is judged as its Play judges it: by the copy's first error.
         let documents = &self.scripts.documents;
-        let held = |rel: &str| documents.contains_key(rel);
+        let held = |rel: &str| {
+            documents.get(rel).map(|doc| match doc.first_error() {
+                Some(error) => engine_scene::preview::ScriptCheck::Fails(
+                    engine_script::scene_play::diagnostic_problem(error),
+                ),
+                None => engine_scene::preview::ScriptCheck::Compiles,
+            })
+        };
         #[cfg(target_family = "wasm")]
         {
             let mut problems =
                 engine_scene::validate_scene(&self.doc, &self.registry, &self.prefabs, &refs);
-            engine_scene::preview::missing_script_problems(
+            // The browser has no project files: a script Studio does not hold is missing.
+            let mut check = |used: &std::collections::BTreeSet<String>| {
+                used.iter()
+                    .map(|rel| {
+                        (
+                            rel.clone(),
+                            held(rel).unwrap_or(engine_scene::preview::ScriptCheck::Missing),
+                        )
+                    })
+                    .collect()
+            };
+            engine_scene::preview::script_problems(
                 &self.doc,
                 &self.registry,
                 &self.prefabs,
-                &held,
+                &mut check,
                 &mut problems,
             );
             self.problems = problems;

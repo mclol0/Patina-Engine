@@ -657,11 +657,9 @@ fn prepare(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
                 if !scripts.contains_key(asset) {
-                    let max = usize::try_from(engine_script::scene_play::MAX_SCRIPT_BYTES)
-                        .map_err(|_| "script size cap exceeds platform address space".to_owned())?;
-                    let bytes = files::read(&root, asset, max)
+                    let source = read_script_bytes(&root, asset)
                         .map_err(|e| format!("Scene entity {} script {asset}: {e}", record.id.0))?;
-                    let source = String::from_utf8(bytes)
+                    let source = String::from_utf8(source)
                         .map_err(|_| format!("{asset} is not UTF-8 text"))?;
                     scripts.insert(asset.to_owned(), source);
                 }
@@ -904,6 +902,21 @@ fn file_len(path: &Path) -> Result<u64, String> {
     fs::metadata(path)
         .map(|m| m.len())
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A behavior script's bytes as export reads them: inside the project, at most
+/// [`engine_script::scene_play::MAX_SCRIPT_BYTES`].
+fn read_script_bytes(root: &Path, asset: &str) -> Result<Vec<u8>, String> {
+    let max = usize::try_from(engine_script::scene_play::MAX_SCRIPT_BYTES)
+        .map_err(|_| "script size cap exceeds platform address space".to_owned())?;
+    files::read(root, asset, max)
+}
+
+/// A behavior script's source as export reads it, or why it cannot be: unreadable, over the
+/// size cap, or not UTF-8 text. Validation reads scripts with this, so it agrees with export.
+pub fn read_script(root: &Path, asset: &str) -> Result<String, String> {
+    let bytes = read_script_bytes(root, asset)?;
+    String::from_utf8(bytes).map_err(|_| format!("{asset} is not UTF-8 text"))
 }
 
 /// Check that `doc` exports for `target` and report what the export would hold, without
