@@ -847,6 +847,19 @@ fn prepare(
     if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_SCENE_JSON_BYTES {
         return Err("exported scene exceeds the player's 8 MiB scene limit".into());
     }
+    // The game loads each entity as Studio's Play does, through the registry's judgement of
+    // each resolved component (`SceneDocument::instantiate`), so a component Play refuses is
+    // refused here in the registry's words rather than shipped to a game that cannot load.
+    // Last, so every refusal export makes of its own comes first, as before.
+    for record in flattened.entities.values() {
+        for (name, value) in &record.components {
+            if let Some(descriptor) = registry.get(name) {
+                descriptor
+                    .validate_object(value)
+                    .map_err(|e| format!("Scene entity {} component {name}: {e}", record.id.0))?;
+            }
+        }
+    }
     Ok(Prepared {
         scripts: scripts.into_keys().collect(),
         source_paths,
