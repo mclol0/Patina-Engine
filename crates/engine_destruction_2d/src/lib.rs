@@ -521,7 +521,9 @@ impl SideView2d {
                 .sum();
             let centre = self.to_metres(state.position);
             let away = [centre[0] - at_m[0], centre[1] - at_m[1]];
-            let distance = away[0].hypot(away[1]);
+            // Products and a square root only (IEEE, correctly rounded): no libm `hypot`,
+            // whose last bit may differ between platforms.
+            let distance = (away[0] * away[0] + away[1] * away[1]).sqrt();
             let speed = push.speed_mps(amount_j, distance, mass);
             if speed <= 0.0 {
                 continue;
@@ -533,7 +535,7 @@ impl SideView2d {
                 [0.0, 0.0]
             };
             let dir = [outward[0], outward[1] + f64::from(push.lift)];
-            let len = dir[0].hypot(dir[1]);
+            let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
             let dir = if len > 1e-9 {
                 [dir[0] / len, dir[1] / len]
             } else {
