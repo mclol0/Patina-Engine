@@ -426,7 +426,30 @@ Studio's **File → Export game…** and MCP's `scene_export` call the same `pre
 - **Cost:**
   - The export's dry run counts the destruction player and any carried structure in `estimated_bytes`.
   - **Ruling (Peter, hub #2625):** no plan field for "destruction on" or a destructible count, and nothing in `warnings`. This keeps the tools/list budget, about 111 bytes; revisit only if budget is honestly freed.
-  - Measured on Homebase, `xtask web-build` default profile: the destruction player's Wasm is 18,756,899 bytes raw, 2,749.5 KB Brotli. The plain player is 14,982,160 bytes, 2,147.9 KB Brotli.
+  - **Profiles (hub #2627):**
+    - `xtask web-build` with no flag builds Cargo's `dev` profile: opt-level 1, dependencies at 2 (`build_web_example_target` in `tools/xtask/src/main.rs`).
+    - `--release` builds `wasm-release`, which inherits `release` with opt-level `"s"`, full LTO, one codegen unit and no strip. It then runs `wasm-opt -Oz` only if `wasm-opt` is on `PATH`.
+    - `release.yml` ships the web players from `web-build --release` and the desktop players from `cargo build --release`: opt-level 3, thin LTO, symbols stripped.
+    - No workflow installs Binaryen, and Homebase has no `wasm-opt`. So the release figures below are without `wasm-opt`. Whether GitHub's runner image has `wasm-opt` is not checked; if it does, the shipped players are smaller than these.
+  - **Sizes:**
+    - Measured on Homebase (AMD Ryzen 7 9700X, x86_64 Linux, rustc 1.98.1, `e8f07b4`), with `CARGO_INCREMENTAL=0` and no other overrides.
+    - Commands:
+      - `cargo run --offline --release -p xtask -- web-build --example <player> --release`;
+      - `cargo run --offline -p xtask -- web-build --example <player>`;
+      - `cargo build --offline --release -p engine --example <player> --features "<the player's features>"`.
+    - Brotli is xtask's own (quality 11, window 22), as before. KB is 1,024 bytes.
+
+    | Build | Plain Wasm | Plain Brotli | Destruction Wasm | Destruction Brotli | Destruction adds | JS (plain / destruction) |
+    |---|---|---|---|---|---|---|
+    | `web-build` (`dev`) | 14,986,945 B | 2,148.8 KB | 18,811,178 B | 2,750.7 KB | 3,824,233 B raw, 601.9 KB Brotli | 157,092 / 157,098 B |
+    | `web-build --release` (`wasm-release`, no `wasm-opt`) | 7,854,381 B | 1,580.3 KB | 9,767,275 B | 2,001.0 KB | 1,912,894 B raw, 420.7 KB Brotli | 156,981 / 157,005 B |
+    | `cargo build --release`, desktop player | 15,246,632 B | | 17,797,120 B | | 2,550,488 B | |
+
+    - The `dev` figures given before (14,982,160 and 18,756,899 bytes; 2,147.9 and 2,749.5 KB Brotli) were built with `CARGO_PROFILE_DEV_DEBUG=0`. The off-gate comparison below uses that same setting.
+  - **The release players are real (hub #2627):**
+    - **Off gate:** the release plain Wasm and the release desktop plain player contain no `engine_destruction` string; the destruction builds contain 30 and 4. `tools/check_destruction_off.sh` passes.
+    - **Native:** the release desktop destruction player, carried byte for byte by the `export_verify` `wall` and `cooked` Linux exports, breaks to the same digests as the `dev` build and MCP: `0xf3a52dd6e81add87` and `0x9acde81a0317bdc3` at tick 600. It is repeatable, and settled at 1,200 ticks.
+    - **Browser:** the release web players, carried byte for byte by the Web exports, pass `wall.mjs`, `cooked.mjs` and, for the plain player, `painted.mjs`. They pass on WebGPU and WebGL2 with the same pixel counts as the `dev` build.
 - **Off gate:** the plain player is unchanged.
   - Rebuilt from `01813dc` and with these changes, its Wasm is the same 14,982,160 bytes. Its JS is byte-identical.
   - The 20 bytes that differ are panic-location line numbers in `authored_scene.rs`, which moved down.
@@ -468,7 +491,7 @@ Studio's **File → Export game…** and MCP's `scene_export` call the same `pre
   - **Not carried:** game saves of destruction state.
   - **Not tested:**
     - macOS and Windows exports (Linux only here);
-    - a release-profile size;
+    - the size after `wasm-opt -Oz` (no `wasm-opt` here or in the workflows);
     - the release job's bundle verify, which has not run on a tag yet;
     - CI results, which cannot be read from Homebase (no `gh`).
 

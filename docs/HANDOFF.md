@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-61.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625).
+- **Current: destruction Phase 1 (hub #2587), items 42-62.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -696,7 +696,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - breaking inside a browser (no in-game hit verb);
       - cooked structure files and destruction saves in exports;
       - macOS/Windows exports;
-      - a release-profile size;
+      - a release-profile size: measured in item 62;
       - the release job's bundle verify on a real tag;
       - a plan field for the destruction cost: ruled out by Peter in #2625 (item 61).
 
@@ -723,9 +723,35 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - breaking in a browser (no hit verb);
       - destruction saves in exports;
       - macOS/Windows;
-      - release size;
+      - release size: measured in item 62;
       - the release-tag bundle verify;
       - CI results, which cannot be read from Homebase.
+
+62. **Destruction: release-profile sizes of both players (hub #2627).**
+    - **Profiles:**
+      - `xtask web-build` with no flag is Cargo's `dev` profile (opt-level 1, dependencies at 2).
+      - `--release` is `wasm-release` (opt-level `"s"`, full LTO, one codegen unit), plus `wasm-opt -Oz` only when it is on `PATH`.
+      - `release.yml` ships `web-build --release` and `cargo build --release`.
+      - No workflow installs Binaryen and Homebase has none, so the figures are without `wasm-opt`.
+    - **Measured** on Homebase (Ryzen 7 9700X, rustc 1.98.1, `e8f07b4`):
+      - release Wasm: plain 7,854,381 B (1,580.3 KB Brotli), destruction 9,767,275 B (2,001.0 KB Brotli); destruction adds 420.7 KB Brotli;
+      - `dev` Wasm: plain 14,986,945 B (2,148.8 KB), destruction 18,811,178 B (2,750.7 KB);
+      - JS is about 157 KB for each;
+      - release desktop players: 15,246,632 and 17,797,120 B.
+
+      The earlier `dev` figures used `CARGO_PROFILE_DEV_DEBUG=0`. `docs/destruction.md` has the full table and commands.
+    - **Proof that the release players work:**
+      - The release plain builds contain no `engine_destruction` string, and the off script passes.
+      - The release desktop destruction player, carried in the `wall` and `cooked` exports, breaks to the pinned digests, repeatably.
+      - The release web players draw `wall`, `cooked` and the plain `painted` on WebGPU and WebGL2 with the `dev` pixel counts.
+    - **Nothing changed in code**, xtask or profiles.
+    - **Unproven:**
+      - the size after `wasm-opt -Oz`, and whether CI's runner has it;
+      - breaking in a browser (no hit verb);
+      - destruction saves in exports;
+      - macOS/Windows;
+      - the release-tag bundle verify;
+      - CI results.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
