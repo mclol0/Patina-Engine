@@ -29,7 +29,8 @@ use engine_gpu_3d::{
     Heightfield3d, IndirectBatch3d, InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
     MaterialTexturesHandle3d, MeshCollider3d, MeshData3d, MeshHandle3d, MeshInstance3d,
     MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d, ParticleEmitter3dConfig,
-    ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d,
+    ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d, PostFx3dSettings,
+    PrefilteredEnvMap3d, Renderer3d,
     Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
     SkinPalette3d, SpotLight3d, TerrainChunkConfig3d, TonemapMode, TrailPoint3d, TwoBoneIk3d,
     Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
@@ -237,6 +238,7 @@ fn build_showcase_scene(
         ground_ambient: [0.12, 0.13, 0.17],
         exposure: 1.05,
         tonemap_mode: TonemapMode::AcesFitted,
+        post_fx: PostFx3dSettings::default(),
         bloom_threshold: 0.95,
         bloom_intensity: 0.42,
         ssao_radius: 0.90,
@@ -3231,6 +3233,261 @@ fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
     eprintln!(
         "[gpu_3d_proof] csm4_ok: backend={:?} C0={c0_emerald} C1={c1_azure} C2={c2_gold} C3={c3_crimson}",
         gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn gpu_compute_ibl_prefilter_and_post_fx_grading_work_across_tiers() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 240u32;
+    let h = 160u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let sphere = renderer
+        .upload_mesh(&mut gpu, "ibl_sphere", &generate_uv_sphere(1.0, 24, 16))
+        .unwrap();
+    let box_mesh = renderer
+        .upload_mesh(&mut gpu, "ca_bar", &generate_box([0.9, 2.4, 0.25]))
+        .unwrap();
+
+    // 1. Custom crimson-sun octahedral base mip 0 -> GPU @compute prefilter (Tier1+) or CPU (Tier0).
+    let base_mip0 = PrefilteredEnvMap3d::render_base_mip0_from_sky(
+        [1.8, 0.14, 0.22],
+        [1.4, 0.16, 0.28],
+        [0.14, 0.05, 0.08],
+        [0.0, 0.55, 0.84],
+        [3.6, 0.45, 0.55],
+        1.4,
+    );
+    let report = renderer
+        .prefilter_environment_from_base_mip0(&mut gpu, &base_mip0)
+        .unwrap();
+    let expect_compute = gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers;
+    assert_eq!(report.used_gpu_compute, expect_compute);
+    assert_eq!(report.mips_generated, 5);
+
+    let ibl_scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 0.0, 5.4],
+            target_world: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 42.0_f32.to_radians(),
+            near: 0.2,
+            far: 40.0,
+        },
+        debug_view: DebugView3d::SpecularIbl,
+        items: vec![
+            // Left: mirror-smooth chrome (samples mip ~0.3)
+            DrawItem3d {
+                mesh: sphere,
+                position_world: [-1.35, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([1.0, 1.0, 1.0], 1.0, 0.08),
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            // Right: rough brushed metal (samples high prefiltered mips 3..4)
+            DrawItem3d {
+                mesh: sphere,
+                position_world: [1.35, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([1.0, 1.0, 1.0], 1.0, 0.85),
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+        ],
+        ..Scene3d::default()
+    };
+
+    renderer.render_frame(&mut gpu, &ibl_scene, None).unwrap();
+    let gpu_ibl_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * w + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    // Left smooth sphere center ~(72, 80) and right rough sphere center ~(168, 80) must both show strong crimson IBL!
+    let smooth_px = px_at(&gpu_ibl_rgba, 72, 80);
+    let rough_px = px_at(&gpu_ibl_rgba, 168, 80);
+    assert!(
+        smooth_px[0] > 140 && smooth_px[0] > smooth_px[1].saturating_mul(2),
+        "smooth metallic sphere must reflect crimson GPU-prefiltered IBL, got {smooth_px:?}"
+    );
+    assert!(
+        rough_px[0] > 90 && rough_px[0] > rough_px[1].saturating_mul(2),
+        "rough metallic sphere must reflect prefiltered high-mip crimson IBL, got {rough_px:?}"
+    );
+
+    // Cross-verify GPU @compute prefiltered output against CPU fallback PrefilteredEnvMap3d::from_octahedral_mip0!
+    let cpu_env = PrefilteredEnvMap3d::from_octahedral_mip0(&base_mip0).unwrap();
+    renderer.set_environment_ibl(&mut gpu, &cpu_env).unwrap();
+    renderer.render_frame(&mut gpu, &ibl_scene, None).unwrap();
+    let cpu_ibl_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_ibl_diff = gpu_ibl_rgba
+        .iter()
+        .zip(cpu_ibl_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_ibl_diff <= 4,
+        "GPU @compute specular IBL prefilter must closely match CPU fallback (max_diff={max_ibl_diff})"
+    );
+
+    // 2. Post-FX Color Grading, Vignette & Chromatic Aberration proofs!
+    let base_post_scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 0.0, 5.2],
+            target_world: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.2,
+            far: 40.0,
+        },
+        sky_horizon: [0.55, 0.72, 0.96],
+        sky_zenith: [0.14, 0.36, 0.82],
+        items: vec![
+            // Vivid emerald sphere at center
+            DrawItem3d {
+                mesh: sphere,
+                position_world: [0.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [0.95, 0.95, 0.95],
+                material: Material3d::pbr([0.12, 0.92, 0.24], 0.0, 0.45),
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            // High-contrast bright white pillar near right edge for chromatic aberration fringe proof
+            DrawItem3d {
+                mesh: box_mesh,
+                position_world: [2.35, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d {
+                    emissive_or_rim: [2.2, 2.2, 2.2],
+                    ..Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.8)
+                },
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+        ],
+        ..Scene3d::default()
+    };
+
+    renderer
+        .render_frame(&mut gpu, &base_post_scene, None)
+        .unwrap();
+    let neutral_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let neutral_center = px_at(&neutral_rgba, w / 2, h / 2);
+    let neutral_corner = px_at(&neutral_rgba, 6, 6);
+    assert!(
+        neutral_center[1] > neutral_center[0].saturating_add(40),
+        "neutral center sphere should be vivid green, got {neutral_center:?}"
+    );
+
+    // 2a. Saturation = 0.0 produces true grayscale across the entire frame!
+    let mut gray_scene = base_post_scene.clone();
+    gray_scene.post_fx.saturation = 0.0;
+    renderer.render_frame(&mut gpu, &gray_scene, None).unwrap();
+    let gray_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_chroma = gray_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| {
+            let hi = px[0].max(px[1]).max(px[2]);
+            let lo = px[0].min(px[1]).min(px[2]);
+            hi.saturating_sub(lo)
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_chroma <= 2,
+        "saturation=0.0 must output grayscale everywhere, got max_chroma={max_chroma}"
+    );
+
+    // 2b. Warm temperature + vignette warms center while strongly darkening corners!
+    let mut warm_vig_scene = base_post_scene.clone();
+    warm_vig_scene.post_fx.temperature = 0.95;
+    warm_vig_scene.post_fx.vignette_intensity = 0.92;
+    warm_vig_scene.post_fx.vignette_smoothness = 0.45;
+    renderer
+        .render_frame(&mut gpu, &warm_vig_scene, None)
+        .unwrap();
+    let wv_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let wv_corner = px_at(&wv_rgba, 6, 6);
+    // Sample un-vignetted sky at (w/2, 42) where radial r = 0.475 < (1.0 - smoothness = 0.55).
+    let wv_sky_mid = px_at(&wv_rgba, w / 2, 42);
+    let neutral_sky_mid = px_at(&neutral_rgba, w / 2, 42);
+    assert!(
+        wv_corner[2] * 2 < neutral_corner[2],
+        "vignette must strongly darken top-left corner ({neutral_corner:?} -> {wv_corner:?})"
+    );
+    assert!(
+        wv_sky_mid[0] > neutral_sky_mid[0] && wv_sky_mid[2] < neutral_sky_mid[2],
+        "warm temperature must raise red & lower blue ({neutral_sky_mid:?} -> {wv_sky_mid:?})"
+    );
+
+    // 2c. Chromatic aberration creates clear R/B fringe separation on the right-edge white pillar!
+    let mut ca_scene = base_post_scene;
+    ca_scene.sky_horizon = [0.02, 0.02, 0.02];
+    ca_scene.sky_zenith = [0.02, 0.02, 0.02];
+    ca_scene.ground_ambient = [0.02, 0.02, 0.02];
+    renderer.render_frame(&mut gpu, &ca_scene, None).unwrap();
+    let ca_off_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    ca_scene.post_fx.chromatic_aberration = 0.035;
+    renderer.render_frame(&mut gpu, &ca_scene, None).unwrap();
+    let ca_on_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Scan vertical pillar band (x = 160..238, y = 60..100) for crisp R/B chromatic fringes!
+    let fringe_count = |buf: &[u8]| -> usize {
+        (60..100)
+            .flat_map(|y| (160..w - 2).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = px_at(buf, x, y);
+                p[0].abs_diff(p[2]) > 35
+            })
+            .count()
+    };
+    let ca_off_fringe = fringe_count(&ca_off_rgba);
+    let ca_on_fringe = fringe_count(&ca_on_rgba);
+    assert!(
+        ca_off_fringe == 0 && ca_on_fringe >= 80,
+        "chromatic aberration must separate R/B fringes on edge pillar: off={ca_off_fringe} on={ca_on_fringe}"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] ibl_compute_and_postfx_ok: backend={:?} compute_ibl={} smooth={smooth_px:?} rough={rough_px:?} max_ibl_diff={max_ibl_diff} max_gray_chroma={max_chroma} corner={neutral_corner:?}->{wv_corner:?} ca_fringe_px={ca_on_fringe}",
+        gpu.capabilities().backend,
+        report.used_gpu_compute,
     );
 
     renderer.destroy(&mut gpu).unwrap();

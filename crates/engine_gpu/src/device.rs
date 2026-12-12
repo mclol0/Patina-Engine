@@ -2531,6 +2531,122 @@ impl FrameEncoder {
         );
         Ok(())
     }
+
+    /// Copies a `256`-byte row-aligned region from a `COPY_SRC` buffer into `mip_level` of a
+    /// `COPY_DST` 2D texture, validating all bounds and alignments with checked `u64` arithmetic.
+    pub fn copy_buffer_to_texture_mip(
+        &mut self,
+        gpu: &GpuDevice,
+        src: BufferHandle,
+        src_offset: u64,
+        bytes_per_row: u32,
+        dst: TextureHandle,
+        mip_level: u32,
+    ) -> Result<(), GpuError> {
+        let src_entry = gpu.buffers.get(src.index(), src.generation())?;
+        let dst_entry = gpu.textures.get(dst.index(), dst.generation())?;
+        if !src_entry.desc.usage.contains(BufferUsage::COPY_SRC) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "src.usage",
+                detail: format!("buffer `{}` lacks COPY_SRC", src_entry.desc.label),
+            });
+        }
+        if !dst_entry.desc.usage.contains(TextureUsage::COPY_DST) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "dst.usage",
+                detail: format!("texture `{}` lacks COPY_DST", dst_entry.desc.label),
+            });
+        }
+        let mip_count = dst_entry.desc.mip_levels.max(1);
+        if mip_level >= mip_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "mip_level",
+                detail: format!(
+                    "texture `{}` mip_level {mip_level} >= mip_levels {mip_count}",
+                    dst_entry.desc.label
+                ),
+            });
+        }
+        let bpp =
+            dst_entry
+                .desc
+                .format
+                .bytes_per_texel()
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "dst.format",
+                    detail: format!(
+                        "cannot copy raw buffer bytes into depth format {:?}",
+                        dst_entry.desc.format
+                    ),
+                })?;
+        let (mip_w, mip_h) = mip_extent_2d(dst_entry.desc.width, dst_entry.desc.height, mip_level);
+        let unpadded_row = u64::from(mip_w)
+            .checked_mul(u64::from(bpp))
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "copy_buffer_to_texture_mip::unpadded_row",
+            })?;
+        if bytes_per_row == 0 || !bytes_per_row.is_multiple_of(256) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bytes_per_row",
+                detail: format!(
+                    "bytes_per_row ({bytes_per_row}) must be a non-zero multiple of 256"
+                ),
+            });
+        }
+        if u64::from(bytes_per_row) < unpadded_row {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bytes_per_row",
+                detail: format!(
+                    "bytes_per_row ({bytes_per_row}) < unpadded row size ({unpadded_row}) for `{}` mip {mip_level}",
+                    dst_entry.desc.label
+                ),
+            });
+        }
+        if !src_offset.is_multiple_of(4) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "src_offset",
+                detail: format!("src_offset ({src_offset}) must be 4-byte aligned"),
+            });
+        }
+        let required_bytes = if mip_h == 0 {
+            0
+        } else {
+            u64::from(mip_h - 1)
+                .checked_mul(u64::from(bytes_per_row))
+                .and_then(|rows| rows.checked_add(unpadded_row))
+                .ok_or(GpuError::ArithmeticOverflow {
+                    context: "copy_buffer_to_texture_mip::required_bytes",
+                })?
+        };
+        checked_buffer_range(
+            &src_entry.desc.label,
+            src_offset,
+            required_bytes,
+            src_entry.desc.size_bytes,
+        )?;
+        self.encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &src_entry.raw,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: src_offset,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(mip_h),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &dst_entry.raw,
+                mip_level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: mip_w,
+                height: mip_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
 }
 
 /// Scoped graphics render pass recorder operating purely on generational handles.

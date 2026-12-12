@@ -4,7 +4,7 @@
 use engine_gpu_3d::{
     AnimationClip3d, Camera3d, DebugView3d, DirectionalLight3d, DrawItem3d, Fog3dSettings,
     InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d,
-    PointLight3d, Renderer3d, Scene3d, Skeleton3d, SkinPalette3d, TonemapMode,
+    PointLight3d, PostFx3dSettings, Renderer3d, Scene3d, Skeleton3d, SkinPalette3d, TonemapMode,
     encode_glb_with_textures, generate_articulated_pillar, generate_box,
     generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
     generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
@@ -192,6 +192,7 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
         ground_ambient: [0.12, 0.13, 0.17],
         exposure: 1.05,
         tonemap_mode: TonemapMode::AcesFitted,
+        post_fx: PostFx3dSettings::default(),
         bloom_threshold: 0.95,
         bloom_intensity: 0.42,
         ssao_radius: 0.90,

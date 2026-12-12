@@ -78,9 +78,10 @@ pub use gltf_glb::{
     encode_glb_with_morph_targets, encode_glb_with_textures, parse_glb,
 };
 pub use ibl::{
-    BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
-    ShIrradianceL2, decode_hdr_reinhard_f32, encode_hdr_reinhard_u8, oct_decode_dir,
-    oct_encode_dir,
+    BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,
+    PREFILTER_ENV_MIP_LEVELS, PREFILTER_ENV_ROW_STRIDE_TEXELS, PrefilterIblReport3d,
+    PrefilterIblUniform3d, PrefilteredEnvMap3d, ShIrradianceL2, decode_hdr_reinhard_f32,
+    encode_hdr_reinhard_u8, oct_decode_dir, oct_encode_dir,
 };
 pub use morph::{
     MAX_MORPH_TARGETS_3D, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
@@ -102,8 +103,9 @@ pub use renderer3d::{
     FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d,
     HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d, MAX_OBJECTS_3D, Material3d,
     MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d, ObjectTable3d, ObjectUniform3d,
-    Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d, ShadowCascadeUniform3d, SkyUniform3d,
-    Tonemap3dFeature, TonemapMode, TonemapUniform3d, cross_width_golden_digest,
+    PostFx3dSettings, Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d,
+    ShadowCascadeUniform3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
+    cross_width_golden_digest,
 };
 pub use skinning::{
     AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, FabrikIk3d,

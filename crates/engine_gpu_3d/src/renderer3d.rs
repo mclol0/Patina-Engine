@@ -39,8 +39,9 @@ use crate::debug_lines::{
 };
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::ibl::{
-    BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
-    ShIrradianceL2,
+    BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,
+    PREFILTER_ENV_MIP_LEVELS, PREFILTER_ENV_ROW_STRIDE_TEXELS, PrefilterIblReport3d,
+    PrefilterIblUniform3d, PrefilteredEnvMap3d, ShIrradianceL2,
 };
 use crate::particles3d::{
     BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
@@ -603,6 +604,46 @@ pub struct InstancedBatch3d {
     pub instances: Vec<MeshInstance3d>,
 }
 
+/// Post-processing color grading, radial vignette, and chromatic aberration controls applied in
+/// the terminal `TonemapPass`.
+///
+/// [`PostFx3dSettings::default`] is an exact mathematical identity (zero extra texture taps and
+/// bit-identical output to ungraded tonemapping).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PostFx3dSettings {
+    /// Post-tonemap Rec.709 saturation multiplier (`1.0` = neutral, `0.0` = grayscale).
+    pub saturation: f32,
+    /// Post-tonemap contrast multiplier pivoted around `0.5` (`1.0` = neutral).
+    pub contrast: f32,
+    /// White-balance temperature shift in `[-1.0, 1.0]` (`-1.0` = cool blue, `+1.0` = warm amber).
+    pub temperature: f32,
+    /// White-balance green/magenta tint shift in `[-1.0, 1.0]` (`0.0` = neutral).
+    pub tint: f32,
+    /// Multiplicative linear artistic color filter (`[1.0, 1.0, 1.0]` = neutral).
+    pub color_filter: [f32; 3],
+    /// Smooth radial corner vignette darkening strength in `[0.0, 1.0]` (`0.0` = off).
+    pub vignette_intensity: f32,
+    /// Radial vignette falloff softness in `[0.05, 1.0]` (default `0.45`).
+    pub vignette_smoothness: f32,
+    /// Radial lens chromatic aberration offset in UV units (`0.0` = off, e.g. `0.01`..`0.03`).
+    pub chromatic_aberration: f32,
+}
+
+impl Default for PostFx3dSettings {
+    fn default() -> Self {
+        Self {
+            saturation: 1.0,
+            contrast: 1.0,
+            temperature: 0.0,
+            tint: 0.0,
+            color_filter: [1.0, 1.0, 1.0],
+            vignette_intensity: 0.0,
+            vignette_smoothness: 0.45,
+            chromatic_aberration: 0.0,
+        }
+    }
+}
+
 /// Complete 3D frame description rendered by [`Renderer3d`].
 #[derive(Debug, Clone)]
 pub struct Scene3d {
@@ -620,6 +661,8 @@ pub struct Scene3d {
     pub exposure: f32,
     /// Active tonemap operator.
     pub tonemap_mode: TonemapMode,
+    /// Color grading, radial vignette, and chromatic aberration controls (neutral by default).
+    pub post_fx: PostFx3dSettings,
     /// Linear HDR luminance threshold for [`HdrBloom3dFeature`] bright-pass extraction.
     pub bloom_threshold: f32,
     /// Additive bloom composite strength (`0.0` = off, default `0.35`).
@@ -668,6 +711,7 @@ impl Default for Scene3d {
             ground_ambient: [0.11, 0.12, 0.15],
             exposure: 1.0,
             tonemap_mode: TonemapMode::AcesFitted,
+            post_fx: PostFx3dSettings::default(),
             bloom_threshold: 0.95,
             bloom_intensity: 0.35,
             ssao_radius: 0.90,
@@ -992,7 +1036,7 @@ pub struct BloomUniform3d {
     pub param3: f32,
 }
 
-/// Tonemap pass uniform (`32` bytes).
+/// Tonemap pass uniform (`80` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct TonemapUniform3d {
@@ -1012,6 +1056,12 @@ pub struct TonemapUniform3d {
     pub ssr_debug: f32,
     /// Explicit alignment padding.
     pub _pad2: f32,
+    /// `[color_filter.r, color_filter.g, color_filter.b, saturation]`.
+    pub color_filter_sat: [f32; 4],
+    /// `[contrast, temperature, tint, vignette_intensity]`.
+    pub grade_params: [f32; 4],
+    /// `[vignette_smoothness, chromatic_aberration, 0.0, 0.0]`.
+    pub lens_params: [f32; 4],
 }
 
 const _: () = {
@@ -1022,7 +1072,7 @@ const _: () = {
     assert!(std::mem::size_of::<ObjectTable3d>() == 13_312);
     assert!(std::mem::size_of::<SkyUniform3d>() == 112);
     assert!(std::mem::size_of::<BloomUniform3d>() == 16);
-    assert!(std::mem::size_of::<TonemapUniform3d>() == 32);
+    assert!(std::mem::size_of::<TonemapUniform3d>() == 80);
 };
 
 /// Directional shadow-map depth shader (`ShaderTier::WebGl2Compat`).
@@ -2141,6 +2191,9 @@ struct TonemapUniform3d {
     ssr_scale: f32,
     ssr_debug: f32,
     _pad2: f32,
+    color_filter_sat: vec4<f32>,
+    grade_params: vec4<f32>,
+    lens_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -2238,12 +2291,35 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(srgb_dbg, 1.0);
     }
 
-    let base_hdr = max(sample_rgba.rgb * params.hdr_decode_scale, vec3<f32>(0.0));
+    var base_hdr = max(sample_rgba.rgb * params.hdr_decode_scale, vec3<f32>(0.0));
+    let ca = max(params.lens_params.y, 0.0);
+    if (ca > 0.00001) {
+        let centered = in.uv - vec2<f32>(0.5, 0.5);
+        let shift = centered * (ca * length(centered) * 2.0);
+        let uv_r = clamp(in.uv + shift, vec2<f32>(0.0), vec2<f32>(1.0));
+        let uv_b = clamp(in.uv - shift, vec2<f32>(0.0), vec2<f32>(1.0));
+        base_hdr = vec3<f32>(
+            max(textureSample(hdr_tex, hdr_sampler, uv_r).r * params.hdr_decode_scale, 0.0),
+            base_hdr.g,
+            max(textureSample(hdr_tex, hdr_sampler, uv_b).b * params.hdr_decode_scale, 0.0),
+        );
+    }
     let refl_hdr = mix(base_hdr, ssr_rgb, ssr_conf);
-    let hdr = max(
+    var hdr = max(
         (refl_hdr + bloom_rgb * params.bloom_intensity) * params.exposure,
         vec3<f32>(0.0),
     );
+    let temp = clamp(params.grade_params.y, -1.0, 1.0);
+    let tint = clamp(params.grade_params.z, -1.0, 1.0);
+    if (abs(temp) > 0.0001 || abs(tint) > 0.0001) {
+        let wb = vec3<f32>(
+            max(1.0 + temp * 0.22 + tint * 0.08, 0.2),
+            max(1.0 - tint * 0.14, 0.2),
+            max(1.0 - temp * 0.22 + tint * 0.08, 0.2),
+        );
+        hdr = max(hdr * wb, vec3<f32>(0.0));
+    }
+    hdr = max(hdr * params.color_filter_sat.rgb, vec3<f32>(0.0));
     let influence = clamp(sample_rgba.a, 0.0, 1.0);
 
     var mapped = tonemap_aces(hdr);
@@ -2253,7 +2329,29 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
         mapped = tonemap_pbr_neutral(hdr);
     }
     let direct_soft = hdr / (vec3<f32>(1.0) + hdr * 0.15);
-    let linear_ldr = mix(clamp(direct_soft, vec3<f32>(0.0), vec3<f32>(1.0)), mapped, influence);
+    var linear_ldr = mix(clamp(direct_soft, vec3<f32>(0.0), vec3<f32>(1.0)), mapped, influence);
+
+    let contrast = max(params.grade_params.x, 0.0);
+    if (abs(contrast - 1.0) > 0.0001) {
+        linear_ldr = clamp(
+            (linear_ldr - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+    }
+    let sat = max(params.color_filter_sat.w, 0.0);
+    if (abs(sat - 1.0) > 0.0001) {
+        let luma = dot(linear_ldr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        linear_ldr = clamp(mix(vec3<f32>(luma), linear_ldr, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let vig_i = clamp(params.grade_params.w, 0.0, 1.0);
+    if (vig_i > 0.0001) {
+        let v_uv = (in.uv - vec2<f32>(0.5, 0.5)) * 2.0;
+        let r = length(v_uv);
+        let smooth_w = clamp(params.lens_params.x, 0.05, 1.0);
+        let vig = 1.0 - vig_i * smoothstep(1.0 - smooth_w, 1.0 + smooth_w * 0.45, r);
+        linear_ldr = linear_ldr * clamp(vig, 0.0, 1.0);
+    }
 
     let srgb = vec3<f32>(
         linear_to_srgb_channel(linear_ldr.r),
@@ -2301,6 +2399,17 @@ struct ComputeFrustumCullResources {
     cull_bg: BindGroupHandle,
     cull_shader: ShaderHandle,
     cull_pipeline: ComputePipelineHandle,
+}
+
+#[derive(Debug)]
+struct ComputeIblPrefilterResources {
+    env_source_tex: TextureHandle,
+    staging_buf: BufferHandle,
+    mip_ubos: [BufferHandle; 4],
+    bgl: engine_gpu::BindGroupLayoutHandle,
+    mip_bgs: [BindGroupHandle; 4],
+    shader: ShaderHandle,
+    pipeline: ComputePipelineHandle,
 }
 
 #[derive(Debug)]
@@ -2468,6 +2577,7 @@ pub struct Renderer3d {
 
     compute_clusters: Option<ComputeClusterResources>,
     compute_frustum_cull: Option<ComputeFrustumCullResources>,
+    compute_ibl_prefilter: Option<ComputeIblPrefilterResources>,
     meshes: Vec<UploadedMesh3d>,
 }
 
@@ -4629,6 +4739,141 @@ impl Renderer3d {
             None
         };
 
+        let compute_ibl_prefilter =
+            if gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers {
+            let env_source_tex = gpu.create_texture(&TextureDesc {
+                label: "ibl_prefilter_src_3d".to_owned(),
+                width: PREFILTER_ENV_BASE_DIM,
+                height: PREFILTER_ENV_BASE_DIM,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })?;
+            gpu.write_texture_2d(env_source_tex, &default_env_map.mips[0])?;
+            let staging_bytes = u64::from(PREFILTER_ENV_ROW_STRIDE_TEXELS)
+                * u64::from(PREFILTER_ENV_BASE_DIM)
+                * 4;
+            let staging_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
+                label: "ibl_prefilter_staging_3d".to_owned(),
+                size_bytes: staging_bytes,
+                usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+            })?;
+            let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ibl_prefilter_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::StorageBufferReadWrite,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let mut mip_ubos_vec = Vec::with_capacity(4);
+            let mut mip_bgs_vec = Vec::with_capacity(4);
+            for mip in 1..PREFILTER_ENV_MIP_LEVELS {
+                let dst_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
+                let sample_count: u32 = match mip {
+                    1 => 32,
+                    2 => 48,
+                    _ => 64,
+                };
+                let roughness = f32::from(u8::try_from(mip).unwrap_or(1))
+                    / f32::from(u8::try_from(PREFILTER_ENV_MIP_LEVELS - 1).unwrap_or(4));
+                let u = PrefilterIblUniform3d {
+                    dst_dim,
+                    row_stride_texels: PREFILTER_ENV_ROW_STRIDE_TEXELS,
+                    sample_count,
+                    mip_level: mip,
+                    roughness,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    _pad2: 0.0,
+                };
+                let ubo = gpu.create_buffer_init(
+                    format!("ibl_prefilter_mip{mip}_ubo"),
+                    BufferUsage::UNIFORM,
+                    bytemuck::bytes_of(&u),
+                )?;
+                let bg = gpu.create_bind_group(&BindGroupDesc {
+                    label: format!("ibl_prefilter_mip{mip}_bg"),
+                    layout: bgl,
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::Buffer {
+                                buffer: ubo,
+                                offset: 0,
+                                size: None,
+                            },
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Texture(env_source_tex),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Sampler(linear_sampler),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::Buffer {
+                                buffer: staging_buf,
+                                offset: 0,
+                                size: None,
+                            },
+                        },
+                    ],
+                })?;
+                mip_ubos_vec.push(ubo);
+                mip_bgs_vec.push(bg);
+            }
+            let mip_ubos: [BufferHandle; 4] =
+                mip_ubos_vec.try_into().expect("4 prefilter mip UBOs");
+            let mip_bgs: [BindGroupHandle; 4] =
+                mip_bgs_vec.try_into().expect("4 prefilter mip bind groups");
+            let shader = gpu.create_shader(&ShaderDesc {
+                label: "ibl_prefilter_compute_3d".to_owned(),
+                wgsl: PREFILTER_ENV_COMPUTE_WGSL.to_owned(),
+            })?;
+            let pipeline = gpu.create_compute_pipeline(&ComputePipelineDesc {
+                label: "ibl_prefilter_pipeline_3d".to_owned(),
+                shader,
+                entry_point: "cs_prefilter_env".to_owned(),
+                bind_group_layouts: vec![bgl],
+            })?;
+            Some(ComputeIblPrefilterResources {
+                env_source_tex,
+                staging_buf,
+                mip_ubos,
+                bgl,
+                mip_bgs,
+                shader,
+                pipeline,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             registry,
@@ -4704,6 +4949,7 @@ impl Renderer3d {
             tonemap_present_pipeline,
             compute_clusters,
             compute_frustum_cull,
+            compute_ibl_prefilter,
             meshes: Vec::new(),
         })
     }
@@ -5500,6 +5746,77 @@ impl Renderer3d {
         Ok(())
     }
 
+    /// Prefilters a `64×64` octahedral `Rgba8Unorm` Reinhard-HDR base environment mip `0` into all
+    /// 5 GGX roughness mip levels directly into the live specular IBL texture.
+    ///
+    /// - On `Tier1WebGpuCore+` (Vulkan / Browser WebGPU): dispatches [`PREFILTER_ENV_COMPUTE_WGSL`]
+    ///   for mips `1..5` and copies each mip straight into `env_prefilter_tex` via
+    ///   `FrameEncoder::copy_buffer_to_texture_mip` in ONE GPU submission with zero CPU readback.
+    /// - On `Tier0WebGl2Compat` (GL / Browser WebGL2): runs the matching CPU fallback
+    ///   [`PrefilteredEnvMap3d::from_octahedral_mip0`] and uploads all 5 mips via
+    ///   [`Self::set_environment_ibl`].
+    pub fn prefilter_environment_from_base_mip0(
+        &mut self,
+        gpu: &mut GpuDevice,
+        base_mip0_rgba8: &[u8],
+    ) -> Result<PrefilterIblReport3d, GpuError> {
+        let expected_len = usize::try_from(PREFILTER_ENV_BASE_DIM)
+            .unwrap_or(64)
+            .saturating_mul(usize::try_from(PREFILTER_ENV_BASE_DIM).unwrap_or(64))
+            .saturating_mul(4);
+        if base_mip0_rgba8.len() != expected_len {
+            return Err(GpuError::InvalidDescriptor {
+                field: "base_mip0_rgba8",
+                detail: format!(
+                    "expected {expected_len} RGBA8 bytes ({PREFILTER_ENV_BASE_DIM}x{PREFILTER_ENV_BASE_DIM}), got {}",
+                    base_mip0_rgba8.len()
+                ),
+            });
+        }
+        if let Some(comp) = &self.compute_ibl_prefilter {
+            gpu.write_texture_2d(comp.env_source_tex, base_mip0_rgba8)?;
+            gpu.write_texture_2d_mip(self.env_prefilter_tex, 0, base_mip0_rgba8)?;
+            let mut enc = gpu.create_encoder("ibl_prefilter_3d");
+            let bytes_per_row = PREFILTER_ENV_ROW_STRIDE_TEXELS * 4;
+            for mip in 1..PREFILTER_ENV_MIP_LEVELS {
+                let dst_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
+                let wg = dst_dim.div_ceil(8).max(1);
+                let idx = usize::try_from(mip - 1).unwrap_or(0);
+                let bg = comp.mip_bgs[idx];
+                enc.compute_pass(gpu, "ibl_prefilter_mip", |cpass| {
+                    cpass.set_pipeline(comp.pipeline)?;
+                    cpass.set_bind_group(0, bg)?;
+                    cpass.dispatch(wg, wg, 1)
+                })?;
+                enc.copy_buffer_to_texture_mip(
+                    gpu,
+                    comp.staging_buf,
+                    0,
+                    bytes_per_row,
+                    self.env_prefilter_tex,
+                    mip,
+                )?;
+            }
+            gpu.try_submit(enc)?;
+            Ok(PrefilterIblReport3d {
+                used_gpu_compute: true,
+                mips_generated: PREFILTER_ENV_MIP_LEVELS,
+            })
+        } else {
+            let env_map = PrefilteredEnvMap3d::from_octahedral_mip0(base_mip0_rgba8).map_err(
+                |detail| GpuError::InvalidDescriptor {
+                    field: "base_mip0_rgba8",
+                    detail: detail.to_owned(),
+                },
+            )?;
+            self.set_environment_ibl(gpu, &env_map)?;
+            Ok(PrefilterIblReport3d {
+                used_gpu_compute: false,
+                mips_generated: PREFILTER_ENV_MIP_LEVELS,
+            })
+        }
+    }
+
     /// Returns the GPU cluster mask buffer handle (readable on native `Tier1+` for bit-exact tests).
     #[must_use]
     pub const fn cluster_masks_buffer(&self) -> BufferHandle {
@@ -6053,6 +6370,7 @@ impl Renderer3d {
         gpu.write_buffer(self.sky_uniform_buf, 0, bytemuck::bytes_of(&sky_u))?;
 
         let ssr_debug = matches!(scene.debug_view, DebugView3d::Ssr);
+        let pfx = scene.post_fx;
         let tm_u = TonemapUniform3d {
             exposure: scene.exposure.max(0.01),
             hdr_decode_scale: self.hdr_decode_scale,
@@ -6070,6 +6388,24 @@ impl Renderer3d {
             ssr_scale: if ssr_enabled { 1.0 } else { 0.0 },
             ssr_debug: if ssr_debug { 1.0 } else { 0.0 },
             _pad2: 0.0,
+            color_filter_sat: [
+                pfx.color_filter[0].max(0.0),
+                pfx.color_filter[1].max(0.0),
+                pfx.color_filter[2].max(0.0),
+                pfx.saturation.max(0.0),
+            ],
+            grade_params: [
+                pfx.contrast.max(0.0),
+                pfx.temperature.clamp(-1.0, 1.0),
+                pfx.tint.clamp(-1.0, 1.0),
+                pfx.vignette_intensity.clamp(0.0, 1.0),
+            ],
+            lens_params: [
+                pfx.vignette_smoothness.clamp(0.05, 1.0),
+                pfx.chromatic_aberration.clamp(0.0, 0.05),
+                0.0,
+                0.0,
+            ],
         };
         gpu.write_buffer(self.tonemap_uniform_buf, 0, bytemuck::bytes_of(&tm_u))?;
 
@@ -7081,6 +7417,19 @@ impl Renderer3d {
             gpu.destroy_buffer(m.vertex_buf)?;
             gpu.destroy_buffer(m.index_buf)?;
         }
+        if let Some(ip) = self.compute_ibl_prefilter.take() {
+            gpu.destroy_compute_pipeline(ip.pipeline)?;
+            gpu.destroy_shader(ip.shader)?;
+            for bg in ip.mip_bgs {
+                gpu.destroy_bind_group(bg)?;
+            }
+            gpu.destroy_bind_group_layout(ip.bgl)?;
+            for ubo in ip.mip_ubos {
+                gpu.destroy_buffer(ubo)?;
+            }
+            gpu.destroy_buffer(ip.staging_buf)?;
+            gpu.destroy_texture(ip.env_source_tex)?;
+        }
         if let Some(fc) = self.compute_frustum_cull.take() {
             gpu.destroy_compute_pipeline(fc.cull_pipeline)?;
             gpu.destroy_shader(fc.cull_shader)?;
@@ -7485,6 +7834,46 @@ mod shader_contract_tests {
                     ("ssr_scale", offset_of!(TonemapUniform3d, ssr_scale)),
                     ("ssr_debug", offset_of!(TonemapUniform3d, ssr_debug)),
                     ("_pad2", offset_of!(TonemapUniform3d, _pad2)),
+                    (
+                        "color_filter_sat",
+                        offset_of!(TonemapUniform3d, color_filter_sat),
+                    ),
+                    ("grade_params", offset_of!(TonemapUniform3d, grade_params)),
+                    ("lens_params", offset_of!(TonemapUniform3d, lens_params)),
+                ],
+            )
+            .unwrap();
+
+        let prefilter_val = validate_contract(&ShaderContract {
+            name: "ibl_prefilter_compute_3d".to_owned(),
+            tier: ShaderTier::WebGpuCore,
+            wgsl: PREFILTER_ENV_COMPUTE_WGSL.to_owned(),
+            entry_points: vec![EntryPointSpec::new(
+                ShaderStage::Compute,
+                "cs_prefilter_env",
+            )],
+            fallback_shader: Some("PrefilteredEnvMap3d::from_octahedral_mip0".to_owned()),
+            ..ShaderContract::default()
+        })
+        .expect("ibl_prefilter_compute_3d must validate for WebGpuCore");
+        prefilter_val
+            .assert_struct_layout::<PrefilterIblUniform3d>(
+                "PrefilterIblUniform3d",
+                &[
+                    ("dst_dim", offset_of!(PrefilterIblUniform3d, dst_dim)),
+                    (
+                        "row_stride_texels",
+                        offset_of!(PrefilterIblUniform3d, row_stride_texels),
+                    ),
+                    (
+                        "sample_count",
+                        offset_of!(PrefilterIblUniform3d, sample_count),
+                    ),
+                    ("mip_level", offset_of!(PrefilterIblUniform3d, mip_level)),
+                    ("roughness", offset_of!(PrefilterIblUniform3d, roughness)),
+                    ("_pad0", offset_of!(PrefilterIblUniform3d, _pad0)),
+                    ("_pad1", offset_of!(PrefilterIblUniform3d, _pad1)),
+                    ("_pad2", offset_of!(PrefilterIblUniform3d, _pad2)),
                 ],
             )
             .unwrap();

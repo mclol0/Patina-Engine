@@ -17,6 +17,170 @@ pub const PREFILTER_ENV_BASE_DIM: u32 = 64;
 pub const PREFILTER_ENV_MIP_LEVELS: u32 = 5;
 /// Width & height of the GGX split-sum BRDF integration LUT (`64×64`).
 pub const BRDF_LUT_DIM: u32 = 64;
+/// Row stride in RGBA8 texels (`64 * 4 = 256` bytes, matching WebGPU's `COPY_BYTES_PER_ROW_ALIGNMENT`).
+pub const PREFILTER_ENV_ROW_STRIDE_TEXELS: u32 = 64;
+
+/// GPU `@compute` uniform for GGX octahedral specular IBL prefiltering (`32` bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct PrefilterIblUniform3d {
+    /// Destination mip width & height in texels (`32, 16, 8, 4`).
+    pub dst_dim: u32,
+    /// Staging buffer row stride in RGBA8 texels (`64` -> `256` bytes/row).
+    pub row_stride_texels: u32,
+    /// Number of Hammersley GGX importance samples (`32, 48, 64, 64`).
+    pub sample_count: u32,
+    /// Destination mip level index (`1..5`).
+    pub mip_level: u32,
+    /// Target GGX roughness in `[0.0, 1.0]`.
+    pub roughness: f32,
+    /// Alignment padding.
+    pub _pad0: f32,
+    /// Alignment padding.
+    pub _pad1: f32,
+    /// Alignment padding.
+    pub _pad2: f32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PrefilterIblUniform3d>() == 32);
+};
+
+/// Result report returned by [`crate::Renderer3d::prefilter_environment_from_base_mip0`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefilterIblReport3d {
+    /// `true` on `Tier1WebGpuCore+` when GPU `@compute` generated roughness mips `1..5`;
+    /// `false` on `Tier0WebGl2Compat` when the bit-matched CPU fallback ran instead.
+    pub used_gpu_compute: bool,
+    /// Total mip levels populated (`PREFILTER_ENV_MIP_LEVELS = 5`).
+    pub mips_generated: u32,
+}
+
+/// `Tier1WebGpuCore+` `@compute` shader prefiltering a `64×64` octahedral environment map into
+/// roughness mip levels `1..5` via Hammersley GGX importance sampling.
+pub const PREFILTER_ENV_COMPUTE_WGSL: &str = r#"
+struct PrefilterIblUniform3d {
+    dst_dim: u32,
+    row_stride_texels: u32,
+    sample_count: u32,
+    mip_level: u32,
+    roughness: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: PrefilterIblUniform3d;
+@group(0) @binding(1) var src_env_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_env_samp: sampler;
+@group(0) @binding(3) var<storage, read_write> dst_pixels: array<u32>;
+
+fn oct_decode_dir(uv: vec2<f32>) -> vec3<f32> {
+    let fx = uv.x * 2.0 - 1.0;
+    let fz = uv.y * 2.0 - 1.0;
+    let y = 1.0 - abs(fx) - abs(fz);
+    var x = fx;
+    var z = fz;
+    if (y < 0.0) {
+        let sx = select(-1.0, 1.0, fx >= 0.0);
+        let sz = select(-1.0, 1.0, fz >= 0.0);
+        x = (1.0 - abs(fz)) * sx;
+        z = (1.0 - abs(fx)) * sz;
+    }
+    return normalize(vec3<f32>(x, y, z));
+}
+
+fn oct_encode_dir(dir: vec3<f32>) -> vec2<f32> {
+    let n = normalize(dir);
+    let denom = max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    var p = vec2<f32>(n.x / denom, n.z / denom);
+    if (n.y < 0.0) {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sz = select(-1.0, 1.0, p.y >= 0.0);
+        p = vec2<f32>((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sz);
+    }
+    return p * 0.5 + vec2<f32>(0.5, 0.5);
+}
+
+fn decode_hdr_reinhard(enc: vec3<f32>) -> vec3<f32> {
+    let c = clamp(enc, vec3<f32>(0.0), vec3<f32>(0.98));
+    return c / max(vec3<f32>(1.0) - c, vec3<f32>(0.02));
+}
+
+fn encode_hdr_reinhard_u8(linear_hdr: f32) -> u32 {
+    let v = max(linear_hdr, 0.0);
+    let enc = clamp(v / (1.0 + v), 0.0, 0.98);
+    return u32(floor(clamp(enc, 0.0, 1.0) * 255.0 + 0.5));
+}
+
+fn radical_inverse_vdc(bits_in: u32) -> f32 {
+    var bits = (bits_in << 16u) | (bits_in >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return f32(bits) * 2.3283064365386963e-10;
+}
+
+fn hammersley_2d(i: u32, n: u32) -> vec2<f32> {
+    return vec2<f32>(f32(i) / f32(max(n, 1u)), radical_inverse_vdc(i));
+}
+
+fn importance_sample_ggx(xi: vec2<f32>, n: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let a = roughness * roughness;
+    let phi = 6.28318530718 * xi.x;
+    let cos_theta = sqrt(max((1.0 - xi.y) / max(1.0 + (a * a - 1.0) * xi.y, 1e-6), 0.0));
+    let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+    let h_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.999);
+    let tangent = normalize(cross(up, n));
+    let bitangent = cross(n, tangent);
+    return normalize(tangent * h_local.x + bitangent * h_local.y + n * h_local.z);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_prefilter_env(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.dst_dim || gid.y >= params.dst_dim) {
+        return;
+    }
+    let dim_f = max(f32(params.dst_dim), 1.0);
+    let uv = vec2<f32>((f32(gid.x) + 0.5) / dim_f, (f32(gid.y) + 0.5) / dim_f);
+    let r_dir = oct_decode_dir(uv);
+
+    var rad = vec3<f32>(0.0);
+    if (params.mip_level == 0u || params.sample_count <= 1u) {
+        let enc = textureSampleLevel(src_env_tex, src_env_samp, uv, 0.0).rgb;
+        rad = decode_hdr_reinhard(enc);
+    } else {
+        var acc = vec3<f32>(0.0);
+        var total_w = 0.0;
+        for (var s = 0u; s < params.sample_count; s = s + 1u) {
+            let xi = hammersley_2d(s, params.sample_count);
+            let h = importance_sample_ggx(xi, r_dir, params.roughness);
+            let l = normalize(2.0 * dot(r_dir, h) * h - r_dir);
+            let n_dot_l = max(dot(r_dir, l), 0.0);
+            if (n_dot_l > 0.0) {
+                let sample_uv = oct_encode_dir(l);
+                let enc = textureSampleLevel(src_env_tex, src_env_samp, sample_uv, 0.0).rgb;
+                acc = acc + decode_hdr_reinhard(enc) * n_dot_l;
+                total_w = total_w + n_dot_l;
+            }
+        }
+        if (total_w > 1e-5) {
+            rad = acc / total_w;
+        } else {
+            let enc = textureSampleLevel(src_env_tex, src_env_samp, uv, 0.0).rgb;
+            rad = decode_hdr_reinhard(enc);
+        }
+    }
+
+    let r = encode_hdr_reinhard_u8(rad.x);
+    let g = encode_hdr_reinhard_u8(rad.y);
+    let b = encode_hdr_reinhard_u8(rad.z);
+    let packed = (r & 255u) | ((g & 255u) << 8u) | ((b & 255u) << 16u) | (255u << 24u);
+    dst_pixels[gid.y * params.row_stride_texels + gid.x] = packed;
+}
+"#;
 
 /// 9 pre-convolved Order-2 Spherical Harmonics RGB irradiance coefficients (`144` bytes).
 #[repr(C)]
@@ -423,6 +587,157 @@ impl PrefilteredEnvMap3d {
         })
     }
 
+    /// Renders only the base `64×64` octahedral `Rgba8Unorm` radiance mip `0` (`16_384` bytes)
+    /// from an arbitrary HDR radiance function, ready for GPU `@compute` prefiltering via
+    /// [`crate::Renderer3d::prefilter_environment_from_base_mip0`].
+    #[must_use]
+    pub fn render_base_mip0_from_radiance<F>(radiance: F) -> Vec<u8>
+    where
+        F: Fn(Vec3) -> Vec3,
+    {
+        let dim = PREFILTER_ENV_BASE_DIM;
+        let dim_f = f32::from(u16::try_from(dim).unwrap_or(64));
+        let byte_len = usize::try_from(dim)
+            .unwrap_or(64)
+            .saturating_mul(usize::try_from(dim).unwrap_or(64))
+            .saturating_mul(4);
+        let mut data = Vec::with_capacity(byte_len);
+        for y in 0..dim {
+            let v = (f32::from(u16::try_from(y).unwrap_or(0)) + 0.5) / dim_f;
+            for x in 0..dim {
+                let u = (f32::from(u16::try_from(x).unwrap_or(0)) + 0.5) / dim_f;
+                let dir = oct_decode_dir([u, v]);
+                let rad = radiance(dir).max(Vec3::ZERO);
+                data.push(encode_hdr_reinhard_u8(rad.x));
+                data.push(encode_hdr_reinhard_u8(rad.y));
+                data.push(encode_hdr_reinhard_u8(rad.z));
+                data.push(255);
+            }
+        }
+        data
+    }
+
+    /// Renders only the base `64×64` octahedral sky radiance mip `0` for GPU or CPU prefiltering.
+    #[must_use]
+    pub fn render_base_mip0_from_sky(
+        zenith: [f32; 3],
+        horizon: [f32; 3],
+        ground: [f32; 3],
+        sun_dir: [f32; 3],
+        sun_color: [f32; 3],
+        intensity_scale: f32,
+    ) -> Vec<u8> {
+        let z_col = Vec3::from_array(zenith);
+        let h_col = Vec3::from_array(horizon);
+        let g_col = Vec3::from_array(ground);
+        let s_dir = Vec3::from_array(sun_dir).normalize_or(Vec3::Y);
+        let s_col = Vec3::from_array(sun_color);
+        let scale = intensity_scale.max(0.0);
+        Self::render_base_mip0_from_radiance(|dir| {
+            let up_t = dir.y.clamp(0.0, 1.0);
+            let sky = h_col.lerp(z_col, up_t.powf(0.58));
+            let below_t = (-dir.y * 4.0).clamp(0.0, 1.0);
+            let base = sky.lerp(g_col, below_t);
+            let sun_dot = dir.dot(s_dir).max(0.0);
+            let sun_halo = sun_dot.powf(40.0) * 0.55 + sun_dot.powf(256.0) * 3.5;
+            (base * 0.55 + s_col * sun_halo) * scale
+        })
+    }
+
+    /// CPU GGX prefiltering from an authored/captured `64×64` octahedral `Rgba8Unorm` base mip `0`,
+    /// mirroring [`PREFILTER_ENV_COMPUTE_WGSL`] identically for `Tier0WebGl2Compat` (GL / WebGL2).
+    pub fn from_octahedral_mip0(base_mip0_rgba8: &[u8]) -> Result<Self, &'static str> {
+        let dim = usize::try_from(PREFILTER_ENV_BASE_DIM).unwrap_or(64);
+        let expected = dim.saturating_mul(dim).saturating_mul(4);
+        if base_mip0_rgba8.len() != expected {
+            return Err("base_mip0_rgba8 must be exactly 64x64x4 RGBA8 bytes");
+        }
+        let dim_f = f32::from(u16::try_from(PREFILTER_ENV_BASE_DIM).unwrap_or(64));
+        let sample_base = |uv: [f32; 2]| -> Vec3 {
+            let fx = (uv[0].clamp(0.0, 1.0) * dim_f - 0.5).clamp(0.0, dim_f - 1.0);
+            let fy = (uv[1].clamp(0.0, 1.0) * dim_f - 0.5).clamp(0.0, dim_f - 1.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let x0 = (fx.floor() as usize).min(dim - 1);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let y0 = (fy.floor() as usize).min(dim - 1);
+            let x1 = (x0 + 1).min(dim - 1);
+            let y1 = (y0 + 1).min(dim - 1);
+            let tx = fx - fx.floor();
+            let ty = fy - fy.floor();
+            let fetch = |x: usize, y: usize| -> Vec3 {
+                let i = (y * dim + x) * 4;
+                Vec3::new(
+                    f32::from(base_mip0_rgba8[i]) / 255.0,
+                    f32::from(base_mip0_rgba8[i + 1]) / 255.0,
+                    f32::from(base_mip0_rgba8[i + 2]) / 255.0,
+                )
+            };
+            let c00 = fetch(x0, y0);
+            let c10 = fetch(x1, y0);
+            let c01 = fetch(x0, y1);
+            let c11 = fetch(x1, y1);
+            let enc = c00.lerp(c10, tx).lerp(c01.lerp(c11, tx), ty);
+            Vec3::new(
+                decode_hdr_reinhard_f32(enc.x),
+                decode_hdr_reinhard_f32(enc.y),
+                decode_hdr_reinhard_f32(enc.z),
+            )
+        };
+
+        let mut mips = Vec::with_capacity(usize::try_from(PREFILTER_ENV_MIP_LEVELS).unwrap_or(5));
+        mips.push(base_mip0_rgba8.to_vec());
+        for mip in 1..PREFILTER_ENV_MIP_LEVELS {
+            let mip_dim = (PREFILTER_ENV_BASE_DIM >> mip).max(1);
+            let mip_dim_f = f32::from(u16::try_from(mip_dim).unwrap_or(1));
+            let roughness = f32::from(u8::try_from(mip).unwrap_or(0))
+                / f32::from(u8::try_from(PREFILTER_ENV_MIP_LEVELS - 1).unwrap_or(4));
+            let sample_count: u32 = match mip {
+                1 => 32,
+                2 => 48,
+                _ => 64,
+            };
+            let byte_len = usize::try_from(mip_dim)
+                .unwrap_or(1)
+                .saturating_mul(usize::try_from(mip_dim).unwrap_or(1))
+                .saturating_mul(4);
+            let mut data = Vec::with_capacity(byte_len);
+            for y in 0..mip_dim {
+                let v = (f32::from(u16::try_from(y).unwrap_or(0)) + 0.5) / mip_dim_f;
+                for x in 0..mip_dim {
+                    let u = (f32::from(u16::try_from(x).unwrap_or(0)) + 0.5) / mip_dim_f;
+                    let r_dir = oct_decode_dir([u, v]);
+                    let mut acc = Vec3::ZERO;
+                    let mut total_weight = 0.0f32;
+                    for s in 0..sample_count {
+                        let xi = hammersley_2d(s, sample_count);
+                        let h = importance_sample_ggx(xi, r_dir, roughness);
+                        let l = (2.0 * r_dir.dot(h) * h - r_dir).normalize_or(r_dir);
+                        let n_dot_l = r_dir.dot(l).max(0.0);
+                        if n_dot_l > 0.0 {
+                            acc += sample_base(oct_encode_dir(l)) * n_dot_l;
+                            total_weight += n_dot_l;
+                        }
+                    }
+                    let rad = if total_weight > 1e-5 {
+                        acc / total_weight
+                    } else {
+                        sample_base([u, v])
+                    };
+                    data.push(encode_hdr_reinhard_u8(rad.x));
+                    data.push(encode_hdr_reinhard_u8(rad.y));
+                    data.push(encode_hdr_reinhard_u8(rad.z));
+                    data.push(255);
+                }
+            }
+            mips.push(data);
+        }
+        Ok(Self {
+            width: PREFILTER_ENV_BASE_DIM,
+            height: PREFILTER_ENV_BASE_DIM,
+            mips,
+        })
+    }
+
     /// Deterministic fixed-width 64-bit content digest over all 5 mip payloads.
     #[must_use]
     pub fn content_digest_u64(&self) -> u64 {
@@ -633,6 +948,21 @@ mod tests {
         // Determinism check
         let env_b = PrefilteredEnvMap3d::default();
         assert_eq!(env.content_digest_u64(), env_b.content_digest_u64());
+
+        // Mip-0 re-prefilter parity check (CPU fallback for Tier0WebGl2Compat)
+        let mip0 = PrefilteredEnvMap3d::render_base_mip0_from_sky(
+            [0.08, 0.22, 0.60],
+            [0.46, 0.68, 0.95],
+            [0.12, 0.13, 0.17],
+            [0.55, 0.92, 0.36],
+            [1.0, 0.96, 0.88],
+            1.0,
+        );
+        let from_m0 = PrefilteredEnvMap3d::from_octahedral_mip0(&mip0).unwrap();
+        assert_eq!(from_m0.mips[0], mip0);
+        assert!(peak_luma(&from_m0.mips[0]) > peak_luma(&from_m0.mips[2]) * 1.4);
+        assert!(peak_luma(&from_m0.mips[2]) > peak_luma(&from_m0.mips[4]));
+        assert!(PrefilteredEnvMap3d::from_octahedral_mip0(&[0u8; 16]).is_err());
     }
 
     #[test]
