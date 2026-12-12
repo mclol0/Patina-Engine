@@ -158,11 +158,6 @@ fn load(world: &mut World, res: &mut Resources) {
                 .keys()
                 .map(|id| live.scene_to_ecs[id])
                 .collect();
-            let scene_ids: Vec<_> = doc
-                .entities
-                .keys()
-                .map(|id| (id.0, live.scene_to_ecs[id]))
-                .collect();
             let attachments = if scripts.is_empty() {
                 Ok(Vec::new())
             } else {
@@ -202,14 +197,18 @@ fn load(world: &mut World, res: &mut Resources) {
             res.insert(AudioListener2d::from_xy(center.x, center.y));
             match attachments {
                 Ok(attachments) if !attachments.is_empty() => {
+                    let map = engine::scene_sdk::InstantiatedScene {
+                        scene_to_ecs: live.scene_to_ecs.clone(),
+                        ecs_to_scene: live.ecs_to_scene.clone(),
+                    };
                     start_scripts(
                         world,
                         res,
                         &scripts,
                         &attachments,
-                        &scene_ids,
                         starter_player,
                         tile_size,
+                        (registry.clone(), map),
                     );
                 }
                 Ok(_) => {}
@@ -316,6 +315,11 @@ fn patrol(world: &mut World, res: &mut Resources) {
 /// The scene's running scripts and who can be talked to.
 struct Scripts {
     play: ScenePlay,
+    /// Tweens the scripts play (`patina.play_tween`), through the same shared host as Studio's
+    /// Play, on the scene's live entities.
+    tweens: engine::scene_sdk::tween::SceneTweens,
+    registry: ComponentRegistry,
+    map: engine::scene_sdk::InstantiatedScene,
     /// Nanoseconds of fixed time not yet spent on a 20 Hz script tick.
     pending_ns: u64,
     /// Scripted entities by scene ID.
@@ -341,10 +345,14 @@ fn start_scripts(
     res: &mut Resources,
     sources: &std::collections::BTreeMap<String, String>,
     attachments: &[scene_play::Attachment],
-    scene_ids: &[(u64, Entity)],
     starter_player: Option<(Entity, f32)>,
     tile_size: u32,
+    (registry, map): (ComponentRegistry, engine::scene_sdk::InstantiatedScene),
 ) {
+    // Scene IDs in the document's order.
+    let mut scene_ids: Vec<(u64, Entity)> =
+        map.scene_to_ecs.iter().map(|(id, e)| (id.0, *e)).collect();
+    scene_ids.sort_unstable_by_key(|(id, _)| *id);
     // Only a starter scene has a player to talk to scripts.
     let Some((player, _)) = starter_player else {
         eprintln!("This scene's scripts need a player spawn to talk to");
@@ -391,6 +399,9 @@ fn start_scripts(
     let tile_size = tile_size.max(1) as f32;
     res.insert(Scripts {
         play,
+        tweens: engine::scene_sdk::tween::SceneTweens::default(),
+        registry,
+        map,
         pending_ns: 0,
         scripted,
         player,
@@ -520,6 +531,20 @@ fn run_scripts(world: &mut World, res: &mut Resources) {
         if !hits.is_empty() {
             damage.push(hits);
         }
+        // Tweens advance once per script tick, as in Studio's Play.
+        let tweens = engine::script::tween::step(
+            &out,
+            &mut scripts.tweens,
+            &scripts.registry,
+            &scripts.map,
+            world,
+        );
+        for n in engine::script::unplayed::tween_failures(out.tick, tweens.errors)
+            .into_iter()
+            .chain(engine::script::unplayed::not_played(&out))
+        {
+            report_not_played(&n.to_string());
+        }
         said.extend(
             out.dialogue
                 .into_iter()
@@ -553,6 +578,14 @@ fn run_scripts(world: &mut World, res: &mut Resources) {
         banner.line = Some(line);
         banner.until_tick = tick + BANNER_TICKS;
     }
+}
+
+/// Print one line about a script effect this game did not play (`engine_script::unplayed`).
+fn report_not_played(line: &str) {
+    #[cfg(not(target_family = "wasm"))]
+    println!("PATINA_SCRIPT_NOT_PLAYED {line}");
+    #[cfg(target_family = "wasm")]
+    engine::log::info!("PATINA_SCRIPT_NOT_PLAYED {line}");
 }
 
 /// Print one line of what became of a script's destructible hit (`patina.destruction_damage`).
@@ -1077,6 +1110,17 @@ pub(crate) fn main() {
                         .get::<Cast>()
                         .is_some_and(|c| c.ticks >= limit + 120)
                 {
+                    // Where each scripted entity ended up, so tweens can be checked.
+                    if let Some(scripts) = app.resources.get::<Scripts>() {
+                        for &(id, e) in &scripts.scripted {
+                            if let Ok(t) = app.world.get::<&Transform>(e) {
+                                println!(
+                                    "PATINA_SCRIPTED entity={id} at={},{}",
+                                    t.position.x, t.position.y
+                                );
+                            }
+                        }
+                    }
                     #[cfg(not(feature = "destruction-2d"))]
                     let destruction = "";
                     #[cfg(feature = "destruction-2d")]

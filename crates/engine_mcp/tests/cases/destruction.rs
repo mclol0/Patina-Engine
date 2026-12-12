@@ -1211,7 +1211,7 @@ fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
 
 /// Stub players in `dir`: the plain web player and native player, and the ones built with
 /// destruction. Returns the environment that points export at them.
-fn stub_players(dir: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
+pub(super) fn stub_players(dir: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
     let web = |name: &str, bytes: &[u8]| {
         let d = dir.join(name);
         fs::create_dir_all(&d).unwrap();
@@ -1259,7 +1259,7 @@ fn stub_players(dir: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
 }
 
 /// Every file under `dir`, relative, for checking that a refusal wrote nothing.
-fn tree(dir: &Path) -> Vec<String> {
+pub(super) fn tree(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {

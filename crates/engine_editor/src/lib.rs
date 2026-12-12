@@ -74,6 +74,9 @@ pub use state::{
     ViewportCamera,
 };
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod script_host_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

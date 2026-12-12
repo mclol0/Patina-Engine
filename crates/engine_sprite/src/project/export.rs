@@ -577,6 +577,7 @@ fn prepare(
                     | "engine.point_light2d"
                     | "engine.material2d"
                     | "engine.tile_surface_filter"
+                    | "engine.tweens"
                     | DESTRUCTIBLE
             ) {
                 if name == "engine.spot_light2d" {
@@ -607,6 +608,18 @@ fn prepare(
                 destructibles = destructibles
                     .checked_add(1)
                     .ok_or("too many destructibles to export")?;
+            }
+            if name == "engine.tweens" {
+                // Clips play in the game through the same tween host as Studio's Play; a
+                // clip's targets are checked when it plays, and a failure is reported there.
+                registry
+                    .validate_property("engine.tweens", "clips", &value["clips"])
+                    .map_err(|e| {
+                        format!(
+                            "Scene entity {} has tween clips the game cannot play: {e}",
+                            record.id.0
+                        )
+                    })?;
             }
             if name == "engine.material2d" {
                 let material = value
