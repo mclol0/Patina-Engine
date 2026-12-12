@@ -700,3 +700,204 @@ fn the_dollhouse_fixture_file_is_this_dollhouse() {
     .unwrap();
     assert_eq!(file, dollhouse(), "regenerate with PATINA_WRITE_FIXTURES=1");
 }
+
+/// A fresh game of the same cooked dollhouse, loaded from a structure diff and a side-view
+/// record, both through their bytes.
+fn load(def: &StructureDef, diff: &[u8], view: &[u8], tick: u64) -> Game {
+    let mut g = Game::new(def, Preset::Structural.budgets_2d(false));
+    let mut s = Structure::new(def).unwrap();
+    s.apply_diff(&engine_destruction::SaveDiff::decode(diff).unwrap())
+        .unwrap();
+    g.set.insert(s);
+    g.view
+        .restore(
+            &mut g.world,
+            &engine_destruction_2d::SideViewSave::decode(view).unwrap(),
+        )
+        .unwrap();
+    g.tick = tick;
+    g
+}
+
+fn save(g: &Game) -> (Vec<u8>, Vec<u8>) {
+    let diff = g.set.get(g.view.id()).unwrap().save_diff(0);
+    (
+        diff.encode().unwrap(),
+        g.view.save(&g.world).unwrap().encode().unwrap(),
+    )
+}
+
+fn states(g: &Game) -> Vec<(u32, Option<PieceState>)> {
+    (0..40).map(|p| (p, g.view.state(PieceId(p)))).collect()
+}
+
+#[test]
+fn a_collapse_saved_mid_fall_loads_into_a_fresh_world_and_settles_the_same_way() {
+    let def = dollhouse();
+    let mut g = Game::new(&def, Preset::Structural.budgets_2d(false));
+    g.run(120);
+    g.hit(DamageKind::Melee, 400.0, [-2.2, 1.0]);
+    g.run(140);
+    assert!(g.view.active() > 0, "mid-fall: {:?}", g.journal);
+    // The loose side rests on the slab below; shove it so it is really moving and turning
+    // when the game is saved.
+    let shoved = g
+        .view
+        .sections()
+        .find(|(_, k)| *k == BodyKind::Dynamic)
+        .unwrap()
+        .0
+        .to_owned();
+    g.world.apply_impulse(&shoved, [-1.0e5, 0.0]).unwrap();
+    g.world.set_angular_velocity(&shoved, 0.8).unwrap();
+    g.run(6);
+    let moving = g.world.state(&shoved).unwrap();
+    assert!(
+        moving.velocity[0].hypot(moving.velocity[1]) > 20.0 && moving.angular_velocity.abs() > 0.01,
+        "{moving:?}"
+    );
+    let (diff, view) = save(&g);
+    let mut a = load(&def, &diff, &view, g.tick);
+    // As saved: the same pieces standing, falling and settled, the falling section where it
+    // was and moving as it was.
+    assert_eq!(states(&a), states(&g));
+    for (x, y) in a.view.bodies(&a.world).iter().zip(g.view.bodies(&g.world)) {
+        assert_eq!(
+            (x.id.as_str(), x.state, x.position, x.rotation),
+            (y.id.as_str(), y.state, y.position, y.rotation)
+        );
+    }
+    let falling = g
+        .view
+        .sections()
+        .find(|(_, k)| *k == BodyKind::Dynamic)
+        .unwrap()
+        .0
+        .to_owned();
+    let (sa, sg) = (
+        a.world.state(&falling).unwrap(),
+        g.world.state(&falling).unwrap(),
+    );
+    assert_eq!(
+        (sa.velocity, sa.angular_velocity),
+        (sg.velocity, sg.angular_velocity)
+    );
+    // Loading the same bytes twice continues identically: deterministic from the record.
+    let mut b = load(&def, &diff, &view, g.tick);
+    a.run(1200);
+    b.run(1200);
+    assert_eq!(a.view.bodies(&a.world), b.view.bodies(&b.world));
+    // And it settles like the unsaved run: the same pieces end as rubble and standing.
+    // (Mid-fall contact caches are not saved, so rubble poses may differ by a little.)
+    g.run(1200);
+    assert_eq!(states(&a), states(&g));
+    assert_eq!((a.view.active(), g.view.active()), (0, 0));
+}
+
+#[test]
+fn a_settled_ruin_saved_and_loaded_is_exactly_the_same_ruin() {
+    let def = dollhouse();
+    let mut g = Game::new(&def, Preset::Structural.budgets_2d(false));
+    g.run(120);
+    g.hit(DamageKind::Melee, 400.0, [-2.2, 1.0]);
+    g.run(1680);
+    assert_eq!(g.view.active(), 0);
+    assert!(g.view.rubble() > 0);
+    let (diff, view) = save(&g);
+    let mut a = load(&def, &diff, &view, g.tick);
+    a.run(300);
+    g.run(300);
+    assert_eq!(a.view.bodies(&a.world), g.view.bodies(&g.world));
+    assert_eq!(states(&a), states(&g));
+    assert_eq!(a.view.changes(), g.view.changes());
+    // Still climbable, still solid: the same collision boxes.
+    assert_eq!(a.view.static_boxes(&a.world), g.view.static_boxes(&g.world));
+}
+
+#[test]
+fn bad_view_records_are_refused_and_change_nothing() {
+    use engine_destruction_2d::{SectionSave, SideViewSave};
+    let def = dollhouse();
+    let mut g = Game::new(&def, Preset::Structural.budgets_2d(false));
+    g.run(120);
+    g.hit(DamageKind::Melee, 400.0, [-2.2, 1.0]);
+    g.run(140);
+    let record = g.view.save(&g.world).unwrap();
+    let fresh = || Game::new(&def, Preset::Structural.budgets_2d(false));
+    let refused = |r: &SideViewSave| {
+        let mut f = fresh();
+        let before = f.view.bodies(&f.world);
+        let code = f.view.restore(&mut f.world, r).unwrap_err().code;
+        assert_eq!(f.view.bodies(&f.world), before, "nothing changed");
+        code
+    };
+    // Into a view that is not fresh.
+    assert_eq!(
+        g.view.restore(&mut g.world, &record).unwrap_err().code,
+        "destruction.bad_view_save"
+    );
+    let mut other = record.clone();
+    other.structure = StructureId(7);
+    assert_eq!(refused(&other), "destruction.bad_view_save");
+    let mut twice = record.clone();
+    twice.gone = vec![record.sections[0].pieces[0]];
+    assert_eq!(refused(&twice), "destruction.bad_view_save");
+    let mut unknown = record.clone();
+    unknown.gone = vec![PieceId(999)];
+    assert_eq!(refused(&unknown), "destruction.bad_view_save");
+    let mut far = record.clone();
+    far.sections[0].position = [f32::NAN, 0.0];
+    assert_eq!(refused(&far), "destruction.out_of_range_2d");
+    let mut empty = record.clone();
+    empty.sections.push(SectionSave {
+        pieces: vec![],
+        settled: true,
+        position: [0.0; 2],
+        rotation: 0.0,
+        velocity: [0.0; 2],
+        angular_velocity: 0.0,
+    });
+    assert_eq!(refused(&empty), "destruction.bad_view_save");
+    // Bytes: truncated, trailing, a bad version and a huge count are refused.
+    let bytes = record.encode().unwrap();
+    let decode = |b: &[u8]| SideViewSave::decode(b).unwrap_err().code;
+    assert_eq!(
+        decode(&bytes[..bytes.len() - 1]),
+        "destruction.bad_view_save"
+    );
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(decode(&trailing), "destruction.decode_trailing");
+    let mut version = bytes.clone();
+    version[4] = 9;
+    assert_eq!(decode(&version), "destruction.decode_header");
+    let mut huge = bytes[..21].to_vec();
+    huge.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(decode(&huge), "destruction.bad_view_save");
+}
+
+#[test]
+fn the_view_record_bytes_are_pinned() {
+    use engine_destruction_2d::{SectionSave, SideViewSave};
+    let record = SideViewSave {
+        structure: StructureId(42),
+        changes: 3,
+        sections: vec![SectionSave {
+            pieces: vec![PieceId(3), PieceId(4)],
+            settled: true,
+            position: [1.5, -2.0],
+            rotation: 0.25,
+            velocity: [0.0, 0.0],
+            angular_velocity: 0.0,
+        }],
+        waiting: vec![vec![PieceId(9)]],
+        gone: vec![PieceId(11)],
+    };
+    let bytes = record.encode().unwrap();
+    // Written independently with Python struct:
+    // '<4sBQQ' 'I' ('I' 'II' 'B' '6f') 'I' ('I' 'I') 'I' 'I'
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, VIEW_GOLDEN);
+    assert_eq!(SideViewSave::decode(&bytes).unwrap(), record);
+}
+const VIEW_GOLDEN: &str = "50445631012a00000000000000030000000000000001000000020000000300000004000000010000c03f000000c00000803e000000000000000000000000010000000100000009000000010000000b000000";

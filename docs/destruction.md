@@ -274,7 +274,18 @@ Rows marked built exist; the others are planned. They are shared, undoable comma
   - `StructureDef::content_hash` ignores listing order.
   - Decoding is bounded. Counts are checked against named caps and the bytes left before anything is allocated (a `u32::MAX` count is refused at once), and truncated, trailing, unknown or unsorted data is refused with structured issues.
   - Golden bytes are pinned in `tests/journal.rs`. The journal golden was written independently from this layout with Python `struct`, and it is identical native and on `wasm32-wasip1`.
-- **Not built yet:** the `settled` record (it needs the 3D transform seam) and the journal tail with resume-after-ack (it comes with Phase 4 networking).
+- **Built (`engine_destruction_2d::save`):** the side-view record `SideViewSave` (`PDV1`, version 1) sits beside each structure's diff.
+  - **Contents:** the sections that came loose (sorted pieces, settled or falling, position, rotation, velocity and spin in solver pixels and radians), the sections waiting for a slot in queue order, and the pieces gone. The layout is fixed-width little-endian, with `u32` counts.
+  - **Save and restore:** `SideView2d::save(world)` writes it. `SideView2d::restore(world, record)` puts the sections back into a freshly built view of the same cooked structure, after that structure's `apply_diff`.
+  - **Refusals:** everything is checked before anything changes (`destruction.bad_view_save`, `destruction.out_of_range_2d`). That covers another structure, unknown or repeated pieces, a view that is not fresh, empty sections, non-finite poses, and more falling sections than the cap. Decoding is bounded and refuses truncated, trailing, oversized and other-version data.
+  - **Proof (dollhouse, through the bytes):**
+    - A settled ruin saved and loaded into a fresh world is exactly the same ruin: the same bodies, states, collision boxes and change count 300 ticks later.
+    - A collapse saved mid-fall, with the loose side shoved to over 20 px/s and spinning, loads with the same states, poses, velocity and spin. Two loads of the same bytes continue identically, and it settles with the same pieces standing and fallen as the unsaved run.
+    - The record's golden bytes were written independently with Python `struct`; native and `wasm32-wasip1` agree.
+  - **Exactness:** a section restored in mid-fall is not bit for bit the unsaved continuation, because the solver's contact caches are not saved. Rubble poses can differ slightly.
+  - `DynamicsWorld::set_angular_velocity` was added to the 2D seam for the spin.
+- **Not wired yet:** the runtime (`Destruction2d`), game saves (`engine_save` sections), Studio and MCP do not write or read these records yet. They come with the exported-game wiring.
+- **Not built yet:** the 3D `settled` record (it needs the 3D transform seam) and the journal tail with resume-after-ack (it comes with Phase 4 networking).
 
 ## Render seam (Antigravity's debris proof, hub #2581)
 

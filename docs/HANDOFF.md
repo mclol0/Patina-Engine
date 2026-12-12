@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-51.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Next: the 2D side-view save record, then 2D A rendering.
+- **Current: destruction Phase 1 (hub #2587), items 42-51.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Next: 2D A rendering, then exported-game wiring (with saves).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -572,7 +572,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - golden v2 bytes written independently with Python `struct`, identical on native and wasip1;
       - a loaded structure does not re-report a loose column;
       - the one-pillar floor saved halfway through its sag and loaded from bytes gives way on the same tick, 16. With strain not restored it gives way at 24, so the test catches that.
-    - **Next:** the side-view record (sections falling, waiting and settled, with their poses) so a 2D world restores, then 2D A rendering.
+    - **Side view (`PDV1`, `SideView2d::save` and `restore`):** loose sections (pose, velocity, spin, settled or falling), the waiting queue and gone pieces, restored into a fresh view after `apply_diff`. Everything is checked first.
+    - **Side-view proof:**
+      - a settled ruin reloads exactly;
+      - a collapse saved mid-fall (shoved and spinning) reloads with the same poses and motion, two loads continue identically, and it settles into the same standing and fallen pieces;
+      - the golden is from Python `struct`, identical on native and wasip1;
+      - mutations (velocity or state not restored) fail.
+      - Mid-fall continuation is not bit for bit the unsaved run, because contact caches are not saved; the docs say so.
+    - **Not wired yet:** the `Destruction2d` runtime, `engine_save` game saves, Studio and MCP. They come with the exported-game wiring.
+    - **Next:** 2D A rendering (a game renderer for destruction bodies), then the exported-game wiring that carries these saves.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

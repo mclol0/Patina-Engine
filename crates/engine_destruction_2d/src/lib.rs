@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #[cfg(feature = "ecs")]
 pub mod runtime;
+pub mod save;
 use engine_destruction::{
     Analysis, BondId, Budgets, Hit, Issue, JournalEvent, PieceId, PieceShape, Role, Structure,
     StructureDef, StructureId, journal::DamageKind,
@@ -31,6 +32,7 @@ use engine_destruction::{
 use engine_physics_rapier2d::{
     BodyKind, Collider2d, CompoundBody2d, DynamicsWorld, PART_MASS_KG, Part2d, RigidBody2d, Shape,
 };
+pub use save::{SectionSave, SideViewSave, VIEW_SAVE_VERSION};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Largest pixel coordinate or size the bridge hands the solver.
@@ -753,11 +755,9 @@ impl SideView2d {
         Ok(())
     }
 
-    /// Replace `island`'s fixed bodies with one dynamic section at their centre of mass.
-    fn fall(&mut self, world: &mut DynamicsWorld, island: &[PieceId]) -> Result<(), Issue> {
-        let Some(first) = island.first().copied() else {
-            return Ok(());
-        };
+    /// The dynamic section body for `island` and where its centre of mass is, pixels.
+    fn section_def(&self, island: &[PieceId]) -> Result<(CompoundBody2d, [f32; 2]), Issue> {
+        let first = island.first().copied().unwrap_or(PieceId(0));
         let mass: f64 = island.iter().map(|p| self.pieces[p].mass_kg).sum();
         let centre = [0, 1].map(|a| {
             island
@@ -801,9 +801,8 @@ impl SideView2d {
                 mass_kg,
             });
         }
-        let id = self.section_body(first);
         let body = CompoundBody2d {
-            id: id.clone(),
+            id: self.section_body(first),
             kind: BodyKind::Dynamic,
             parts,
             velocity: [0.0; 2],
@@ -816,6 +815,16 @@ impl SideView2d {
                 "island centre y".into()
             })?,
         ];
+        Ok((body, position))
+    }
+
+    /// Replace `island`'s fixed bodies with one dynamic section at their centre of mass.
+    fn fall(&mut self, world: &mut DynamicsWorld, island: &[PieceId]) -> Result<(), Issue> {
+        if island.is_empty() {
+            return Ok(());
+        }
+        let (body, position) = self.section_def(island)?;
+        let id = body.id.clone();
         for p in island {
             world.remove(&self.piece_body(*p));
         }
