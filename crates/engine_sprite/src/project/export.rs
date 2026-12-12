@@ -704,7 +704,7 @@ fn prepare(
                     {
                         return Err(format!("{sound} changed during export; retry"));
                     }
-                    if let Some(sidecar) = read_sound_sidecar(&root, &sound)? {
+                    if let Some((sidecar, _)) = read_sound_sidecar(&root, &sound)? {
                         source_paths.insert(sidecar);
                     }
                     source_paths.insert(sound);
@@ -887,12 +887,21 @@ pub fn sound_sidecar(sound: &str) -> String {
 }
 
 /// Sound `sound`'s optional sidecar ([`sound_sidecar`]) as export reads it from the project at
-/// `root` (canonical): its path when present, `None` when absent, or why export refuses it, from
-/// the file alone (a symlink, not a file, over the import-metadata limit, or unreadable). Export
-/// copies it without reading its fields; the game ignores fields it cannot read.
-fn read_sound_sidecar(root: &Path, sound: &str) -> Result<Option<String>, String> {
+/// `root` (canonical): its path and bytes when present, `None` when absent, or why export refuses
+/// it, from the file alone (a symlink, not a file, over the import-metadata limit, or
+/// unreadable). It reads at most that limit plus one byte. Export copies it without reading its
+/// fields; the game ignores fields it cannot read.
+fn read_sound_sidecar(root: &Path, sound: &str) -> Result<Option<(String, Vec<u8>)>, String> {
     let sidecar = sound_sidecar(sound);
-    Ok(files::json(root, &sidecar)?.map(|_| sidecar))
+    Ok(files::json(root, &sidecar)?.map(|bytes| (sidecar, bytes)))
+}
+
+/// Sound `sound`'s optional sidecar's bytes as export reads them from the project at `root`
+/// ([`read_sound_sidecar`]): `None` when absent, or why export refuses it, in export's words.
+/// Studio's loop tab reads the sidecar it edits with this, so the two agree on what is usable.
+pub fn sound_sidecar_bytes(root: &Path, sound: &str) -> Result<Option<Vec<u8>>, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    Ok(read_sound_sidecar(&root, sound)?.map(|(_, bytes)| bytes))
 }
 
 /// Why export refuses sound `sound`'s optional sidecar in the project at `root`, in export's

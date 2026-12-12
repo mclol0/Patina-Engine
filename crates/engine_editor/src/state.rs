@@ -6032,7 +6032,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             let mut draft = draft;
             #[cfg(not(target_family = "wasm"))]
             if let Some(root) = &self.files.project_root {
-                draft.relocate(&root.join(new_norm));
+                draft.relocate(root, new_norm);
             }
             self.loop_drafts.insert(new_norm.to_owned(), draft);
         }

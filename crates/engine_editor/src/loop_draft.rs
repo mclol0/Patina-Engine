@@ -11,6 +11,11 @@ pub(crate) struct LoopDraft {
     pub original: Option<String>,
     #[cfg(not(target_family = "wasm"))]
     sidecar: std::path::PathBuf,
+    /// The project and the track's path in it, from which the metadata is read as export reads it.
+    #[cfg(not(target_family = "wasm"))]
+    root: std::path::PathBuf,
+    #[cfg(not(target_family = "wasm"))]
+    sound: String,
     /// Whether this draft wrote a crash-recovery file next to `sidecar`.
     #[cfg(not(target_family = "wasm"))]
     recovery_written: bool,
@@ -30,7 +35,8 @@ impl LoopDraft {
         range: [u64; 2],
         frames: u64,
         original: Option<String>,
-        sidecar: std::path::PathBuf,
+        root: &std::path::Path,
+        sound: &str,
     ) -> Self {
         Self {
             range,
@@ -40,7 +46,9 @@ impl LoopDraft {
             editing: None,
             frames,
             original,
-            sidecar,
+            sidecar: root.join(sound).with_added_extension("meta.json"),
+            root: root.to_path_buf(),
+            sound: sound.to_owned(),
             recovery_written: false,
         }
     }
@@ -127,9 +135,11 @@ impl LoopDraft {
         Some("Edit loop points".into())
     }
     #[cfg(not(target_family = "wasm"))]
-    pub fn relocate(&mut self, audio_path: &std::path::Path) {
+    pub fn relocate(&mut self, root: &std::path::Path, sound: &str) {
         self.forget_recovery();
-        self.sidecar = audio_path.with_added_extension("meta.json");
+        self.sidecar = root.join(sound).with_added_extension("meta.json");
+        self.root = root.to_path_buf();
+        self.sound = sound.to_owned();
     }
     #[cfg(not(target_family = "wasm"))]
     pub fn validate(&self) -> Result<(), String> {
@@ -143,7 +153,7 @@ impl LoopDraft {
     pub fn save(&mut self) -> Result<(), String> {
         use std::io::Write;
         self.validate()?;
-        if read_optional(&self.sidecar)? != self.original {
+        if read_sidecar(&self.root, &self.sound)? != self.original {
             return Err("Audio metadata changed on disk. Reopen the tab to reload it.".into());
         }
         let mut meta: serde_json::Value =
@@ -169,11 +179,17 @@ impl LoopDraft {
         Ok(())
     }
 }
+/// Track `sound`'s audio metadata in the project at `root` as export reads it
+/// ([`engine_sprite::project::export::sound_sidecar_bytes`]): bounded by export's limit,
+/// confined to the project, and refused, in export's words, wherever export refuses it. `None`
+/// when there is none.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn read_optional(path: &std::path::Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+pub(crate) fn read_sidecar(root: &std::path::Path, sound: &str) -> Result<Option<String>, String> {
+    engine_sprite::project::export::sound_sidecar_bytes(root, sound)?
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| NOT_UTF8.to_owned()))
+        .transpose()
 }
+
+/// What the loop tab says of metadata that is not UTF-8, as it said before its read was bounded.
+#[cfg(not(target_family = "wasm"))]
+const NOT_UTF8: &str = "stream did not contain valid UTF-8";

@@ -1,6 +1,6 @@
 //! Asset tabs use the runtime image/clip and audio decoders. Sound loops are authored as
 //! half-open source frame intervals, independent of device sample rate and channel count.
-use crate::loop_draft::{LoopDraft, read_optional};
+use crate::loop_draft::{LoopDraft, read_sidecar};
 use crate::sprite_import::{ImportedSprite, draw_preview};
 use crate::{ProjectItemKind, StudioState};
 use egui::{TextureHandle, Ui};
@@ -41,9 +41,10 @@ struct LoopPanel {
 }
 
 impl LoopPanel {
-    fn load(path: &Path) -> Result<(Self, LoopDraft), String> {
-        let sidecar = path.with_added_extension("meta.json");
-        let original = read_optional(&sidecar)?;
+    /// Track `sound` in the project at `root`, with its metadata read as export reads it.
+    fn load(root: &Path, sound: &str) -> Result<(Self, LoopDraft), String> {
+        let path = root.join(sound);
+        let original = read_sidecar(root, sound)?;
         let meta: Option<AudioLoopMeta> = original
             .as_deref()
             .map(serde_json::from_str)
@@ -57,17 +58,17 @@ impl LoopPanel {
         } else {
             AudioFormat::OggVorbis
         };
-        let sound = decode_audio(
-            &fs::read(path).map_err(|e| e.to_string())?,
+        let decoded = decode_audio(
+            &fs::read(&path).map_err(|e| e.to_string())?,
             format,
             meta.as_ref(),
         )
         .map_err(|e| e.to_string())?;
-        let (start, end) = sound.loop_frames.unwrap_or((0, sound.frames()));
-        let draft = LoopDraft::new([start, end], sound.frames(), original, sidecar);
+        let (start, end) = decoded.loop_frames.unwrap_or((0, decoded.frames()));
+        let draft = LoopDraft::new([start, end], decoded.frames(), original, root, sound);
         Ok((
             Self {
-                sound,
+                sound: decoded,
                 playback: None,
                 error: None,
             },
@@ -187,10 +188,11 @@ impl MediaPreview {
         let Some(project) = &studio.files.project_root else {
             return;
         };
+        let project = project.clone();
         let path = project.join(relative);
         if self.path.as_ref() != Some(&path) {
             self.loaded = Some(if kind == ProjectItemKind::Sound {
-                LoopPanel::load(&path).map(|(s, mut draft)| {
+                LoopPanel::load(&project, relative).map(|(s, mut draft)| {
                     if !studio.loop_drafts.contains_key(relative) {
                         if draft.recover() {
                             studio.log(
@@ -256,7 +258,7 @@ mod tests {
         fs::write(&src, encode_wav(&[0.0; 8], 2, 8000)).unwrap();
         studio.open_project_directory(root).unwrap();
         studio.open_project_file(rel);
-        let (_, mut draft) = LoopPanel::load(&src).unwrap();
+        let (_, mut draft) = LoopPanel::load(root, rel).unwrap();
         draft.edit(0, 1, true);
         draft.edit(0, 2, true);
         draft.finish_drag();
@@ -269,13 +271,13 @@ mod tests {
         assert!(sidecar.is_file(), "dirty loop points need a recovery file");
 
         // Reopened after a crash: the loop comes back unsaved; Discard forgets it.
-        let (_, mut again) = LoopPanel::load(&src).unwrap();
+        let (_, mut again) = LoopPanel::load(root, rel).unwrap();
         assert!(again.recover());
         assert_eq!(again.range, [2, 4]);
         assert!(again.dirty());
         again.discard();
         assert!(!sidecar.exists());
-        let (_, mut fresh) = LoopPanel::load(&src).unwrap();
+        let (_, mut fresh) = LoopPanel::load(root, rel).unwrap();
         assert!(!fresh.recover());
 
         // Saving clears it too.
@@ -310,7 +312,7 @@ mod tests {
             .unwrap();
         let map_before = studio.doc.clone();
         studio.open_project_file(original);
-        let (_, mut draft) = LoopPanel::load(&src).unwrap();
+        let (_, mut draft) = LoopPanel::load(&root, original).unwrap();
         draft.edit(0, 1, true);
         draft.edit(0, 2, true);
         draft.finish_drag();
@@ -357,7 +359,7 @@ mod tests {
             renamed
         );
         assert_eq!(
-            LoopPanel::load(&dst).unwrap().0.sound.loop_frames,
+            LoopPanel::load(&root, renamed).unwrap().0.sound.loop_frames,
             Some((2, 4))
         );
         fs::remove_dir_all(root).unwrap();
@@ -365,9 +367,9 @@ mod tests {
 
     #[test]
     fn loop_preview_and_saved_runtime_sidecar_use_identical_stereo_frame_bounds() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("studio-loop-{}.wav", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let name = format!("studio-loop-{}.wav", std::process::id());
+        let p = dir.join(&name);
         fs::write(
             &p,
             encode_wav(&[0., 0.25, 0.5, -0.5, -0.25, 0.75, 0., 0.], 2, 8000),
@@ -379,7 +381,7 @@ mod tests {
             r#"{"volume_db":-2,"project_tag":"stream","loop_start_secs":0}"#,
         )
         .unwrap();
-        let (panel, mut draft) = LoopPanel::load(&p).unwrap();
+        let (panel, mut draft) = LoopPanel::load(&dir, &name).unwrap();
         draft.range = [1, 3];
         let asset = panel.preview_asset(&draft).unwrap();
         let decoded = decode_audio(&asset.bytes, asset.format, asset.loop_meta.as_ref()).unwrap();
@@ -394,7 +396,7 @@ mod tests {
         assert_eq!(json["volume_db"], -2);
         assert!(json.get("loop_start_secs").is_none());
         assert_eq!(
-            LoopPanel::load(&p).unwrap().0.sound.loop_frames,
+            LoopPanel::load(&dir, &name).unwrap().0.sound.loop_frames,
             Some((1, 3))
         );
         draft.range = [3, 3];
@@ -405,5 +407,158 @@ mod tests {
         assert_eq!(fs::read_to_string(&side).unwrap(), "{}");
         fs::remove_file(side).unwrap();
         fs::remove_file(p).unwrap();
+    }
+    /// The project `dir` with a two-frame track `sounds/bell.wav` and, unless `None`, its
+    /// metadata made by `side` at the path it is given.
+    fn track(dir: &Path, side: Option<Make>) -> &'static str {
+        let rel = "sounds/bell.wav";
+        fs::create_dir_all(dir.join("sounds")).unwrap();
+        fs::write(dir.join(rel), encode_wav(&[0.0; 8], 2, 8000)).unwrap();
+        if let Some(side) = side {
+            side(&dir.join(rel).with_added_extension("meta.json"));
+        }
+        rel
+    }
+
+    /// Makes a track's metadata at the path it is given.
+    type Make<'a> = &'a dyn Fn(&Path);
+
+    /// Metadata of exactly export's 1 MiB limit: a real loop sidecar padded with spaces.
+    fn at_limit(side: &Path) {
+        let mut text = String::from(r#"{"volume_db":-2}"#);
+        let limit = engine_sprite_import::MAX_RECIPE_BYTES;
+        text.extend(std::iter::repeat_n(' ', limit - text.len()));
+        fs::write(side, text).unwrap();
+    }
+
+    /// Metadata one byte over export's limit, which takes no disk space.
+    fn over_limit(side: &Path) {
+        let len = u64::try_from(engine_sprite_import::MAX_RECIPE_BYTES).unwrap() + 1;
+        fs::File::create(side).unwrap().set_len(len).unwrap();
+    }
+
+    /// The loop tab reads a track's metadata as export reads it: bounded by export's limit and
+    /// refused where export refuses it, in export's words, so the tab and export agree. Missing,
+    /// good and at-limit metadata load as before; metadata that does not parse or is not UTF-8
+    /// is refused as before.
+    #[test]
+    fn the_loop_tab_reads_metadata_as_export_does() {
+        use engine_sprite::project::export::sound_sidecar_refusal;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let side = "sounds/bell.wav.meta.json";
+        let loads: [(&str, Option<Make>, f32); 3] = [
+            ("missing", None, 1.0),
+            (
+                "good",
+                Some(&|p| fs::write(p, r#"{"volume_db":-2}"#).unwrap()),
+                0.794_328_2,
+            ),
+            ("at the limit", Some(&at_limit), 0.794_328_2),
+        ];
+        for (what, make, gain) in loads {
+            let dir = tempfile::tempdir().unwrap();
+            let rel = track(dir.path(), make);
+            let (panel, _) = LoopPanel::load(dir.path(), rel).expect(what);
+            assert!((panel.sound.gain - gain).abs() < 1e-6, "{what}");
+            assert_eq!(sound_sidecar_refusal(dir.path(), rel), None, "{what}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("loop.json");
+        fs::write(&real, r#"{"volume_db":-2}"#).unwrap();
+        let refused: [(&str, Make, String, bool); 6] = [
+            (
+                "malformed",
+                &|p| fs::write(p, "{ x").unwrap(),
+                "key must be a string at line 1 column 3".into(),
+                false,
+            ),
+            (
+                "not UTF-8",
+                &|p| fs::write(p, [0xff, 0xfe]).unwrap(),
+                "stream did not contain valid UTF-8".into(),
+                false,
+            ),
+            (
+                "over the limit",
+                &over_limit,
+                format!("{side} exceeds the 1048576-byte sprite import limit"),
+                true,
+            ),
+            (
+                "a folder",
+                &|p| fs::create_dir(p).unwrap(),
+                format!("missing or invalid sprite file: {side}"),
+                true,
+            ),
+            (
+                "a symlink",
+                &|p| symlink(&real, p).unwrap(),
+                format!("sprite project paths may not contain symlinks: {side}"),
+                true,
+            ),
+            (
+                "unreadable",
+                &|p| {
+                    fs::write(p, "{}").unwrap();
+                    fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+                },
+                format!("{side}: Permission denied (os error 13)"),
+                true,
+            ),
+        ];
+        for (what, make, words, export_refuses) in refused {
+            let dir = tempfile::tempdir().unwrap();
+            let rel = track(dir.path(), Some(make));
+            assert_eq!(
+                LoopPanel::load(dir.path(), rel).err(),
+                Some(words.clone()),
+                "{what}"
+            );
+            // Export refuses exactly what the tab refuses for the file itself; it does not read
+            // the fields, so it takes metadata that does not parse or is not UTF-8.
+            assert_eq!(
+                sound_sidecar_refusal(dir.path(), rel),
+                export_refuses.then_some(words),
+                "{what}"
+            );
+            let p = dir.path().join(side);
+            if p.is_file() && !p.is_symlink() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
+
+    /// Saving checks the metadata on disk through the same bounded read: metadata grown over the
+    /// limit since the tab opened is refused without reading it in full, nothing is written, and
+    /// the unsaved loop points stay. Restoring the file lets the save go through; removing
+    /// over-limit metadata lets the tab open again.
+    #[test]
+    fn saving_and_reopening_read_metadata_as_export_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = r#"{"volume_db":-2}"#;
+        let rel = track(dir.path(), Some(&|p| fs::write(p, good).unwrap()));
+        let side = dir.path().join(rel).with_added_extension("meta.json");
+        let (_, mut draft) = LoopPanel::load(dir.path(), rel).unwrap();
+        draft.edit(0, 1, false);
+        over_limit(&side);
+        assert_eq!(
+            draft.save().err().as_deref(),
+            Some("sounds/bell.wav.meta.json exceeds the 1048576-byte sprite import limit")
+        );
+        let len = u64::try_from(engine_sprite_import::MAX_RECIPE_BYTES).unwrap() + 1;
+        assert_eq!(fs::metadata(&side).unwrap().len(), len, "nothing written");
+        assert!(draft.dirty() && draft.range == [1, 4], "the edit stays");
+        fs::write(&side, good).unwrap();
+        draft.save().unwrap();
+        assert!(!draft.dirty());
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&side).unwrap()).unwrap();
+        assert_eq!(saved["loop_start_samples"], 1);
+
+        over_limit(&side);
+        assert!(LoopPanel::load(dir.path(), rel).is_err());
+        fs::remove_file(&side).unwrap();
+        let (panel, draft) = LoopPanel::load(dir.path(), rel).unwrap();
+        assert_eq!((panel.sound.loop_frames, draft.original), (None, None));
     }
 }
