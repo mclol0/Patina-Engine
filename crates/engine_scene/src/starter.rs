@@ -6,10 +6,13 @@
 //! all resolve a starter scene the same way.
 #![forbid(unsafe_code)]
 
+use crate::document::SceneDocument;
+use crate::preview::{ProblemSeverity, SceneValidator, ValidationProblem};
 use crate::{
     ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PrefabDocument, PrefabRegistry,
 };
 use engine_core::{Entity, World};
+use glam::IVec2;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -748,4 +751,137 @@ pub fn clamp_camera(
         axis(target.x, min.x, max.x, half_view.x),
         axis(target.y, min.y, max.y, half_view.y),
     )
+}
+
+/// Studio's built-in scene checks (`S9`): painted terrain and a Player Spawn for scenes that use
+/// the starter pack, entities far outside the painted map, and patrolling characters that cannot
+/// move. Studio's Problems list and MCP's `scene_validate` both run it.
+#[derive(Debug, Default)]
+pub struct StarterSceneValidator;
+
+impl SceneValidator for StarterSceneValidator {
+    fn validate(
+        &self,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        out: &mut Vec<ValidationProblem>,
+    ) {
+        let total_tiles: usize = doc
+            .tile_layers
+            .iter()
+            .filter(|l| l.name != "Collision")
+            .map(|l| l.painted_tile_count())
+            .sum();
+        // Painted terrain and a Player Spawn are conventions of the installed sample pack.
+        let uses_sample_pack = prefabs.get("player.spawn").is_some();
+        if uses_sample_pack && total_tiles == 0 {
+            out.push(ValidationProblem {
+                severity: ProblemSeverity::Warning,
+                message: "No terrain tiles painted yet — select Brush (B) and paint on Ground."
+                    .to_owned(),
+                entity: None,
+                asset_ref: None,
+            });
+        }
+
+        let mut has_player_spawn = false;
+        let (bmin, bmax) = doc
+            .tile_layers
+            .iter()
+            .filter_map(|l| l.painted_tile_bounds())
+            .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
+            .unwrap_or((IVec2::new(-32, -32), IVec2::new(32, 32)));
+        // Unsigned so a tile at i32::MIN cannot overflow `abs`; only a bound, so f32 is enough.
+        let max_extent_tiles = bmin
+            .x
+            .unsigned_abs()
+            .max(bmin.y.unsigned_abs())
+            .max(bmax.x.unsigned_abs().saturating_add(2))
+            .max(bmax.y.unsigned_abs().saturating_add(2))
+            .max(32) as f32;
+        let max_bound = (doc.tile_size.max(1) as f32) * max_extent_tiles;
+
+        for (&id, rec) in &doc.entities {
+            let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+                continue;
+            };
+            if resolved.contains_key("sample.player_spawn")
+                || rec.prefab.as_deref().is_some_and(|p| {
+                    p.eq_ignore_ascii_case("player.spawn")
+                        || p.to_ascii_lowercase().contains("player_spawn")
+                })
+                || resolved
+                    .get("engine.ldtk_entity")
+                    .and_then(|v| v.get("identifier"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|ident| ident == "PlayerSpawn" || ident == "Hero")
+                || resolved
+                    .get("engine.name")
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|nm| nm == "PlayerSpawn" || nm == "Player Spawn")
+            {
+                has_player_spawn = true;
+            }
+
+            let entity_label = resolved
+                .get("engine.name")
+                .and_then(|v| v.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or("Entity");
+
+            if let Some(xy) = resolved
+                .get("engine.transform")
+                .and_then(|v| v.get("xy"))
+                .and_then(Value::as_array)
+            {
+                let x = xy.first().and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let y = xy.get(1).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                if x.abs() > max_bound || y.abs() > max_bound {
+                    out.push(ValidationProblem {
+                        severity: ProblemSeverity::Warning,
+                        message: format!(
+                            "{entity_label} (#{}) is at ({x:.0}, {y:.0}), outside map bounds (±{max_bound:.0} px).",
+                            id.0
+                        ),
+                        entity: Some(id),
+                        asset_ref: None,
+                    });
+                }
+            }
+
+            if let Some(npc) = resolved.get("sample.npc") {
+                let speed = npc.get("walk_speed").and_then(Value::as_f64).unwrap_or(2.0);
+                let mode = npc
+                    .get("patrol_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("idle");
+                let npc_name = npc
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(entity_label);
+                if mode != "idle" && speed <= 0.0001 {
+                    out.push(ValidationProblem {
+                        severity: ProblemSeverity::Warning,
+                        message: format!(
+                            "NPC '{npc_name}' (#{}) has Patrol Pattern '{mode}' but Walk Speed is 0.0.",
+                            id.0
+                        ),
+                        entity: Some(id),
+                        asset_ref: None,
+                    });
+                }
+            }
+        }
+
+        if uses_sample_pack && !has_player_spawn {
+            out.push(ValidationProblem {
+                severity: ProblemSeverity::Warning,
+                message: "No 'Player Spawn' placed in scene — Play mode will spawn a temporary actor at (0, 0).".to_owned(),
+                entity: None,
+                asset_ref: Some("player.spawn".to_owned()),
+            });
+        }
+    }
 }

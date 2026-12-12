@@ -1,19 +1,23 @@
-//! Import checks for sprites and tilemaps placed in a scene, for Studio's Problems list.
+//! Project checks for a scene's assets, shared by Studio's Problems list and MCP's
+//! `scene_validate`: imported sprites and tilemaps, and LDtk entities' sprite references.
 //!
 //! An entity's `engine.sprite_source` / `engine.tile_source` names an Aseprite file or
 //! `.sprite.json` that is imported when drawn. A broken import (missing file, bad settings, a
 //! clip that no longer exists) used to show only as a blank entity. The check is the same one
-//! MCP placement uses ([`engine_sprite::project::binding_sources`]), and its result is kept
+//! MCP placement uses ([`crate::project::binding_sources`]), and its result is kept
 //! until one of the files it read changes, so validating again is cheap.
-use engine_scene::sprite_source::{SpriteSource, TileSource};
+use engine_scene::preview::{ProblemSeverity, SceneValidator, ValidationProblem, validate_scene};
+use engine_scene::sprite_source::{self, SpriteSource, TileSource};
+use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// A file's modification time and size, or `None` if it is missing.
-pub(crate) type Stamp = Option<(SystemTime, u64)>;
+pub type Stamp = Option<(SystemTime, u64)>;
 
-pub(crate) fn stamp(file: &Path) -> Stamp {
+pub fn stamp(file: &Path) -> Stamp {
     let m = std::fs::metadata(file).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
@@ -21,10 +25,10 @@ pub(crate) fn stamp(file: &Path) -> Stamp {
 /// A file changed this recently may change again within its timestamp's resolution without
 /// its size changing, or may have been written while it was being read, so a stamp taken
 /// then cannot prove the file unchanged later.
-pub(crate) const SETTLE: Duration = Duration::from_secs(2);
+pub const SETTLE: Duration = Duration::from_secs(2);
 
 /// Whether every stamp in `files` is old enough, at `read_at`, to detect the next change.
-pub(crate) fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
+pub fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
     files.iter().all(|(_, t)| match t {
         Some((modified, _)) => read_at
             .duration_since(*modified)
@@ -35,7 +39,7 @@ pub(crate) fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
 
 /// The files whose change could fix a failed import: the source, its import settings and the
 /// folder holding them (which changes when a missing file appears).
-pub(crate) fn failure_watch(root: &Path, source: &str) -> Vec<(PathBuf, Stamp)> {
+pub fn failure_watch(root: &Path, source: &str) -> Vec<(PathBuf, Stamp)> {
     let source = root.join(source);
     let mut sidecar = source.clone().into_os_string();
     sidecar.push(".import.json");
@@ -63,9 +67,10 @@ struct Checked {
     used: bool,
 }
 
-/// Cached import checks for one project.
+/// Cached import checks for one project. Keep one across validations so unchanged imports are
+/// not imported again.
 #[derive(Default)]
-pub(crate) struct ImportChecks {
+pub struct ImportChecks {
     root: PathBuf,
     entries: HashMap<String, Checked>,
 }
@@ -95,7 +100,7 @@ impl ImportChecks {
         );
         let root = self.root.clone();
         self.check(key, &sprite.source, || {
-            engine_sprite::project::binding_sources(&root, sprite)
+            crate::project::binding_sources(&root, sprite)
         })
     }
 
@@ -107,7 +112,7 @@ impl ImportChecks {
         );
         let root = self.root.clone();
         self.check(key, &tile.source, || {
-            engine_sprite::project::tile_sources(&root, tile)
+            crate::project::tile_sources(&root, tile)
         })
     }
 
@@ -144,6 +149,92 @@ impl ImportChecks {
         );
         error
     }
+}
+
+/// Everything Studio's Problems list shows for `doc`: [`validate_scene`] with `validators`
+/// (Studio passes its registered validators, by default
+/// [`engine_scene::starter::StarterSceneValidator`]), then, when the scene belongs to a project
+/// at `root`, [`asset_problems`]. MCP's `scene_validate` calls this too.
+pub fn scene_problems(
+    root: Option<&Path>,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    validators: &[&dyn SceneValidator],
+    checks: &mut ImportChecks,
+) -> Vec<ValidationProblem> {
+    let mut problems = validate_scene(doc, registry, prefabs, validators);
+    if let Some(root) = root.filter(|r| r.exists()) {
+        asset_problems(root, doc, registry, prefabs, checks, &mut problems);
+    }
+    problems
+}
+
+/// Asset problems in `doc`, whose project is `root`: imported sprites and tilemaps that cannot
+/// be drawn, and LDtk entities whose `sprite` or `sheet` names a PNG the project lacks. Studio's
+/// Problems list and MCP's `scene_validate` both add these after
+/// [`engine_scene::preview::validate_scene`].
+pub fn asset_problems(
+    root: &Path,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    checks: &mut ImportChecks,
+    out: &mut Vec<ValidationProblem>,
+) {
+    checks.begin(root);
+    for (&id, rec) in &doc.entities {
+        let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+            continue;
+        };
+        // Imported sprites and tilemaps: report what the viewport cannot draw.
+        let reference = if let Some(t) = resolved.get(sprite_source::TILE_COMPONENT) {
+            serde_json::from_value::<TileSource>(t.clone())
+                .ok()
+                .map(|t| (t.source.clone(), checks.tile(&t)))
+        } else {
+            resolved
+                .get(sprite_source::COMPONENT)
+                .and_then(|v| serde_json::from_value::<SpriteSource>(v.clone()).ok())
+                .map(|s| (s.source.clone(), checks.sprite(&s)))
+        };
+        if let Some((source, Some(error))) = reference {
+            out.push(ValidationProblem {
+                severity: ProblemSeverity::Warning,
+                message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
+                entity: Some(id),
+                asset_ref: Some(source),
+            });
+        }
+        let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
+            continue;
+        };
+        let ident = ldtk_ent
+            .get("identifier")
+            .and_then(Value::as_str)
+            .unwrap_or("Entity");
+        let fields = ldtk_ent.get("fields");
+        for (field, what) in [("sprite", "prop sprite"), ("sheet", "sprite sheet")] {
+            if let Some(stem) = fields
+                .and_then(|f| f.get(field))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && engine_scene::project_path::find_project_png(root, stem, false).is_none()
+            {
+                out.push(ValidationProblem {
+                    severity: ProblemSeverity::Warning,
+                    message: format!(
+                        "{ident} (#{}) references missing {what} `{stem}.png` under `{}`.",
+                        id.0,
+                        root.display()
+                    ),
+                    entity: Some(id),
+                    asset_ref: Some(format!("{stem}.png")),
+                });
+            }
+        }
+    }
+    checks.finish();
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

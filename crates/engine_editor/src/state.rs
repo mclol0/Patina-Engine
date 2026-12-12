@@ -17,7 +17,6 @@ use engine_scene::{
     ComponentRegistry, DeleteEntityCommand, LdtkEntityMeta, PaintTileCommand, PlaceEntityCommand,
     PrefabRegistry, PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind,
     SceneSdkError, SceneValidator, SetPropertyCommand, UndoStack, ValidationProblem,
-    validate_scene,
 };
 use engine_script::{
     InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
@@ -343,135 +342,8 @@ pub trait EditorPlugin {
 }
 
 /// Built-in Studio validator checking spawn presence, map bounds, and NPC patrol sanity (`S9`).
-#[derive(Debug, Default)]
-pub struct StudioSceneValidator;
-
-impl SceneValidator for StudioSceneValidator {
-    fn validate(
-        &self,
-        doc: &SceneDocument,
-        registry: &ComponentRegistry,
-        prefabs: &PrefabRegistry,
-        out: &mut Vec<ValidationProblem>,
-    ) {
-        let total_tiles: usize = doc
-            .tile_layers
-            .iter()
-            .filter(|l| l.name != "Collision")
-            .map(|l| l.painted_tile_count())
-            .sum();
-        // Painted terrain and a Player Spawn are conventions of the installed sample pack.
-        let uses_sample_pack = prefabs.get("player.spawn").is_some();
-        if uses_sample_pack && total_tiles == 0 {
-            out.push(ValidationProblem {
-                severity: ProblemSeverity::Warning,
-                message: "No terrain tiles painted yet — select Brush (B) and paint on Ground."
-                    .to_owned(),
-                entity: None,
-                asset_ref: None,
-            });
-        }
-
-        let mut has_player_spawn = false;
-        let (bmin, bmax) = doc
-            .tile_layers
-            .iter()
-            .filter_map(|l| l.painted_tile_bounds())
-            .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
-            .unwrap_or((IVec2::new(-32, -32), IVec2::new(32, 32)));
-        // Unsigned so a tile at i32::MIN cannot overflow `abs`; only a bound, so f32 is enough.
-        let max_extent_tiles = bmin
-            .x
-            .unsigned_abs()
-            .max(bmin.y.unsigned_abs())
-            .max(bmax.x.unsigned_abs().saturating_add(2))
-            .max(bmax.y.unsigned_abs().saturating_add(2))
-            .max(32) as f32;
-        let max_bound = (doc.tile_size.max(1) as f32) * max_extent_tiles;
-
-        for (&id, rec) in &doc.entities {
-            let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
-                continue;
-            };
-            if resolved.contains_key("sample.player_spawn")
-                || rec.prefab.as_deref().is_some_and(|p| {
-                    p.eq_ignore_ascii_case("player.spawn")
-                        || p.to_ascii_lowercase().contains("player_spawn")
-                })
-                || resolved
-                    .get("engine.ldtk_entity")
-                    .and_then(|v| v.get("identifier"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|ident| ident == "PlayerSpawn" || ident == "Hero")
-                || resolved
-                    .get("engine.name")
-                    .and_then(|v| v.get("value"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|nm| nm == "PlayerSpawn" || nm == "Player Spawn")
-            {
-                has_player_spawn = true;
-            }
-
-            let entity_label = resolved
-                .get("engine.name")
-                .and_then(|v| v.get("value"))
-                .and_then(Value::as_str)
-                .unwrap_or("Entity");
-
-            if let Some(xy) = resolved
-                .get("engine.transform")
-                .and_then(|v| v.get("xy"))
-                .and_then(Value::as_array)
-            {
-                let x = xy.first().and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let y = xy.get(1).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                if x.abs() > max_bound || y.abs() > max_bound {
-                    out.push(ValidationProblem {
-                        severity: ProblemSeverity::Warning,
-                        message: format!(
-                            "{entity_label} (#{}) is at ({x:.0}, {y:.0}), outside map bounds (±{max_bound:.0} px).",
-                            id.0
-                        ),
-                        entity: Some(id),
-                        asset_ref: None,
-                    });
-                }
-            }
-
-            if let Some(npc) = resolved.get("sample.npc") {
-                let speed = npc.get("walk_speed").and_then(Value::as_f64).unwrap_or(2.0);
-                let mode = npc
-                    .get("patrol_mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("idle");
-                let npc_name = npc
-                    .get("display_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(entity_label);
-                if mode != "idle" && speed <= 0.0001 {
-                    out.push(ValidationProblem {
-                        severity: ProblemSeverity::Warning,
-                        message: format!(
-                            "NPC '{npc_name}' (#{}) has Patrol Pattern '{mode}' but Walk Speed is 0.0.",
-                            id.0
-                        ),
-                        entity: Some(id),
-                        asset_ref: None,
-                    });
-                }
-            }
-        }
-
-        if uses_sample_pack && !has_player_spawn {
-            out.push(ValidationProblem {
-                severity: ProblemSeverity::Warning,
-                message: "No 'Player Spawn' placed in scene — Play mode will spawn a temporary actor at (0, 0).".to_owned(),
-                entity: None,
-                asset_ref: Some("player.spawn".to_owned()),
-            });
-        }
-    }
-}
+/// It lives with the starter pack so MCP's `scene_validate` runs the same checks.
+pub use engine_scene::starter::StarterSceneValidator as StudioSceneValidator;
 
 /// Interactive onboarding checklist tracking the E1 5-minute creator flow.
 #[derive(Debug, Clone, Default)]
@@ -1070,7 +942,7 @@ pub struct StudioState {
     pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
     /// Cached import checks for the scene's imported sprites and tilemaps (Problems list).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) import_checks: crate::import_checks::ImportChecks,
+    pub(crate) import_checks: engine_sprite::project_checks::ImportChecks,
     /// Recent projects & scenes shown on the Start Screen (`studio-workspace.md` §1).
     pub recent_projects: Vec<RecentProjectEntry>,
     /// Search filter on the Start Screen (`"Search templates and tutorials"`).
@@ -1244,100 +1116,27 @@ impl StudioState {
     /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
-        self.problems = validate_scene(&self.doc, &self.registry, &self.prefabs, &refs);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.problems =
+                engine_scene::validate_scene(&self.doc, &self.registry, &self.prefabs, &refs);
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        self.validate_external_entity_assets();
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn validate_external_entity_assets(&mut self) {
-        let root_opt = self.files.project_root.clone().or_else(|| {
-            self.scene_path
-                .exists()
-                .then(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path))
-        });
-        let Some(root) = root_opt else {
-            return;
-        };
-        if !root.exists() {
-            return;
+        {
+            let root = self.files.project_root.clone().or_else(|| {
+                self.scene_path
+                    .exists()
+                    .then(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path))
+            });
+            self.problems = engine_sprite::project_checks::scene_problems(
+                root.as_deref(),
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+                &refs,
+                &mut self.import_checks,
+            );
         }
-        self.import_checks.begin(&root);
-        for (&id, rec) in &self.doc.entities {
-            let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) else {
-                continue;
-            };
-            // Imported sprites and tilemaps: report what the viewport cannot draw.
-            let reference =
-                if let Some(t) = resolved.get(engine_scene::sprite_source::TILE_COMPONENT) {
-                    serde_json::from_value::<engine_scene::sprite_source::TileSource>(t.clone())
-                        .ok()
-                        .map(|t| (t.source.clone(), self.import_checks.tile(&t)))
-                } else {
-                    resolved
-                        .get(engine_scene::sprite_source::COMPONENT)
-                        .and_then(|v| {
-                            serde_json::from_value::<engine_scene::sprite_source::SpriteSource>(
-                                v.clone(),
-                            )
-                            .ok()
-                        })
-                        .map(|s| (s.source.clone(), self.import_checks.sprite(&s)))
-                };
-            if let Some((source, Some(error))) = reference {
-                self.problems.push(ValidationProblem {
-                    severity: ProblemSeverity::Warning,
-                    message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
-                    entity: Some(id),
-                    asset_ref: Some(source),
-                });
-            }
-            let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
-                continue;
-            };
-            let ident = ldtk_ent
-                .get("identifier")
-                .and_then(Value::as_str)
-                .unwrap_or("Entity");
-            let fields = ldtk_ent.get("fields");
-            if let Some(prop_stem) = fields
-                .and_then(|f| f.get("sprite"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                && crate::viewport_gpu::find_external_png_in_project(&root, prop_stem, false)
-                    .is_none()
-            {
-                self.problems.push(ValidationProblem {
-                    severity: ProblemSeverity::Warning,
-                    message: format!(
-                        "{ident} (#{}) references missing prop sprite `{prop_stem}.png` under `{}`.",
-                        id.0,
-                        root.display()
-                    ),
-                    entity: Some(id),
-                    asset_ref: Some(format!("{prop_stem}.png")),
-                });
-            }
-            if let Some(sheet_stem) = fields
-                .and_then(|f| f.get("sheet"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                && crate::viewport_gpu::find_external_png_in_project(&root, sheet_stem, false)
-                    .is_none()
-            {
-                self.problems.push(ValidationProblem {
-                    severity: ProblemSeverity::Warning,
-                    message: format!(
-                        "{ident} (#{}) references missing sprite sheet `{sheet_stem}.png` under `{}`.",
-                        id.0,
-                        root.display()
-                    ),
-                    entity: Some(id),
-                    asset_ref: Some(format!("{sheet_stem}.png")),
-                });
-            }
-        }
-        self.import_checks.finish();
     }
 
     /// Window title reflecting Patina Studio branding, scene name, dirty marker, and Play state.

@@ -81,6 +81,16 @@ pub enum ProblemSeverity {
     Error,
 }
 
+impl ProblemSeverity {
+    /// Stable lowercase name, as MCP's `scene_validate` reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// Actionable diagnostic returned by a `SceneValidator` (`EDITOR_DESIGN.md` `S9`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationProblem {

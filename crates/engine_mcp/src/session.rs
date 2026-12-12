@@ -160,6 +160,7 @@ pub struct Session {
     materials: crate::material::Materials,
     sprites: crate::sprite::Sprites,
     retries: VecDeque<Retry>,
+    import_checks: engine_sprite::project_checks::ImportChecks,
 }
 impl Session {
     pub fn open(
@@ -242,6 +243,7 @@ impl Session {
             materials: Default::default(),
             sprites: Default::default(),
             retries: VecDeque::new(),
+            import_checks: Default::default(),
         })
     }
     pub fn executable(&self) -> bool {
@@ -497,6 +499,17 @@ impl Session {
                 Ok(
                     json!({"properties":self.doc.properties,"fields":fields,"revision":self.history.revision().to_string()}),
                 )
+            }
+            "scene_validate" => {
+                let _: Empty = arguments(args)?;
+                let problems = crate::validate::scene_problems(
+                    &self.root,
+                    &self.doc,
+                    &self.registry,
+                    &self.prefabs,
+                    &mut self.import_checks,
+                );
+                Ok(crate::validate::report(&problems, self.history.revision()))
             }
             "scene_summary" => {
                 use std::ops::Bound::{Excluded, Unbounded};

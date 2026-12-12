@@ -103,6 +103,112 @@ pub fn confined_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
+#[cfg(not(target_family = "wasm"))]
+/// Resolves a project PNG asset (`"stone_house"`, `"player"`, or `"../assets/tiles/town_tiles.png"`),
+/// preferring `1×` non-`/hd/` textures unless `wants_hd` is true.
+pub fn find_project_png(root: &Path, stem_or_rel: &str, wants_hd: bool) -> Option<PathBuf> {
+    let trimmed = stem_or_rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_with_ext = if trimmed.to_ascii_lowercase().ends_with(".png") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.png")
+    };
+
+    let direct = root.join(&rel_with_ext);
+    if direct.is_file() {
+        return Some(direct);
+    }
+
+    let base = Path::new(&rel_with_ext).file_name()?.to_str()?;
+    let mut candidates = Vec::new();
+    collect_files_by_name_recursive(root, base, 6, &mut candidates);
+    if candidates.is_empty() && !trimmed.contains('/') && !trimmed.contains('\\') {
+        let alt = format!("npc_{base}");
+        collect_files_by_name_recursive(root, &alt, 6, &mut candidates);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let norm_rel = rel_with_ext
+        .replace('\\', "/")
+        .trim_start_matches("../")
+        .to_ascii_lowercase();
+    candidates.sort_by_key(|cand| {
+        let norm_c = cand
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let is_hd = norm_c.contains("/hd/") || norm_c.contains("@2x");
+        let is_raw_art_source = norm_c.contains("/art/")
+            || norm_c.contains("/art-tests/")
+            || norm_c.contains("/source/")
+            || norm_c.contains("/mannequin/")
+            || norm_c.contains("/masks/")
+            || norm_c.contains("/candidates/")
+            || norm_c.contains("/rejected/");
+        let in_runtime_asset_dir = norm_c.contains("/sprites/")
+            || norm_c.contains("/props/")
+            || norm_c.contains("/tiles/");
+        let hd_mismatch = usize::from(is_hd != wants_hd);
+        let raw_art_penalty = usize::from(is_raw_art_source);
+        let runtime_dir_penalty = usize::from(!in_runtime_asset_dir);
+        let missing_sidecar_penalty = usize::from(
+            !trimmed.contains('/')
+                && !trimmed.contains('\\')
+                && norm_c.contains("/sprites/")
+                && !cand.with_extension("json").is_file(),
+        );
+        let suffix_mismatch = usize::from(!norm_c.ends_with(&norm_rel));
+        let depth = cand.components().count();
+        (
+            hd_mismatch,
+            raw_art_penalty,
+            runtime_dir_penalty,
+            missing_sidecar_penalty,
+            suffix_mismatch,
+            depth,
+            norm_c,
+        )
+    });
+    candidates.into_iter().next()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn collect_files_by_name_recursive(
+    dir: &Path,
+    target_name: &str,
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                out.push(p);
+            }
+        } else if p.is_dir()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.') && n != "target")
+        {
+            collect_files_by_name_recursive(&p, target_name, max_depth - 1, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

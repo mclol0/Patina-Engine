@@ -258,3 +258,5 @@ mod tests {
 
 #[cfg(all(feature = "import-authoring", not(target_family = "wasm")))]
 pub mod project;
+#[cfg(all(feature = "import-authoring", not(target_family = "wasm")))]
+pub mod project_checks;

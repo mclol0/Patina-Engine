@@ -14,7 +14,7 @@ pub use selection::TileStamp;
 mod draft_recovery;
 // Uses the native-only sprite importer, like the viewport renderer.
 #[cfg(not(target_arch = "wasm32"))]
-mod import_checks;
+pub(crate) use engine_sprite::project_checks as import_checks;
 mod loop_draft;
 pub mod state;
 mod triggers;

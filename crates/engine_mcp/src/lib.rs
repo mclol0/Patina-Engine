@@ -18,6 +18,7 @@ mod schema;
 mod session;
 mod sprite;
 mod timeline;
+mod validate;
 
 use engine_scene::ComponentRegistry;
 use std::{
