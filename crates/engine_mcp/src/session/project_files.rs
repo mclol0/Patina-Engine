@@ -4,7 +4,7 @@
 use super::{Session, ToolResult, arguments, failure};
 use engine_scene::SceneSdkError;
 use engine_scene::file_ops::{self, ProjectFileHost};
-use engine_scene::project_files::{ProjectExplorerState, ProjectItemKind};
+use engine_scene::project_files::{MapReferences, ProjectExplorerState, ProjectItemKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -75,6 +75,16 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             path,
             "Use a project-relative path without `..`, an absolute root or a link out of the project.",
         ),
+        SceneSdkError::MapReference { code, map, reason } => {
+            let mut out = failure(
+                code,
+                reason,
+                path,
+                "Fix, move or open the map named in `map`, then retry; nothing was changed.",
+            );
+            out["map"] = json!(map);
+            out
+        }
         SceneSdkError::Io(message) => failure(
             "file_operation_refused",
             message,
@@ -88,6 +98,22 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             "Read project_files and scene_validate, then retry.",
         ),
     }
+}
+
+/// The maps a rename re-points, for the result: the open map's entities as `references` (as
+/// before), and every map with its entities and whether it is rewritten on disk.
+fn listed(open_map: &str, maps: &[MapReferences]) -> (Vec<String>, Vec<Value>) {
+    let ids = |m: &MapReferences| m.entities.iter().map(u64::to_string).collect::<Vec<_>>();
+    let open = maps
+        .iter()
+        .find(|m| m.map == open_map && m.disk.is_none())
+        .map(ids)
+        .unwrap_or_default();
+    let all = maps
+        .iter()
+        .map(|m| json!({"map": m.map, "entities": ids(m), "on_disk": m.disk.is_some()}))
+        .collect();
+    (open, all)
 }
 
 fn required<'a>(value: Option<&'a String>, name: &str) -> Result<&'a str, Value> {
@@ -123,6 +149,15 @@ impl ProjectFileHost for Session {
         !file_ops::script_dependents(&self.doc, &self.registry, &self.prefabs, rel).is_empty()
     }
 
+    // MCP holds one map, the open one; every other map is on disk.
+    fn held_maps(&self, script: &str) -> Vec<MapReferences> {
+        vec![MapReferences {
+            map: self.active_map(),
+            entities: file_ops::script_reference_targets(&self.doc, script),
+            disk: None,
+        }]
+    }
+
     // Refusals are returned as structured errors instead of a banner.
     fn refused(&mut self, _banner: String) {}
 
@@ -133,12 +168,16 @@ impl ProjectFileHost for Session {
         old: &str,
         new: &str,
         kind: ProjectItemKind,
-        restrict: Option<&[u64]>,
-    ) -> Vec<u64> {
+        restrict: Option<&[MapReferences]>,
+    ) -> Vec<MapReferences> {
         if kind == ProjectItemKind::MapScene && self.active_map() == old {
             self.relative = new.into();
             self.path = self.root.join(new);
         }
+        let map = self.active_map();
+        let Some(restrict) = file_ops::restriction(restrict, &map) else {
+            return Vec::new();
+        };
         self.gesture = self.gesture.wrapping_add(1);
         let (updated, failed) = file_ops::point_script_references(
             &mut self.doc,
@@ -153,10 +192,15 @@ impl ProjectFileHost for Session {
         for (entity, error) in failed {
             self.file_warnings.push(json!({
                 "entity": entity.to_string(),
+                "map": map,
                 "message": format!("Entity {entity} still points at `{old}`: {error}. Set its script by hand."),
             }));
         }
-        updated
+        vec![MapReferences {
+            map,
+            entities: updated,
+            disk: None,
+        }]
     }
 
     fn removed(&mut self, _rel: &str) {}
@@ -251,34 +295,27 @@ impl Session {
                 };
                 let new = target.map_err(|e| refusal(&e, arg))?;
                 let old = path.trim().replace('\\', "/");
-                if a.dry_run {
-                    if old != new {
-                        file_ops::check_relocate(self, &old, &new).map_err(|e| refusal(&e, arg))?;
-                    }
-                    let refs = file_ops::script_reference_targets(&self.doc, &old);
-                    let refs: Vec<String> = refs.iter().map(u64::to_string).collect();
-                    (
-                        "Move or rename file",
-                        json!({"path": old, "new_path": new, "references": refs}),
-                    )
+                let open_map = self.active_map();
+                let maps = if old == new {
+                    Vec::new()
+                } else if a.dry_run {
+                    file_ops::check_relocate(self, &old, &new).map_err(|e| refusal(&e, arg))?;
+                    file_ops::preview_references(self, &old, &new).map_err(|e| refusal(&e, arg))?
                 } else {
-                    let refs = if old == new {
-                        Vec::new()
-                    } else {
-                        file_ops::rename_or_move(self, &old, &new).map_err(|e| refusal(&e, arg))?;
-                        match self.files.file_undo_stack.last() {
-                            Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
-                                updated_entities,
-                                ..
-                            }) => updated_entities.iter().map(u64::to_string).collect(),
-                            _ => Vec::new(),
-                        }
-                    };
-                    (
-                        "Move or rename file",
-                        json!({"path": old, "new_path": new, "references": refs}),
-                    )
-                }
+                    file_ops::rename_or_move(self, &old, &new).map_err(|e| refusal(&e, arg))?;
+                    match self.files.file_undo_stack.last() {
+                        Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
+                            references,
+                            ..
+                        }) => references.clone(),
+                        _ => Vec::new(),
+                    }
+                };
+                let (refs, maps) = listed(&open_map, &maps);
+                (
+                    "Move or rename file",
+                    json!({"path": old, "new_path": new, "references": refs, "maps": maps}),
+                )
             }
             Op::Trash => {
                 let path = required(a.path.as_ref(), "path")?;

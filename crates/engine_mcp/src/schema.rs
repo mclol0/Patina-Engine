@@ -188,7 +188,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_file_edit",
-            description: "Studio's Files-panel operations: create a script, rename, move, move to the project's Trash (recoverable, never deleted) and Undo File Action. A renamed or moved script is re-pointed in the open map as an undoable, unsaved scene edit. Paths stay inside the project. Supports dry_run.",
+            description: "Studio's Files-panel operations: create a script, rename, move, move to the project's Trash (recoverable, never deleted) and Undo File Action. A renamed or moved script is re-pointed in every map (open ones unsaved, others on disk). Paths stay inside the project. Supports dry_run.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo"]},"path":string(),"new_name":string(),"folder":string()}),

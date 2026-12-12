@@ -173,6 +173,27 @@ pub enum PendingFileDialog {
     },
 }
 
+/// The `patina.behavior.asset` references a script rename re-pointed in one map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapReferences {
+    /// Project-relative path of the map.
+    pub map: String,
+    /// Scene entities re-pointed, in id order.
+    pub entities: Vec<u64>,
+    /// Set when the map was not open and was rewritten on disk.
+    pub disk: Option<DiskRewrite>,
+}
+
+/// A map file a rename rewrote on disk: its text before and after. Undo File Action writes
+/// `before` back while the file still holds `after`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskRewrite {
+    /// The file's text before the rename.
+    pub before: String,
+    /// The text the rename wrote.
+    pub after: String,
+}
+
 /// Reversible file-explorer operation record (`Undo` restores disk file, tree entry, tab, and references).
 #[derive(Debug, Clone)]
 pub enum FileUndoRecord {
@@ -191,8 +212,9 @@ pub enum FileUndoRecord {
         old_rel: String,
         /// New canonical project-relative path.
         new_rel: String,
-        /// `SceneEntityId`s whose `patina.behavior.asset` was updated from `old_rel` to `new_rel`.
-        updated_entities: Vec<u64>,
+        /// The maps whose `patina.behavior.asset` references were re-pointed from `old_rel` to
+        /// `new_rel`, in path order.
+        references: Vec<MapReferences>,
         /// Whether a file was moved on disk under `project_root`.
         moved_disk: bool,
     },

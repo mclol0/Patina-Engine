@@ -560,10 +560,12 @@ impl SceneDocument {
     /// Parses and migrates a `SceneDocument` from JSON text.
     pub fn from_json(json_str: &str) -> Result<Self, SceneSdkError> {
         let mut raw: Value = serde_json::from_str(json_str)?;
+        // A version beyond `u32` is from no Patina this build knows: unsupported, never wrapped
+        // into a small one.
         let version = raw
             .get("schema_version")
             .and_then(Value::as_u64)
-            .unwrap_or(1) as u32;
+            .map_or(1, |v| u32::try_from(v).unwrap_or(u32::MAX));
         if version > SCENE_SCHEMA_VERSION {
             return Err(SceneSdkError::UnsupportedSchemaVersion {
                 found: version,

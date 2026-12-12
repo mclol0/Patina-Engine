@@ -2,18 +2,50 @@
 //! shared by Studio and MCP so both change a project the same way.
 //!
 //! The operations work on a [`ProjectExplorerState`] (the project's file list, its tabs and its
-//! file undo records) and on disk. What else the caller holds open (script drafts, the open map
-//! and its undo stack) is reached through [`ProjectFileHost`]. A renamed or moved script is
-//! re-pointed in the open map by [`point_script_references`]: scene edits on the map's own undo
-//! stack, leaving the map unsaved. Maps that are not open are not rewritten.
+//! file undo records) and on disk. What else the caller holds open (script drafts, the maps it
+//! holds and their undo stacks) is reached through [`ProjectFileHost`].
+//!
+//! A renamed or moved script is re-pointed in every project map that uses it. A map the host
+//! holds (Studio's open map and maps in other tabs, MCP's open map) gets scene edits on its own
+//! undo stack ([`point_script_references`]): one step per map, left unsaved. Every other map in
+//! the project's file list is rewritten on disk: read (a regular file of at most
+//! [`MAX_REFERENCE_MAP_BYTES`]), parsed as a scene, and changed only in the references' text, the
+//! rest of the file byte for byte. A map that cannot be read, or cannot be parsed and mentions the
+//! script, refuses the whole operation before anything changes ([`MAP_UNREADABLE`],
+//! [`MAP_UNPARSEABLE`]), as does a map that changed on disk between reading and writing
+//! ([`MAP_CHANGED`]). Undo File Action writes the text back while the file still holds what the
+//! rename wrote, and otherwise re-points the same entities back in the file as it is now.
 use crate::command_bus::SceneEdit;
 use crate::project_files::{
-    FileUndoRecord, ProjectExplorerState, ProjectFileEntry, ProjectItemKind,
+    DiskRewrite, FileUndoRecord, MapReferences, ProjectExplorerState, ProjectFileEntry,
+    ProjectItemKind,
 };
 use crate::{
     ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError, UndoStack,
 };
 use serde_json::Value;
+
+/// Largest map file a script rename reads to re-point its references, in bytes: the size MCP
+/// opens a scene at. A policy limit; a larger map refuses the rename ([`MAP_UNREADABLE`]).
+pub const MAX_REFERENCE_MAP_BYTES: u64 = 32 << 20;
+
+/// A project map could not be read (missing permission, not a regular file, a link, too large,
+/// not UTF-8), so whether it uses the script is unknown.
+pub const MAP_UNREADABLE: &str = "project.references.map_unreadable";
+/// A project map that mentions the script is not a scene this build can read.
+pub const MAP_UNPARSEABLE: &str = "project.references.map_unparseable";
+/// A reference could not be found in the map's text (written with JSON escapes) to change it
+/// alone.
+pub const MAP_REFERENCE_NOT_LOCATED: &str = "project.references.not_located";
+/// A map changed on disk after it was read for the operation.
+pub const MAP_CHANGED: &str = "project.references.map_changed";
+/// Writing a map failed; the maps already written were put back.
+pub const MAP_WRITE_FAILED: &str = "project.references.write_failed";
+
+/// Above this many occurrences of a script's path in one map's text, a reference the first try
+/// cannot change is not searched for one by one ([`MAP_REFERENCE_NOT_LOCATED`]).
+#[cfg(not(target_family = "wasm"))]
+const MAX_LOCATE_CANDIDATES: usize = 256;
 
 /// What a project file operation needs from the program holding the project open.
 pub trait ProjectFileHost {
@@ -27,20 +59,26 @@ pub trait ProjectFileHost {
     fn script_source(&self, rel: &str) -> Option<String>;
     /// Whether an entity in the open map still uses `rel` as its script.
     fn has_dependents(&self, rel: &str) -> bool;
+    /// Every map the host holds in memory (the open map first, then maps in other tabs), each
+    /// with the entities whose own `patina.behavior.asset` is `script` (see
+    /// [`script_reference_targets`]). These are re-pointed by [`Self::relocated`]; every other
+    /// map is rewritten on disk.
+    fn held_maps(&self, script: &str) -> Vec<MapReferences>;
     /// An operation was refused; `banner` is the message Studio shows.
     fn refused(&mut self, banner: String);
     /// A script was created at `rel` with `source` (on disk when `wrote_disk`): open it.
     fn created_script(&mut self, rel: &str, source: &str, wrote_disk: bool);
-    /// `old` is now `new`: move what the host holds open for it and point the open map's
-    /// references (only `restrict`'s entities, when given) at `new`. Returns the entities
-    /// re-pointed.
+    /// `old` is now `new`: move what the host holds open for it and point the references in
+    /// every map it holds at `new` ([`point_script_references`], one undo step per map). With
+    /// `restrict`, only its maps and entities (see [`restriction`]). Returns the maps re-pointed,
+    /// with their entities.
     fn relocated(
         &mut self,
         old: &str,
         new: &str,
         kind: ProjectItemKind,
-        restrict: Option<&[u64]>,
-    ) -> Vec<u64>;
+        restrict: Option<&[MapReferences]>,
+    ) -> Vec<MapReferences>;
     /// `rel` left the project (Trash, or Undo of its creation): close what the host has open.
     fn removed(&mut self, rel: &str);
     /// A trashed `rel` is back, with the text it had open when trashed.
@@ -232,17 +270,425 @@ pub fn rename_or_move<H: ProjectFileHost + ?Sized>(
         return Ok(new_norm);
     }
     let old_entry = check_relocate(host, &old_norm, &new_norm)?;
-    let (moved_disk, updated_entities) =
-        relocate_entry(host, &old_norm, &new_norm, &old_entry, None)?;
+    let disk = if old_entry.kind == ProjectItemKind::Script {
+        plan_rewrites(host, &old_norm, &new_norm, None)?
+    } else {
+        Vec::new()
+    };
+    write_rewrites(host, &disk)?;
+    let (moved_disk, mut references) =
+        match relocate_entry(host, &old_norm, &new_norm, &old_entry, None) {
+            Ok(done) => done,
+            Err(error) => {
+                put_back(&disk);
+                return Err(error);
+            }
+        };
+    references.extend(disk.into_iter().map(MapRewrite::into_references));
+    references.sort_by(|a, b| a.map.cmp(&b.map));
     host.files_mut()
         .file_undo_stack
         .push(FileUndoRecord::RenamedOrMoved {
             old_rel: old_norm,
             new_rel: new_norm.clone(),
-            updated_entities,
+            references,
             moved_disk,
         });
     Ok(new_norm)
+}
+
+/// The maps renaming or moving script `old` to `new` re-points, without changing anything:
+/// those the host holds (an unsaved scene edit each) and the other project maps (rewritten on
+/// disk, with [`MapReferences::disk`] set), in path order. Refused as the operation would be.
+pub fn preview_references<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    old: &str,
+    new: &str,
+) -> Result<Vec<MapReferences>, SceneSdkError> {
+    let mut maps: Vec<MapReferences> = host
+        .held_maps(old)
+        .into_iter()
+        .filter(|m| !m.entities.is_empty())
+        .collect();
+    if host
+        .files()
+        .entries
+        .get(old)
+        .is_some_and(|e| e.kind == ProjectItemKind::Script)
+    {
+        maps.extend(
+            plan_rewrites(host, old, new, None)?
+                .into_iter()
+                .map(MapRewrite::into_references),
+        );
+    }
+    maps.sort_by(|a, b| a.map.cmp(&b.map));
+    Ok(maps)
+}
+
+/// Which of a map's entities a host re-points: `None` to leave the map alone (`restrict` names
+/// other maps), `Some(None)` for all, `Some(Some(ids))` for those.
+pub fn restriction<'a>(
+    restrict: Option<&'a [MapReferences]>,
+    map: &str,
+) -> Option<Option<&'a [u64]>> {
+    match restrict {
+        None => Some(None),
+        Some(maps) => maps
+            .iter()
+            .find(|m| m.map == map)
+            .map(|m| Some(m.entities.as_slice())),
+    }
+}
+
+/// One map file to rewrite: its text when read, the text to write and the entities it re-points.
+#[derive(Debug)]
+#[cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, reason = "the browser has no project files to rewrite")
+)]
+struct MapRewrite {
+    map: String,
+    full: std::path::PathBuf,
+    read: String,
+    write: String,
+    entities: Vec<u64>,
+}
+
+impl MapRewrite {
+    fn into_references(self) -> MapReferences {
+        MapReferences {
+            map: self.map,
+            entities: self.entities,
+            disk: Some(DiskRewrite {
+                before: self.read,
+                after: self.write,
+            }),
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_error(code: &'static str, map: &str, reason: String) -> SceneSdkError {
+    SceneSdkError::MapReference {
+        code,
+        map: map.to_owned(),
+        reason,
+    }
+}
+
+/// The text of map `rel`, or `None` when it is no longer there.
+#[cfg(not(target_family = "wasm"))]
+fn read_map(root: &std::path::Path, rel: &str) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let full = crate::project_path::confined_join(root, rel)?;
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.is_file() {
+        return Err("it is not a regular file".to_owned());
+    }
+    if meta.len() > MAX_REFERENCE_MAP_BYTES {
+        return Err(format!("it is larger than {MAX_REFERENCE_MAP_BYTES} bytes"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(&full)
+        .and_then(|f| f.take(MAX_REFERENCE_MAP_BYTES).read_to_string(&mut text))
+        .map_err(|e| e.to_string())?;
+    Ok(Some(text))
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// Whether unparseable `text` could hold a reference to `script`.
+fn mentions(text: &str, script: &str) -> bool {
+    text.contains(script) || text.contains(&script.replace('/', "\\/"))
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// The JSON pointer of entity `id`'s own script reference.
+fn reference_pointer(id: u64) -> String {
+    format!("/entities/{id}/components/patina.behavior/asset")
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// `text` with the script references of `entities` changed from `from` to `to` and nothing else:
+/// each change is a JSON string occurrence of `from`, and the result is checked to differ from
+/// `text` in exactly those references.
+fn rewrite_text(text: &str, from: &str, to: &str, entities: &[u64]) -> Result<String, String> {
+    let original: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut expected = original.clone();
+    for &id in entities {
+        let slot = expected
+            .pointer_mut(&reference_pointer(id))
+            .ok_or_else(|| format!("entity {id} has no script reference"))?;
+        *slot = Value::String(to.to_owned());
+    }
+    let quoted_from = serde_json::to_string(from).map_err(|e| e.to_string())?;
+    let quoted_to = serde_json::to_string(to).map_err(|e| e.to_string())?;
+    let candidates: Vec<usize> = text.match_indices(&quoted_from).map(|(i, _)| i).collect();
+    let splice = |picks: &[usize]| {
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        for &i in picks {
+            out.push_str(&text[at..i]);
+            out.push_str(&quoted_to);
+            at = i + quoted_from.len();
+        }
+        out.push_str(&text[at..]);
+        out
+    };
+    let parsed = |t: &str| serde_json::from_str::<Value>(t).ok();
+    let all = splice(&candidates);
+    if parsed(&all).as_ref() == Some(&expected) {
+        return Ok(all);
+    }
+    // The path also appears elsewhere (a name, a note): keep each occurrence that alone changes
+    // exactly one of the references.
+    if candidates.len() > MAX_LOCATE_CANDIDATES {
+        return Err(format!(
+            "the path appears more than {MAX_LOCATE_CANDIDATES} times in the file"
+        ));
+    }
+    let picks: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&i| {
+            parsed(&splice(&[i])).is_some_and(|mut changed| {
+                entities.iter().any(|&id| {
+                    let pointer = reference_pointer(id);
+                    if changed.pointer(&pointer) != Some(&Value::String(to.to_owned())) {
+                        return false;
+                    }
+                    if let Some(slot) = changed.pointer_mut(&pointer) {
+                        *slot = Value::String(from.to_owned());
+                    }
+                    changed == original
+                })
+            })
+        })
+        .collect();
+    let picked = splice(&picks);
+    if parsed(&picked).as_ref() == Some(&expected) {
+        Ok(picked)
+    } else {
+        Err("a reference is written with JSON escapes, so it cannot be changed alone".to_owned())
+    }
+}
+
+/// The project maps the host does not hold whose references to `from` must be re-pointed at
+/// `to`: every map in the file list, or with `undo`, the maps a rename recorded. Reads and
+/// checks every one before anything is written.
+#[cfg(not(target_family = "wasm"))]
+fn plan_rewrites<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    from: &str,
+    to: &str,
+    undo: Option<&[MapReferences]>,
+) -> Result<Vec<MapRewrite>, SceneSdkError> {
+    let Some(root) = host.files().project_root.clone() else {
+        return Ok(Vec::new());
+    };
+    let held: Vec<String> = host.held_maps(from).into_iter().map(|m| m.map).collect();
+    let maps: Vec<(String, Option<&MapReferences>)> = match undo {
+        Some(recorded) => recorded.iter().map(|m| (m.map.clone(), Some(m))).collect(),
+        None => host
+            .files()
+            .entries
+            .values()
+            .filter(|e| e.kind == ProjectItemKind::MapScene && !e.is_missing)
+            .map(|e| (e.rel_path.clone(), None))
+            .collect(),
+    };
+    let doing = if undo.is_some() {
+        format!("Not undoing the move of `{to}`")
+    } else {
+        format!("Not moving `{from}`")
+    };
+    let mut plans = Vec::new();
+    for (map, recorded) in maps {
+        if held.contains(&map) {
+            continue;
+        }
+        let text = match read_map(&root, &map) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(why) => {
+                return Err(refuse_map(
+                    host,
+                    MAP_UNREADABLE,
+                    &map,
+                    format!(
+                        "{doing}: map `{map}` cannot be read ({why}), so its references to `{from}` cannot be re-pointed. Fix or move the map, then try again."
+                    ),
+                ));
+            }
+        };
+        // Nothing changed in the file since the rename wrote it: put its text back.
+        if let Some(rewrite) = recorded.and_then(|m| m.disk.as_ref())
+            && rewrite.after == text
+        {
+            plans.push(MapRewrite {
+                full: crate::project_path::confined_join(&root, &map)
+                    .map_err(|reason| map_error(MAP_UNREADABLE, &map, reason))?,
+                map,
+                read: text,
+                write: rewrite.before.clone(),
+                entities: recorded.map(|m| m.entities.clone()).unwrap_or_default(),
+            });
+            continue;
+        }
+        let doc = match SceneDocument::from_json(&text) {
+            Ok(doc) => doc,
+            Err(_) if !mentions(&text, from) => continue,
+            Err(error) => {
+                return Err(refuse_map(
+                    host,
+                    MAP_UNPARSEABLE,
+                    &map,
+                    format!(
+                        "{doing}: map `{map}` mentions `{from}` but is not a scene this Patina can read ({error}), so it is not rewritten. Fix the map, then try again."
+                    ),
+                ));
+            }
+        };
+        let entities: Vec<u64> = script_reference_targets(&doc, from)
+            .into_iter()
+            .filter(|id| recorded.is_none_or(|m| m.entities.contains(id)))
+            .collect();
+        if entities.is_empty() {
+            continue;
+        }
+        let write = rewrite_text(&text, from, to, &entities).map_err(|why| {
+            refuse_map(
+                host,
+                MAP_REFERENCE_NOT_LOCATED,
+                &map,
+                format!(
+                    "{doing}: in map `{map}`, {why}. Set those entities' script by hand, then try again."
+                ),
+            )
+        })?;
+        plans.push(MapRewrite {
+            full: crate::project_path::confined_join(&root, &map)
+                .map_err(|reason| map_error(MAP_UNREADABLE, &map, reason))?,
+            map,
+            read: text,
+            write,
+            entities,
+        });
+    }
+    Ok(plans)
+}
+
+#[cfg(target_family = "wasm")]
+fn plan_rewrites<H: ProjectFileHost + ?Sized>(
+    _host: &mut H,
+    _from: &str,
+    _to: &str,
+    _undo: Option<&[MapReferences]>,
+) -> Result<Vec<MapRewrite>, SceneSdkError> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn refuse_map<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    code: &'static str,
+    map: &str,
+    reason: String,
+) -> SceneSdkError {
+    host.refused(reason.clone());
+    map_error(code, map, reason)
+}
+
+/// Write `plans`, each only while its file still holds the text it was planned from. On a
+/// failure the maps already written are put back and nothing is left half done.
+#[cfg(not(target_family = "wasm"))]
+fn write_rewrites<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    plans: &[MapRewrite],
+) -> Result<(), SceneSdkError> {
+    use std::io::Write;
+    for (done, plan) in plans.iter().enumerate() {
+        let root = host.files().project_root.clone().unwrap_or_default();
+        let failure = match read_map(&root, &plan.map) {
+            Ok(Some(now)) if now == plan.read => {
+                crate::document::write_replacement(&plan.full, |file| {
+                    file.write_all(plan.write.as_bytes())
+                })
+                .err()
+                .map(|e| {
+                    (
+                        MAP_WRITE_FAILED,
+                        format!("map `{}` could not be written ({e})", plan.map),
+                    )
+                })
+            }
+            Ok(_) => Some((
+                MAP_CHANGED,
+                format!(
+                    "map `{}` changed on disk while it was being re-pointed, and is left as it is now",
+                    plan.map
+                ),
+            )),
+            Err(why) => Some((
+                MAP_CHANGED,
+                format!("map `{}` can no longer be read ({why})", plan.map),
+            )),
+        };
+        if let Some((code, what)) = failure {
+            let restored = put_back(&plans[..done]);
+            return Err(refuse_map(
+                host,
+                code,
+                &plan.map,
+                format!("Nothing was moved: {what}. {restored}Try again."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_family = "wasm")]
+fn write_rewrites<H: ProjectFileHost + ?Sized>(
+    _host: &mut H,
+    _plans: &[MapRewrite],
+) -> Result<(), SceneSdkError> {
+    Ok(())
+}
+
+/// Put back the maps `written` changed, last first, each only while it still holds what was
+/// written. Says which could not be put back.
+#[cfg(not(target_family = "wasm"))]
+fn put_back(written: &[MapRewrite]) -> String {
+    let mut left = Vec::new();
+    for plan in written.iter().rev() {
+        use std::io::Write;
+        let unchanged = std::fs::read_to_string(&plan.full).is_ok_and(|now| now == plan.write);
+        let ok = unchanged
+            && crate::document::write_replacement(&plan.full, |file| {
+                file.write_all(plan.read.as_bytes())
+            })
+            .is_ok();
+        if !ok {
+            left.push(format!("`{}`", plan.map));
+        }
+    }
+    if left.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "These maps could not be put back and still point at the new path: {}. ",
+            left.join(", ")
+        )
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn put_back(_written: &[MapRewrite]) -> String {
+    String::new()
 }
 
 fn relocate_entry<H: ProjectFileHost + ?Sized>(
@@ -250,8 +696,8 @@ fn relocate_entry<H: ProjectFileHost + ?Sized>(
     old_norm: &str,
     new_norm: &str,
     old_entry: &ProjectFileEntry,
-    restrict: Option<&[u64]>,
-) -> Result<(bool, Vec<u64>), SceneSdkError> {
+    restrict: Option<&[MapReferences]>,
+) -> Result<(bool, Vec<MapReferences>), SceneSdkError> {
     #[cfg(target_family = "wasm")]
     let moved_disk = false;
     #[cfg(not(target_family = "wasm"))]
@@ -278,7 +724,11 @@ fn relocate_entry<H: ProjectFileHost + ?Sized>(
     if files.selected_row_key.as_deref() == Some(&format!("file:{old_norm}")) {
         files.selected_row_key = Some(format!("file:{new_norm}"));
     }
-    let updated = host.relocated(old_norm, new_norm, old_entry.kind, restrict);
+    let updated = host
+        .relocated(old_norm, new_norm, old_entry.kind, restrict)
+        .into_iter()
+        .filter(|m| !m.entities.is_empty())
+        .collect();
     Ok((moved_disk, updated))
 }
 
@@ -425,29 +875,36 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
         FileUndoRecord::RenamedOrMoved {
             old_rel,
             new_rel,
-            updated_entities,
+            references,
             moved_disk,
         } => {
-            let result = host
-                .files()
-                .entries
-                .get(&new_rel)
-                .cloned()
-                .ok_or_else(|| {
-                    SceneSdkError::Io(format!(
-                        "Cannot undo rename: `{new_rel}` is no longer in project."
-                    ))
-                })
-                .and_then(|entry| {
-                    relocate_entry(host, &new_rel, &old_rel, &entry, Some(&updated_entities))
-                });
+            // The maps not held now are planned and written first, then the file moves back and
+            // the held maps are re-pointed; a failure puts the maps back and keeps the record.
+            let result =
+                host.files()
+                    .entries
+                    .get(&new_rel)
+                    .cloned()
+                    .ok_or_else(|| {
+                        SceneSdkError::Io(format!(
+                            "Cannot undo rename: `{new_rel}` is no longer in project."
+                        ))
+                    })
+                    .and_then(|entry| {
+                        let disk = plan_rewrites(host, &new_rel, &old_rel, Some(&references))?;
+                        write_rewrites(host, &disk)?;
+                        relocate_entry(host, &new_rel, &old_rel, &entry, Some(&references))
+                            .inspect_err(|_| {
+                                put_back(&disk);
+                            })
+                    });
             if let Err(error) = result {
                 host.files_mut()
                     .file_undo_stack
                     .push(FileUndoRecord::RenamedOrMoved {
                         old_rel,
                         new_rel,
-                        updated_entities,
+                        references,
                         moved_disk,
                     });
                 return Err(error);
@@ -553,7 +1010,7 @@ pub fn script_reference_targets(doc: &SceneDocument, old: &str) -> Vec<u64> {
 
 /// Point every `patina.behavior.asset` in `doc` that is `old` (only `restrict`'s entities, when
 /// given) at `new`, as scene edits on `undo` sharing `gesture`, so they undo as one step and
-/// leave the map unsaved. Returns the entities re-pointed and those whose edit was refused.
+/// leave the map unsaved. Hosts call it for each map they hold. Returns the entities re-pointed and those whose edit was refused.
 #[allow(
     clippy::too_many_arguments,
     reason = "the scene, its undo stack and the rename"
@@ -588,4 +1045,166 @@ pub fn point_script_references(
         }
     }
     (updated, failed)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::{EntityRecord, SceneEntityId};
+    use serde_json::json;
+
+    const OLD: &str = "behaviors/a.pscript";
+    const NEW: &str = "behaviors/quests/b.pscript";
+
+    /// A map where entities 1 and 3 use `OLD` and entity 2 is named after it.
+    fn map_text() -> String {
+        let mut doc = SceneDocument::new_template("Test", 32);
+        for (id, components) in [
+            (1, json!({"patina.behavior": {"asset": OLD}})),
+            (2, json!({"engine.name": {"value": OLD}})),
+            (3, json!({"patina.behavior": {"asset": OLD}})),
+        ] {
+            doc.entities.insert(
+                SceneEntityId(id),
+                EntityRecord {
+                    id: SceneEntityId(id),
+                    prefab: None,
+                    components: serde_json::from_value(components).unwrap(),
+                },
+            );
+        }
+        doc.to_json_pretty().unwrap()
+    }
+
+    #[test]
+    fn a_rewrite_changes_the_references_text_and_nothing_else() {
+        let text = map_text();
+        let out = rewrite_text(&text, OLD, NEW, &[1, 3]).unwrap();
+        let doc = SceneDocument::from_json(&out).unwrap();
+        assert_eq!(script_reference_targets(&doc, NEW), [1, 3]);
+        assert_eq!(
+            doc.entities[&SceneEntityId(2)].components["engine.name"]["value"],
+            OLD,
+            "a name that happens to be the path stays"
+        );
+        // Byte for byte the same file but for the two references.
+        let expected: String = {
+            let quoted = format!("\"{OLD}\"");
+            let mut parts = text.split(&quoted);
+            let mut out = parts.next().unwrap().to_owned();
+            for (i, part) in parts.enumerate() {
+                out.push_str(&if i == 1 {
+                    quoted.clone()
+                } else {
+                    format!("\"{NEW}\"")
+                });
+                out.push_str(part);
+            }
+            out
+        };
+        assert_eq!(out, expected);
+        // Only entity 3, when only it is asked for.
+        let one = rewrite_text(&text, OLD, NEW, &[3]).unwrap();
+        let doc = SceneDocument::from_json(&one).unwrap();
+        assert_eq!(script_reference_targets(&doc, OLD), [1]);
+    }
+
+    #[test]
+    fn a_reference_written_with_escapes_is_not_rewritten() {
+        let text = map_text().replace(&format!("\"{OLD}\""), "\"behaviors\\/a.pscript\"");
+        assert!(SceneDocument::from_json(&text).is_ok());
+        assert!(rewrite_text(&text, OLD, NEW, &[1, 3]).is_err());
+    }
+
+    /// A schema version past `u32` is unsupported, not wrapped to a version this build reads,
+    /// so no rename rewrites such a map.
+    #[test]
+    fn a_map_version_past_u32_is_unsupported_not_wrapped() {
+        let text =
+            map_text().replacen("\"schema_version\": 1", "\"schema_version\": 4294967297", 1);
+        assert!(text.contains("4294967297"));
+        assert!(matches!(
+            SceneDocument::from_json(&text),
+            Err(SceneSdkError::UnsupportedSchemaVersion {
+                found: u32::MAX,
+                ..
+            })
+        ));
+    }
+
+    struct Host {
+        files: ProjectExplorerState,
+        banners: Vec<String>,
+    }
+
+    impl ProjectFileHost for Host {
+        fn files(&self) -> &ProjectExplorerState {
+            &self.files
+        }
+        fn files_mut(&mut self) -> &mut ProjectExplorerState {
+            &mut self.files
+        }
+        fn active_map(&self) -> String {
+            "scenes/open.scene.json".to_owned()
+        }
+        fn script_source(&self, _rel: &str) -> Option<String> {
+            None
+        }
+        fn has_dependents(&self, _rel: &str) -> bool {
+            false
+        }
+        fn held_maps(&self, _script: &str) -> Vec<MapReferences> {
+            Vec::new()
+        }
+        fn refused(&mut self, banner: String) {
+            self.banners.push(banner);
+        }
+        fn created_script(&mut self, _rel: &str, _source: &str, _wrote_disk: bool) {}
+        fn relocated(
+            &mut self,
+            _old: &str,
+            _new: &str,
+            _kind: ProjectItemKind,
+            _restrict: Option<&[MapReferences]>,
+        ) -> Vec<MapReferences> {
+            Vec::new()
+        }
+        fn removed(&mut self, _rel: &str) {}
+        fn restored(&mut self, _rel: &str, _script_source: Option<String>) {}
+    }
+
+    /// A map that changes on disk after it was read is not written over, and the maps already
+    /// written are put back.
+    #[test]
+    fn a_map_changed_on_disk_meanwhile_refuses_and_the_written_maps_are_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        let text = map_text();
+        let mut files = ProjectExplorerState::new_with_sample();
+        files.entries.clear();
+        files.project_root = Some(root.clone());
+        for map in ["scenes/a.scene.json", "scenes/b.scene.json"] {
+            std::fs::write(root.join(map), &text).unwrap();
+            files.register_map_entry(map);
+        }
+        let mut host = Host {
+            files,
+            banners: Vec::new(),
+        };
+        let plans = plan_rewrites(&mut host, OLD, NEW, None).unwrap();
+        assert_eq!(plans.len(), 2);
+        let edited = text.replace("\"Test\"", "\"Edited meanwhile\"");
+        std::fs::write(root.join("scenes/b.scene.json"), &edited).unwrap();
+        match write_rewrites(&mut host, &plans) {
+            Err(SceneSdkError::MapReference { code, map, .. }) => {
+                assert_eq!((code, map.as_str()), (MAP_CHANGED, "scenes/b.scene.json"));
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        let read = |map: &str| std::fs::read_to_string(root.join(map)).unwrap();
+        assert_eq!(read("scenes/a.scene.json"), text, "put back");
+        assert_eq!(read("scenes/b.scene.json"), edited, "left as it is now");
+        assert_eq!(host.banners.len(), 1);
+    }
 }

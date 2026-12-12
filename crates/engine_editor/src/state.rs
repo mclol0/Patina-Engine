@@ -5706,6 +5706,27 @@ end
             LogLevel::Info,
             format!("Moved/renamed `{old_norm}` -> `{new_norm}`."),
         );
+        if let Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
+            references, ..
+        }) = self.files.file_undo_stack.last()
+            && !references.is_empty()
+        {
+            let maps: Vec<String> = references
+                .iter()
+                .map(|m| {
+                    let how = if m.disk.is_some() {
+                        "rewritten on disk"
+                    } else {
+                        "unsaved"
+                    };
+                    format!("`{}` ({} entities, {how})", m.map, m.entities.len())
+                })
+                .collect();
+            self.log(
+                LogLevel::Info,
+                format!("Re-pointed `{old_norm}` in {}.", maps.join(", ")),
+            );
+        }
         Ok(new_norm)
     }
 
@@ -5838,6 +5859,21 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         !self.dependents_of_project_file(rel).is_empty()
     }
 
+    fn held_maps(&self, script: &str) -> Vec<engine_scene::project_files::MapReferences> {
+        let held = |map: String, doc: &SceneDocument| engine_scene::project_files::MapReferences {
+            map,
+            entities: engine_scene::file_ops::script_reference_targets(doc, script),
+            disk: None,
+        };
+        std::iter::once(held(self.current_map_path(), &self.doc))
+            .chain(
+                self.parked_maps
+                    .iter()
+                    .map(|(path, map)| held(path.clone(), &map.doc)),
+            )
+            .collect()
+    }
+
     fn refused(&mut self, banner: String) {
         self.last_error_banner = Some(banner);
     }
@@ -5859,8 +5895,8 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         old_norm: &str,
         new_norm: &str,
         kind: ProjectItemKind,
-        restrict: Option<&[u64]>,
-    ) -> Vec<u64> {
+        restrict: Option<&[engine_scene::project_files::MapReferences]>,
+    ) -> Vec<engine_scene::project_files::MapReferences> {
         // Update script workspace document & active_script
         if let Some(mut sdoc) = self.scripts.documents.remove(old_norm) {
             // The next autosave writes the draft's recovery file under its new name.
@@ -5905,31 +5941,69 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         }
         #[cfg(target_family = "wasm")]
         let _ = kind;
-        // Point `patina.behavior.asset` references in the open map at the new path. These are
-        // scene edits like any other: one undoable step on the map's undo stack, which leaves
-        // the map unsaved until the user (or an agent) saves it. Nothing is written behind the
-        // undo stack's back.
-        let group = self.allocate_interaction_group();
-        let (updated, failed) = engine_scene::file_ops::point_script_references(
-            &mut self.doc,
-            &mut self.undo,
-            &self.registry,
-            &self.prefabs,
-            old_norm,
-            new_norm,
-            restrict,
-            group,
-        );
-        for (eid, error) in failed {
+        // Point `patina.behavior.asset` references in the open map and in every map open in
+        // another tab at the new path. These are scene edits like any other: one undoable step
+        // on each map's own undo stack, which leaves the map unsaved until the user (or an
+        // agent) saves it. Nothing is written behind the undo stacks' back; maps that are not
+        // open are rewritten on disk by `file_ops`.
+        let mut maps = Vec::new();
+        let mut failures = Vec::new();
+        let active = self.current_map_path();
+        if let Some(only) = engine_scene::file_ops::restriction(restrict, &active) {
+            let group = self.allocate_interaction_group();
+            let (updated, failed) = engine_scene::file_ops::point_script_references(
+                &mut self.doc,
+                &mut self.undo,
+                &self.registry,
+                &self.prefabs,
+                old_norm,
+                new_norm,
+                only,
+                group,
+            );
+            maps.push((active, updated));
+            failures.extend(failed.into_iter().map(|f| (self.current_map_path(), f)));
+        }
+        let parked: Vec<String> = self.parked_maps.keys().cloned().collect();
+        for path in parked {
+            let Some(only) = engine_scene::file_ops::restriction(restrict, &path) else {
+                continue;
+            };
+            let group = self.allocate_interaction_group();
+            let Some(map) = self.parked_maps.get_mut(&path) else {
+                continue;
+            };
+            let (updated, failed) = engine_scene::file_ops::point_script_references(
+                &mut map.doc,
+                &mut map.undo,
+                &self.registry,
+                &self.prefabs,
+                old_norm,
+                new_norm,
+                only,
+                group,
+            );
+            failures.extend(failed.into_iter().map(|f| (path.clone(), f)));
+            maps.push((path, updated));
+        }
+        for (map, (eid, error)) in failures {
             self.log(
                 LogLevel::Warn,
                 format!(
-                    "Entity {eid} still points at `{old_norm}`: {error}. Set its script by hand."
+                    "Entity {eid} in `{map}` still points at `{old_norm}`: {error}. Set its script by hand."
                 ),
             );
         }
         self.refresh_validation();
-        updated
+        maps.into_iter()
+            .map(
+                |(map, entities)| engine_scene::project_files::MapReferences {
+                    map,
+                    entities,
+                    disk: None,
+                },
+            )
+            .collect()
     }
 
     fn removed(&mut self, rel: &str) {

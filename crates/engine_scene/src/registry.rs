@@ -54,6 +54,17 @@ pub enum SceneSdkError {
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(String),
+    /// A map whose script references a file operation must re-point could not be rewritten
+    /// (`crate::file_ops`); nothing was changed.
+    #[error("{reason}")]
+    MapReference {
+        /// Stable code, one of `crate::file_ops`'s `MAP_*` constants.
+        code: &'static str,
+        /// Project-relative path of the map.
+        map: String,
+        /// What was found and what to do about it.
+        reason: String,
+    },
 }
 
 /// Schema and semantic validation for a structured JSON property.
