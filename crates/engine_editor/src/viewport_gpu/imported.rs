@@ -99,19 +99,61 @@ impl Cache {
         }
     }
 }
+/// Texture coordinates of `rect` on an `image`-sized page. Rectangles come from files, so the
+/// sums are taken in `f64` (exact for `u32`) rather than `u32`, which could overflow; an empty
+/// page is refused by [`checked_page`] before this is called.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "UVs are f32 for the GPU; the f64 quotients are in 0..=1 for rects on the page"
+)]
 fn uv(rect: [u32; 4], image: (u32, u32), flip: [bool; 2]) -> AtlasUv {
-    let [x, y, w, h] = rect;
-    let lo = [x as f32 / image.0 as f32, y as f32 / image.1 as f32];
-    let hi = [
-        (x + w) as f32 / image.0 as f32,
-        (y + h) as f32 / image.1 as f32,
-    ];
+    let [x, y, w, h] = rect.map(f64::from);
+    let (iw, ih) = (f64::from(image.0.max(1)), f64::from(image.1.max(1)));
+    let lo = [(x / iw) as f32, (y / ih) as f32];
+    let hi = [((x + w) / iw) as f32, ((y + h) / ih) as f32];
+    let [_, _, w, h] = rect;
     AtlasUv {
         min: std::array::from_fn(|i| if flip[i] { hi[i] } else { lo[i] }),
         max: std::array::from_fn(|i| if flip[i] { lo[i] } else { hi[i] }),
         px_size: [w, h],
     }
 }
+/// A page image's size, refusing an empty page (its UVs would divide by zero).
+fn checked_page(image: &ImageAsset) -> Result<(u32, u32), String> {
+    if image.width == 0 || image.height == 0 {
+        return Err(format!(
+            "atlas page is {}x{}; a page needs pixels",
+            image.width, image.height
+        ));
+    }
+    Ok((image.width, image.height))
+}
+
+/// A frame's atlas page index from the sprite data. The index is stored as `u64`; convert it
+/// with a check so a huge value cannot wrap to a different page on 32-bit targets.
+fn page_index(value: &serde_json::Value) -> Result<usize, String> {
+    let page = value.as_u64().ok_or("missing atlas page")?;
+    usize::try_from(page).map_err(|_| format!("atlas page {page} is out of range"))
+}
+
+/// World units per pixel for a frame: `1 / pixels_per_unit`, which must be a positive, finite
+/// number (default 1).
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the density is f32 for the GPU; any positive finite f64 maps to a finite or zero f32"
+)]
+fn density_scale(value: &serde_json::Value) -> Result<f32, String> {
+    let ppu = if value.is_null() {
+        1.0
+    } else {
+        value.as_f64().ok_or("pixels_per_unit must be a number")?
+    };
+    if !(ppu.is_finite() && ppu > 0.0) {
+        return Err(format!("pixels_per_unit is {ppu}; it must be above 0"));
+    }
+    Ok((1.0 / ppu) as f32)
+}
+
 struct Prepared {
     sheet: Sheet,
     pages: Vec<(String, ImageAsset)>,
@@ -130,7 +172,7 @@ fn prepare(
     };
     let mut pages = Vec::new();
     let mut paths;
-    let texture = |i| format!("import/{prefix}/{i}");
+    let texture = |i: &dyn std::fmt::Display| format!("import/{prefix}/{i}");
     match reference {
         Reference::Sprite(_) => {
             let data = doc.preview()?;
@@ -146,18 +188,19 @@ fn prepare(
                 );
             }
             for f in &data.frames {
-                let page = f["page"].as_u64().ok_or("missing atlas page")? as usize;
+                let page = page_index(&f["page"])?;
                 let image = data.pages.get(page).ok_or("missing frame texture")?;
+                let size = checked_page(image)?;
                 let rect = serde_json::from_value(f["rect"].clone()).map_err(|e| e.to_string())?;
                 let vector = |key: &str| {
                     serde_json::from_value::<[f32; 2]>(f[key].clone())
                         .map(Vec2::from)
                         .unwrap_or_default()
                 };
-                let density_scale = 1. / f["pixels_per_unit"].as_f64().unwrap_or(1.) as f32;
+                let density_scale = density_scale(&f["pixels_per_unit"])?;
                 sheet.pieces.push(Piece {
-                    texture: texture(page as i64),
-                    uv: uv(rect, (image.width, image.height), [false; 2]),
+                    texture: texture(&page),
+                    uv: uv(rect, size, [false; 2]),
                     offset: (vector("trim_offset") - vector("pivot")) * density_scale,
                     density_scale,
                     alpha: 1.,
@@ -167,7 +210,7 @@ fn prepare(
                 data.pages
                     .into_iter()
                     .enumerate()
-                    .map(|(i, im)| (texture(i as i64), im)),
+                    .map(|(i, im)| (texture(&i), im)),
             );
         }
         Reference::Tile(t) => {
@@ -178,12 +221,13 @@ fn prepare(
             for l in level.layers.iter().rev() {
                 let uid = l.tileset_uid.ok_or("missing tile layer tileset")?;
                 let image = map.images.get(&uid).ok_or("missing tile layer atlas")?;
+                let size = checked_page(image)?;
                 for tile in &l.tiles {
                     sheet.pieces.push(Piece {
-                        texture: texture(uid),
+                        texture: texture(&uid),
                         uv: uv(
                             [tile.src.x, tile.src.y, l.grid_size, l.grid_size],
-                            (image.width, image.height),
+                            size,
                             [tile.flip_x, tile.flip_y],
                         ),
                         offset: (l.px_total_offset + tile.px).as_vec2(),
@@ -192,7 +236,7 @@ fn prepare(
                     });
                 }
             }
-            pages.extend(map.images.into_iter().map(|(id, im)| (texture(id), im)));
+            pages.extend(map.images.into_iter().map(|(id, im)| (texture(&id), im)));
         }
     }
     if pages
@@ -282,5 +326,42 @@ impl WgpuViewportRenderer {
                 cached.files.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod checked_input_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn page_indices_and_densities_from_files_are_checked() {
+        assert_eq!(page_index(&json!(2)), Ok(2));
+        assert!(page_index(&json!(null)).is_err());
+        assert!(page_index(&json!(-1)).is_err());
+        // Past u32: refused on 32-bit targets rather than wrapping to another page.
+        let huge = page_index(&json!(u64::from(u32::MAX) + 2));
+        if usize::BITS < 64 {
+            assert!(huge.is_err());
+        }
+        assert_eq!(density_scale(&json!(null)), Ok(1.0));
+        assert_eq!(density_scale(&json!(4.0)), Ok(0.25));
+        for bad in [json!(0), json!(-2.0), json!("x")] {
+            assert!(density_scale(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rects_at_the_edge_of_u32_do_not_overflow_and_empty_pages_are_refused() {
+        let uv = uv([u32::MAX, 0, u32::MAX, 8], (u32::MAX, 16), [false; 2]);
+        assert!(uv.min.iter().chain(&uv.max).all(|v| v.is_finite()));
+        assert_eq!(uv.min, [1.0, 0.0]);
+        assert_eq!(uv.px_size, [u32::MAX, 8]);
+        let empty = ImageAsset {
+            width: 0,
+            height: 4,
+            rgba8: Vec::new(),
+        };
+        assert!(checked_page(&empty).is_err());
     }
 }
