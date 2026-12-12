@@ -350,6 +350,7 @@ pub fn emit_spline_ribbon_sprites(
         let idx_u64 = u64::try_from(idx).unwrap_or(0);
         out.push(Sprite2d {
             texture: style.texture,
+            normal_texture: None,
             pos_px: [mid_x - eff_len * 0.5, mid_y - thickness * 0.5],
             size_px: [eff_len, thickness],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
@@ -421,6 +422,7 @@ pub fn emit_spline_terrain_sprites(
                 if h > 0.5 {
                     out.push(Sprite2d {
                         texture: style.fill_texture,
+                        normal_texture: None,
                         pos_px: [x, surf_y],
                         size_px: [col_w + 0.5, h],
                         uv_rect: [0.0, 0.0, 1.0, 1.0],

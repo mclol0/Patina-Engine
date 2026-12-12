@@ -304,6 +304,7 @@ pub fn emit_psd_layer_sprites(
         let size_h = l.height as f32;
         out.push(Sprite2d {
             texture: l.texture,
+            normal_texture: None,
             pos_px: [pos_x, pos_y],
             size_px: [size_w, size_h],
             uv_rect: [0.0, 0.0, 1.0, 1.0],

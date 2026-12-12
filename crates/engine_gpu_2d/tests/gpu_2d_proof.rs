@@ -18,8 +18,9 @@ use engine_gpu_2d::{
     SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d,
     SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
     VectorShape2d, emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite,
-    encode_psd, generate_ui_frame_rgba8, parse_aseprite, parse_psd, pick_top_shape_2d,
-    pick_top_sprite_2d, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
+    encode_psd, generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d,
+    generate_ui_frame_rgba8, parse_aseprite, parse_psd, pick_top_shape_2d, pick_top_sprite_2d,
+    solve_fabrik_ik_2d, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -1791,6 +1792,126 @@ fn sdf_vector_shapes_and_rotated_2d_picking_match_rendered_pixels() {
         "[gpu_2d_proof] sdf_and_picking_ok: backend={:?} shape_draws={} card_fill={card_fill:?} shadow={shadow_px:?} ring_band={ring_band:?} cap={cap_mid:?} pick_blue={verified_blue} pick_red={verified_red}",
         gpu.capabilities().backend,
         stats.shape_draw_calls,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D normal-mapped lighting proof"
+)]
+fn normal_mapped_2d_sprites_react_to_light_direction_flip_and_rotation() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+    renderer.set_normal_light_height_px(18.0);
+
+    // Register solid stone albedo + hemisphere dome normal map + beveled tile normal map.
+    let albedo = renderer
+        .register_rgba8_texture(&mut gpu, "stone_albedo", 2, 2, &make_solid([232, 232, 236, 255]))
+        .unwrap();
+    let hemi_norm = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "hemi_norm",
+            32,
+            32,
+            &generate_hemisphere_normal_map_2d(32),
+        )
+        .unwrap();
+    let bevel_norm = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "bevel_norm",
+            32,
+            32,
+            &generate_beveled_tile_normal_map_2d(32, 32, 8),
+        )
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // Centered hemisphere medallion at x=[60..100], y=[25..65] (center 80, 45).
+    let medallion = Sprite2d::new(albedo, [60.0, 25.0], [40.0, 40.0])
+        .with_normal_texture(hemi_norm);
+
+    // 1. Light on the LEFT at (28, 45): left cheek (67, 45) faces light (bright), right cheek (93, 45) faces away (dark)!
+    let light_left = Lighting2dSettings {
+        ambient_rgb: [0.08, 0.08, 0.10],
+        lights: vec![PointLight2d::point([28.0, 45.0], 120.0, 1.4, [1.0, 0.96, 0.90])],
+        occluders: Vec::new(),
+    };
+    let (tex_l, _) = renderer
+        .render(&mut gpu, &cam, &[medallion], Some(&light_left))
+        .unwrap();
+    let rgba_l = gpu.readback_rgba8(tex_l).unwrap();
+    let left_cheek_l = pixel(&rgba_l, 67, 45)[0];
+    let right_cheek_l = pixel(&rgba_l, 93, 45)[0];
+    assert!(
+        left_cheek_l > right_cheek_l.saturating_add(110),
+        "left light must illuminate left cheek brightly vs shaded right cheek: left={left_cheek_l} right={right_cheek_l}"
+    );
+
+    // 2. Move light symmetrically to the RIGHT at (132, 45): right cheek now bright, left cheek dark!
+    let light_right = Lighting2dSettings {
+        ambient_rgb: [0.08, 0.08, 0.10],
+        lights: vec![PointLight2d::point([132.0, 45.0], 120.0, 1.4, [1.0, 0.96, 0.90])],
+        occluders: Vec::new(),
+    };
+    let (tex_r, _) = renderer
+        .render(&mut gpu, &cam, &[medallion], Some(&light_right))
+        .unwrap();
+    let rgba_r = gpu.readback_rgba8(tex_r).unwrap();
+    let left_cheek_r = pixel(&rgba_r, 67, 45)[0];
+    let right_cheek_r = pixel(&rgba_r, 93, 45)[0];
+    assert!(
+        right_cheek_r > left_cheek_r.saturating_add(110),
+        "right light must illuminate right cheek brightly vs shaded left cheek: left={left_cheek_r} right={right_cheek_r}"
+    );
+
+    // 3. Flip & rotate a beveled normal-mapped tile (`flip_x = true`, `rotation_rad = +PI/2`)!
+    //    Because tangent normals transform through flip_x and rotation_rad, with light on the LEFT
+    //    at (28, 45), the left beveled edge (63, 45) MUST STILL be brighter than the right beveled edge (97, 45)!
+    let mut tile = Sprite2d::new(albedo, [60.0, 25.0], [40.0, 40.0])
+        .with_normal_texture(bevel_norm);
+    tile.flip_x = true;
+    tile.rotation_rad = std::f32::consts::FRAC_PI_2;
+    let (tex_rot, _) = renderer
+        .render(&mut gpu, &cam, &[tile], Some(&light_left))
+        .unwrap();
+    let rgba_rot = gpu.readback_rgba8(tex_rot).unwrap();
+    let bevel_left = pixel(&rgba_rot, 63, 45)[0];
+    let bevel_right = pixel(&rgba_rot, 97, 45)[0];
+    assert!(
+        bevel_left > bevel_right.saturating_add(90),
+        "flipped+rotated beveled normal map must still face light on left edge: left={bevel_left} right={bevel_right}"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] normal_map_2d_ok: backend={:?} left_light=({left_cheek_l},{right_cheek_l}) right_light=({left_cheek_r},{right_cheek_r}) rot_flip_bevel=({bevel_left},{bevel_right})",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();

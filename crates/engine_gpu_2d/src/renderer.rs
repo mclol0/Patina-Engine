@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::camera::Camera2d;
 use crate::lighting::{
-    DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings, pack_raw_lights,
-    preprocess_lights_cpu,
+    DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings,
+    pack_raw_lights_with_normal_height, preprocess_lights_cpu,
 };
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, SortKey2d};
@@ -32,6 +32,10 @@ pub const SPRITE_TABLE_SLOTS: u32 = 32;
 pub struct Sprite2d {
     /// Logical texture slot handle registered via [`Renderer2d::register_rgba8_texture`].
     pub texture: TextureSlotHandle,
+    /// Optional tangent-space 2D normal-map texture slot (`+X` right, `+Y` down, `+Z` out;
+    /// alpha masks sprite silhouette). Automatically transforms through `flip_x`, `flip_y`, and
+    /// `rotation_rad` when dynamic 2D lighting is active.
+    pub normal_texture: Option<TextureSlotHandle>,
     /// Top-left position in world pixels.
     pub pos_px: [f32; 2],
     /// Drawn width & height in world pixels.
@@ -62,6 +66,7 @@ impl Sprite2d {
     pub fn new(texture: TextureSlotHandle, pos_px: [f32; 2], size_px: [f32; 2]) -> Self {
         Self {
             texture,
+            normal_texture: None,
             pos_px,
             size_px,
             uv_rect: [0.0, 0.0, 1.0, 1.0],
@@ -74,6 +79,13 @@ impl Sprite2d {
             flip_y: false,
             stable_id: 0,
         }
+    }
+
+    /// Attaches a tangent-space 2D normal-map texture slot for dynamic bump lighting.
+    #[must_use]
+    pub const fn with_normal_texture(mut self, normal_texture: TextureSlotHandle) -> Self {
+        self.normal_texture = Some(normal_texture);
+        self
     }
 }
 
@@ -286,6 +298,151 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// WebGL2 / WebGPU portable tangent-space 2D sprite normal-map shader (`CompatBatched` & `WebGpuBounded`).
+///
+/// Transforms tangent normals through per-sprite horizontal/vertical mirror flips (`in.tint.xy`)
+/// and clockwise world rotation (`in.tint.zw = (cos, sin)`).
+pub const SPRITE_NORMAL_BOUNDED_WGSL: &str = r#"
+struct Camera2dUniform {
+    origin_inv_size: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> camera: Camera2dUniform;
+@group(1) @binding(0) var sprite_tex: texture_2d<f32>;
+@group(1) @binding(1) var sprite_samp: sampler;
+
+struct InstIn {
+    @location(0) pos_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) flip_rot: vec4<f32>,
+    @location(3) tex_index: u32,
+    @location(4) rot_cos_sin: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) flip_rot: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vid];
+    let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
+    let c = inst.rot_cos_sin.x;
+    let s = inst.rot_cos_sin.y;
+    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
+    let world_px = center + rotated;
+    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.flip_rot = inst.flip_rot;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(sprite_tex, sprite_samp, in.uv);
+    if (texel.a <= 0.01) {
+        discard;
+    }
+    var n = texel.xyz * 2.0 - vec3<f32>(1.0);
+    n.x = n.x * in.flip_rot.x;
+    n.y = n.y * in.flip_rot.y;
+    let c = in.flip_rot.z;
+    let s = in.flip_rot.w;
+    let rot_n = normalize(vec3<f32>(
+        n.x * c - n.y * s,
+        n.x * s + n.y * c,
+        max(n.z, 0.05),
+    ));
+    return vec4<f32>(rot_n * 0.5 + vec3<f32>(0.5), texel.a);
+}
+"#;
+
+/// Native modern tangent-space 2D sprite normal-map shader (`Tier3NativeModern` `NativeBindingArray`).
+pub const SPRITE_NORMAL_BINDING_ARRAY_WGSL: &str = r#"
+enable wgpu_binding_array;
+
+struct Camera2dUniform {
+    origin_inv_size: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> camera: Camera2dUniform;
+@group(1) @binding(0) var sprite_textures: binding_array<texture_2d<f32>, 32>;
+@group(1) @binding(1) var sprite_samp: sampler;
+
+struct InstIn {
+    @location(0) pos_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) flip_rot: vec4<f32>,
+    @location(3) tex_index: u32,
+    @location(4) rot_cos_sin: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) flip_rot: vec4<f32>,
+    @location(2) @interpolate(flat) tex_index: u32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vid];
+    let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
+    let c = inst.rot_cos_sin.x;
+    let s = inst.rot_cos_sin.y;
+    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
+    let world_px = center + rotated;
+    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.flip_rot = inst.flip_rot;
+    out.tex_index = inst.tex_index;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(sprite_textures[in.tex_index], sprite_samp, in.uv);
+    if (texel.a <= 0.01) {
+        discard;
+    }
+    var n = texel.xyz * 2.0 - vec3<f32>(1.0);
+    n.x = n.x * in.flip_rot.x;
+    n.y = n.y * in.flip_rot.y;
+    let c = in.flip_rot.z;
+    let s = in.flip_rot.w;
+    let rot_n = normalize(vec3<f32>(
+        n.x * c - n.y * s,
+        n.x * s + n.y * c,
+        max(n.z, 0.05),
+    ));
+    return vec4<f32>(rot_n * 0.5 + vec3<f32>(0.5), texel.a);
+}
+"#;
+
 /// Tier1+ GPU compute pass preprocessing active 2D point/spot lights + shadow occluders into storage.
 pub const LIGHTING_COMPUTE_PREP_WGSL: &str = r#"
 struct GpuLight2d {
@@ -348,6 +505,7 @@ struct GpuLighting2dBlock {
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
 @group(0) @binding(1) var scene_samp: sampler;
 @group(0) @binding(2) var<storage, read> lighting: GpuLighting2dBlock;
+@group(0) @binding(3) var normal_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -436,6 +594,10 @@ fn segment_penumbra_occlusion(
 @fragment
 fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(scene_tex, scene_samp, in.uv);
+    let n_tex = textureSample(normal_tex, scene_samp, in.uv);
+    let light_z = lighting.viewport_pad.w;
+    let n_raw = n_tex.xyz * 2.0 - vec3<f32>(1.0);
+    let normal = normalize(vec3<f32>(n_raw.xy, max(n_raw.z, 0.05)));
     let px = in.uv * lighting.viewport_pad.xy;
     var accum = lighting.ambient_count.rgb;
     let count = u32(lighting.ambient_count.w + 0.5);
@@ -476,8 +638,13 @@ fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
                 }
                 let vis = 1.0 - occ_total;
                 if (vis > 0.001) {
+                    var ndotl = 1.0;
+                    if (light_z > 0.001) {
+                        let l_dir = normalize(vec3<f32>(l.pos_inv_r2_intensity.xy - px, light_z));
+                        ndotl = max(dot(normal, l_dir), 0.0);
+                    }
                     let falloff = (1.0 - norm2) * (1.0 - norm2);
-                    accum = accum + l.color_source_radius.rgb * (falloff * spot_factor * vis);
+                    accum = accum + l.color_source_radius.rgb * (falloff * spot_factor * vis * ndotl);
                 }
             }
         }
@@ -504,6 +671,7 @@ struct GpuLighting2dBlock {
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
 @group(0) @binding(1) var scene_samp: sampler;
 @group(0) @binding(2) var<uniform> lighting: GpuLighting2dBlock;
+@group(0) @binding(3) var normal_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -592,6 +760,10 @@ fn segment_penumbra_occlusion(
 @fragment
 fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(scene_tex, scene_samp, in.uv);
+    let n_tex = textureSample(normal_tex, scene_samp, in.uv);
+    let light_z = lighting.viewport_pad.w;
+    let n_raw = n_tex.xyz * 2.0 - vec3<f32>(1.0);
+    let normal = normalize(vec3<f32>(n_raw.xy, max(n_raw.z, 0.05)));
     let px = in.uv * lighting.viewport_pad.xy;
     var accum = lighting.ambient_count.rgb;
     let count = u32(lighting.ambient_count.w + 0.5);
@@ -632,8 +804,13 @@ fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
                 }
                 let vis = 1.0 - occ_total;
                 if (vis > 0.001) {
+                    var ndotl = 1.0;
+                    if (light_z > 0.001) {
+                        let l_dir = normalize(vec3<f32>(l.pos_inv_r2_intensity.xy - px, light_z));
+                        ndotl = max(dot(normal, l_dir), 0.0);
+                    }
                     let falloff = (1.0 - norm2) * (1.0 - norm2);
-                    accum = accum + l.color_source_radius.rgb * (falloff * spot_factor * vis);
+                    accum = accum + l.color_source_radius.rgb * (falloff * spot_factor * vis * ndotl);
                 }
             }
         }
@@ -695,10 +872,11 @@ enum LightingResources {
 }
 
 impl LightingResources {
-    fn rebind_scene_color(
+    fn rebind_scene_textures(
         &mut self,
         gpu: &mut GpuDevice,
         scene_color: TextureHandle,
+        scene_normal: TextureHandle,
         sampler: SamplerHandle,
     ) -> Result<(), GpuError> {
         match self {
@@ -727,6 +905,10 @@ impl LightingResources {
                                 offset: 0,
                                 size: None,
                             },
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::Texture(scene_normal),
                         },
                     ],
                 })?;
@@ -758,6 +940,10 @@ impl LightingResources {
                                 offset: 0,
                                 size: None,
                             },
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::Texture(scene_normal),
                         },
                     ],
                 })?;
@@ -827,11 +1013,15 @@ pub struct Renderer2d {
     pipe_opaque: RenderPipelineHandle,
     pipe_alpha: RenderPipelineHandle,
     pipe_additive: RenderPipelineHandle,
+    normal_shader: engine_gpu::ShaderHandle,
+    normal_pipe: RenderPipelineHandle,
     sdf_shader: engine_gpu::ShaderHandle,
     sdf_pipe_alpha: RenderPipelineHandle,
     sdf_pipe_additive: RenderPipelineHandle,
     scene_color: TextureHandle,
+    scene_normal: TextureHandle,
     lit_color: TextureHandle,
+    normal_light_height_px: f32,
     nearest_sampler: SamplerHandle,
     lighting: Option<LightingResources>,
     retired_lighting: Vec<LightingResources>,
@@ -894,8 +1084,9 @@ impl Renderer2d {
         })?;
 
         let inst_stride = u64::try_from(std::mem::size_of::<SpriteInstanceGpu>()).unwrap();
+        // Reserve 2x slots per frame so albedo + normal-mapped sprite passes fit inside one ring.
         let ring_bytes_per_frame =
-            u64::from(config.max_sprites_per_frame.max(16)) * inst_stride + 256;
+            u64::from(config.max_sprites_per_frame.max(16)) * inst_stride * 2 + 512;
         let instance_ring = DynamicBufferRing::new(
             gpu,
             &BufferRingDesc {
@@ -969,6 +1160,31 @@ impl Renderer2d {
         let pipe_alpha = make_pipe(gpu, "renderer2d_alpha", BlendMode::AlphaBlend)?;
         let pipe_additive = make_pipe(gpu, "renderer2d_additive", BlendMode::Additive)?;
 
+        let normal_wgsl = match table.mode() {
+            ResourceTableMode::NativeBindingArray => SPRITE_NORMAL_BINDING_ARRAY_WGSL,
+            _ => SPRITE_NORMAL_BOUNDED_WGSL,
+        };
+        let normal_shader = gpu.create_shader(&ShaderDesc {
+            label: "renderer2d_normals_wgsl".to_owned(),
+            wgsl: normal_wgsl.to_owned(),
+        })?;
+        let normal_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "renderer2d_normals_alpha".to_owned(),
+            shader: normal_shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: vec![camera_bgl, table.bind_group_layout()],
+            vertex_buffers: vec![inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
         let sdf_stride = u64::try_from(std::mem::size_of::<GpuSdfShape2d>()).unwrap();
         let sdf_ring_bytes =
             u64::from(config.max_sprites_per_frame.clamp(256, 4096)) * sdf_stride + 256;
@@ -1030,6 +1246,14 @@ impl Renderer2d {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
+        let scene_normal = gpu.create_texture(&TextureDesc {
+            label: "renderer2d_scene_normal".to_owned(),
+            width: config.width,
+            height: config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
         let lit_color = gpu.create_texture(&TextureDesc {
             label: "renderer2d_lit_color".to_owned(),
             width: config.width,
@@ -1049,7 +1273,12 @@ impl Renderer2d {
         })?;
 
         let lighting = if config.include_lighting_feature {
-            Some(Self::init_lighting(gpu, scene_color, nearest_sampler)?)
+            Some(Self::init_lighting(
+                gpu,
+                scene_color,
+                scene_normal,
+                nearest_sampler,
+            )?)
         } else {
             None
         };
@@ -1091,11 +1320,15 @@ impl Renderer2d {
             pipe_opaque,
             pipe_alpha,
             pipe_additive,
+            normal_shader,
+            normal_pipe,
             sdf_shader,
             sdf_pipe_alpha,
             sdf_pipe_additive,
             scene_color,
+            scene_normal,
             lit_color,
+            normal_light_height_px: 24.0,
             nearest_sampler,
             lighting,
             retired_lighting: Vec::new(),
@@ -1107,6 +1340,7 @@ impl Renderer2d {
     fn init_lighting(
         gpu: &mut GpuDevice,
         scene_color: TextureHandle,
+        scene_normal: TextureHandle,
         sampler: SamplerHandle,
     ) -> Result<LightingResources, GpuError> {
         let block_size = u64::try_from(std::mem::size_of::<GpuLighting2dBlock>()).unwrap();
@@ -1192,6 +1426,12 @@ impl Renderer2d {
                         kind: BindingKind::StorageBufferReadOnly,
                         array_count: None,
                     },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
                 ],
             })?;
             let lit_bg = gpu.create_bind_group(&BindGroupDesc {
@@ -1213,6 +1453,10 @@ impl Renderer2d {
                             offset: 0,
                             size: None,
                         },
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Texture(scene_normal),
                     },
                 ],
             })?;
@@ -1275,6 +1519,12 @@ impl Renderer2d {
                         kind: BindingKind::UniformBuffer,
                         array_count: None,
                     },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
                 ],
             })?;
             let lit_bg = gpu.create_bind_group(&BindGroupDesc {
@@ -1296,6 +1546,10 @@ impl Renderer2d {
                             offset: 0,
                             size: None,
                         },
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Texture(scene_normal),
                     },
                 ],
             })?;
@@ -1406,6 +1660,14 @@ impl Renderer2d {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
+        let new_normal = gpu.create_texture(&TextureDesc {
+            label: "renderer2d_scene_normal".to_owned(),
+            width: new_w,
+            height: new_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
         let new_lit = gpu.create_texture(&TextureDesc {
             label: "renderer2d_lit_color".to_owned(),
             width: new_w,
@@ -1415,15 +1677,23 @@ impl Renderer2d {
             ..TextureDesc::default()
         })?;
         if let Some(lighting) = self.lighting.as_mut() {
-            lighting.rebind_scene_color(gpu, new_scene, self.nearest_sampler)?;
+            lighting.rebind_scene_textures(gpu, new_scene, new_normal, self.nearest_sampler)?;
         }
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
+        let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
         let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
         self.config.width = new_w;
         self.config.height = new_h;
         gpu.destroy_texture(old_lit)?;
+        gpu.destroy_texture(old_normal)?;
         gpu.destroy_texture(old_scene)?;
         Ok(())
+    }
+
+    /// Sets the virtual 3D elevation height (in logical pixels above the 2D plane, default `24.0`)
+    /// used when computing `N·L` lighting for sprites with [`Sprite2d::normal_texture`].
+    pub fn set_normal_light_height_px(&mut self, height_px: f32) {
+        self.normal_light_height_px = height_px.max(1.0);
     }
 
     /// Toggles the removable `lighting_2d` feature on/off without rebuilding pipelines.
@@ -1535,6 +1805,8 @@ impl Renderer2d {
         keyed.sort_unstable_by_key(|(k, id, _)| (*k, *id));
 
         let mut instances = Vec::with_capacity(sprites.len());
+        let mut normal_instances: Vec<SpriteInstanceGpu> = Vec::new();
+        let mut normal_batches: Vec<(BindGroupHandle, u32, u32)> = Vec::new();
         let mut shape_instances = Vec::with_capacity(shapes.len());
         let mut world_ops: Vec<DrawOp> = Vec::new();
         let mut ui_ops: Vec<DrawOp> = Vec::new();
@@ -1568,7 +1840,42 @@ impl Renderer2d {
                         rot_sin,
                         _pad: 0,
                     });
-                    let target_ops = if lighting_active && sprite.layer >= Layer2d::UI {
+                    let is_ui_unlit = lighting_active && sprite.layer >= Layer2d::UI;
+                    if lighting_active
+                        && !is_ui_unlit
+                        && let Some(norm_slot) = sprite.normal_texture
+                    {
+                        let norm_res = self.table.resolve_or_error(norm_slot);
+                        let nidx = u32::try_from(normal_instances.len()).map_err(|_| {
+                            GpuError::ArithmeticOverflow {
+                                context: "Renderer2d::normal_instance_index",
+                            }
+                        })?;
+                        let flip_x_sign = if sprite.flip_x { -1.0 } else { 1.0 };
+                        let flip_y_sign = if sprite.flip_y { -1.0 } else { 1.0 };
+                        normal_instances.push(SpriteInstanceGpu {
+                            pos_size: [
+                                sprite.pos_px[0],
+                                sprite.pos_px[1],
+                                sprite.size_px[0],
+                                sprite.size_px[1],
+                            ],
+                            uv_rect: [fu0, fv0, fu1, fv1],
+                            tint: [flip_x_sign, flip_y_sign, rot_cos, rot_sin],
+                            tex_index: norm_res.shader_index,
+                            rot_cos,
+                            rot_sin,
+                            _pad: 0,
+                        });
+                        if let Some(last) = normal_batches.last_mut()
+                            && last.0 == norm_res.bind_group
+                        {
+                            last.2 += 1;
+                        } else {
+                            normal_batches.push((norm_res.bind_group, nidx, nidx + 1));
+                        }
+                    }
+                    let target_ops = if is_ui_unlit {
                         &mut ui_ops
                     } else {
                         &mut world_ops
@@ -1631,6 +1938,11 @@ impl Renderer2d {
         } else {
             Some(self.instance_ring.write_slice(gpu, &instances)?)
         };
+        let normal_slice = if normal_instances.is_empty() {
+            None
+        } else {
+            Some(self.instance_ring.write_slice(gpu, &normal_instances)?)
+        };
         let shape_slice = if shape_instances.is_empty() {
             None
         } else {
@@ -1639,7 +1951,16 @@ impl Renderer2d {
 
         // Upload lighting parameters if the removable lighting feature is active.
         if lighting_active && let Some(settings) = lighting_settings {
-            let raw = pack_raw_lights(settings, [self.config.width, self.config.height]);
+            let light_z = if normal_slice.is_some() {
+                self.normal_light_height_px.max(1.0)
+            } else {
+                0.0
+            };
+            let raw = pack_raw_lights_with_normal_height(
+                settings,
+                [self.config.width, self.config.height],
+                light_z,
+            );
             match self.lighting.as_ref() {
                 Some(LightingResources::ComputeStorage { raw_buf, .. }) => {
                     gpu.write_buffer(*raw_buf, 0, bytemuck::bytes_of(&raw))?;
@@ -1749,6 +2070,39 @@ impl Renderer2d {
             },
             |pass| emit_ops(pass, &world_ops),
         )?;
+
+        // Render tangent-space 2D sprite normal maps into `scene_normal` ONLY when present!
+        if let Some(n_slice) = normal_slice {
+            let normal_pipe = self.normal_pipe;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "normals_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        self.scene_normal,
+                        ClearColor::from_rgba8(128, 128, 255, 255),
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(normal_pipe)?;
+                    pass.set_bind_group(0, camera_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        n_slice.buffer,
+                        n_slice.offset,
+                        Some(n_slice.size_bytes),
+                    )?;
+                    pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                    for &(bg, start, end) in &normal_batches {
+                        pass.set_bind_group(1, bg)?;
+                        pass.draw_indexed(0..6, 0, start..end);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
 
         let output_tex = if lighting_active {
             if let Some(lighting) = self.lighting.as_ref() {
@@ -1897,6 +2251,8 @@ impl Renderer2d {
         gpu.destroy_shader(self.sdf_shader)?;
         self.sdf_ring.destroy(gpu)?;
 
+        gpu.destroy_render_pipeline(self.normal_pipe)?;
+        gpu.destroy_shader(self.normal_shader)?;
         gpu.destroy_render_pipeline(self.pipe_additive)?;
         gpu.destroy_render_pipeline(self.pipe_alpha)?;
         gpu.destroy_render_pipeline(self.pipe_opaque)?;
@@ -1914,6 +2270,7 @@ impl Renderer2d {
         }
         gpu.destroy_sampler(self.nearest_sampler)?;
         gpu.destroy_texture(self.lit_color)?;
+        gpu.destroy_texture(self.scene_normal)?;
         gpu.destroy_texture(self.scene_color)?;
         Ok(())
     }
@@ -1961,6 +2318,31 @@ mod shader_tests {
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
             ],
             fallback_shader: Some("sprite_bounded".to_owned()),
+            ..ShaderContract::default()
+        })
+        .unwrap();
+
+        let _norm_bounded = validate_contract(&ShaderContract {
+            name: "sprite_normal_bounded".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SPRITE_NORMAL_BOUNDED_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+
+        let _norm_array = validate_contract(&ShaderContract {
+            name: "sprite_normal_binding_array".to_owned(),
+            tier: ShaderTier::NativeModern,
+            wgsl: SPRITE_NORMAL_BINDING_ARRAY_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            fallback_shader: Some("sprite_normal_bounded".to_owned()),
             ..ShaderContract::default()
         })
         .unwrap();

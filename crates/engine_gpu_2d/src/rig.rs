@@ -330,6 +330,7 @@ impl Rig2d {
             let seq_u64 = u64::try_from(seq).unwrap_or(0);
             out.push(Sprite2d {
                 texture,
+                normal_texture: None,
                 pos_px: [center_px[0] - eff_w * 0.5, center_px[1] - eff_h * 0.5],
                 size_px: [eff_w, eff_h],
                 uv_rect,

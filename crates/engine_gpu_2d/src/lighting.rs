@@ -345,6 +345,18 @@ const _: () = {
 /// Packs raw lights and shadow occluders into a GPU input block prior to compute or CPU preprocessing.
 #[must_use]
 pub fn pack_raw_lights(settings: &Lighting2dSettings, viewport_px: [u32; 2]) -> GpuLighting2dBlock {
+    pack_raw_lights_with_normal_height(settings, viewport_px, 0.0)
+}
+
+/// Packs raw lights, shadow occluders, and an optional 3D light elevation `normal_light_height_px`
+/// (`> 0.0` activates tangent-space 2D normal-mapped `N·L` shading in the lighting composite pass;
+/// `0.0` keeps flat un-bumped 2D illumination).
+#[must_use]
+pub fn pack_raw_lights_with_normal_height(
+    settings: &Lighting2dSettings,
+    viewport_px: [u32; 2],
+    normal_light_height_px: f32,
+) -> GpuLighting2dBlock {
     let count = settings.lights.len().min(MAX_LIGHTS_2D);
     let mut lights = [GpuLight2d::default(); MAX_LIGHTS_2D];
     for (dst, src) in lights.iter_mut().zip(settings.lights.iter().take(count)) {
@@ -394,7 +406,7 @@ pub fn pack_raw_lights(settings: &Lighting2dSettings, viewport_px: [u32; 2]) -> 
         viewport_px[0].max(1) as f32,
         viewport_px[1].max(1) as f32,
         occ_count_f32,
-        0.0,
+        normal_light_height_px.max(0.0),
     ];
     GpuLighting2dBlock {
         ambient_count: [
@@ -424,6 +436,89 @@ pub fn preprocess_lights_cpu(raw: &GpuLighting2dBlock) -> GpuLighting2dBlock {
         light.color_source_radius[1] *= intensity;
         light.color_source_radius[2] *= intensity;
         light.color_source_radius[3] = light.color_source_radius[3].max(0.0);
+    }
+    out
+}
+
+fn pack_normal_rgba8(nx: f32, ny: f32, nz: f32, alpha: u8) -> [u8; 4] {
+    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+    let q = |v: f32| -> u8 {
+        let s = ((v / len) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            s.floor().clamp(0.0, 255.0) as u8
+        }
+    };
+    [q(nx), q(ny), q(nz), alpha]
+}
+
+/// Generates a 2D tangent-space RGBA8 normal map for a smooth 3D hemisphere/dome of `diameter × diameter`
+/// pixels (`+X` right, `+Y` down in 2D screen coordinates, `+Z` toward viewer; transparent outside circle).
+#[must_use]
+pub fn generate_hemisphere_normal_map_2d(diameter: u32) -> Vec<u8> {
+    let d = diameter.max(2);
+    #[allow(clippy::cast_precision_loss)]
+    let df = d as f32;
+    let r = df * 0.5;
+    let total = usize::try_from(d)
+        .unwrap_or(2)
+        .saturating_mul(usize::try_from(d).unwrap_or(2))
+        .saturating_mul(4);
+    let mut out = Vec::with_capacity(total);
+    for y in 0..d {
+        #[allow(clippy::cast_precision_loss)]
+        let ny = ((y as f32 + 0.5) - r) / r;
+        for x in 0..d {
+            #[allow(clippy::cast_precision_loss)]
+            let nx = ((x as f32 + 0.5) - r) / r;
+            let r2 = nx * nx + ny * ny;
+            if r2 <= 1.0 {
+                let nz = (1.0 - r2).max(0.0).sqrt().max(0.05);
+                out.extend_from_slice(&pack_normal_rgba8(nx, ny, nz, 255));
+            } else {
+                out.extend_from_slice(&[128, 128, 255, 0]);
+            }
+        }
+    }
+    out
+}
+
+/// Generates a 2D tangent-space RGBA8 normal map for a beveled tile (`+X` right, `+Y` down, `+Z` out)
+/// with sloped borders of `bevel_px` pixels around a flat center face.
+#[must_use]
+pub fn generate_beveled_tile_normal_map_2d(width: u32, height: u32, bevel_px: u32) -> Vec<u8> {
+    let w = width.max(2);
+    let h = height.max(2);
+    let b = bevel_px.max(1).min(w / 2).min(h / 2);
+    #[allow(clippy::cast_precision_loss)]
+    let bf = b as f32;
+    let total = usize::try_from(w)
+        .unwrap_or(2)
+        .saturating_mul(usize::try_from(h).unwrap_or(2))
+        .saturating_mul(4);
+    let mut out = Vec::with_capacity(total);
+    for y in 0..h {
+        let dy_top = y;
+        let dy_bot = h - 1 - y;
+        for x in 0..w {
+            let dx_left = x;
+            let dx_right = w - 1 - x;
+            let mut nx = 0.0f32;
+            let mut ny = 0.0f32;
+            #[allow(clippy::cast_precision_loss)]
+            if dx_left < b {
+                nx -= 1.0 - (dx_left as f32 / bf);
+            } else if dx_right < b {
+                nx += 1.0 - (dx_right as f32 / bf);
+            }
+            #[allow(clippy::cast_precision_loss)]
+            if dy_top < b {
+                ny -= 1.0 - (dy_top as f32 / bf);
+            } else if dy_bot < b {
+                ny += 1.0 - (dy_bot as f32 / bf);
+            }
+            out.extend_from_slice(&pack_normal_rgba8(nx * 0.85, ny * 0.85, 0.75, 255));
+        }
     }
     out
 }
@@ -524,5 +619,23 @@ mod tests {
         assert!((center_beam - 1.0).abs() < 1e-5);
         assert!(edge_beam > 0.15 && edge_beam < 0.85, "got {edge_beam}");
         assert_eq!(behind_beam, 0.0);
+
+        // Procedural 2D normal-map generators produce symmetric tilted normals & clean masks.
+        let hemi = generate_hemisphere_normal_map_2d(16);
+        assert_eq!(hemi.len(), 16 * 16 * 4);
+        // Corner (0,0) is outside circle -> alpha 0; center (8,8) points almost pure +Z -> B >= 250.
+        assert_eq!(hemi[3], 0);
+        let center_i = (8 * 16 + 8) * 4;
+        assert_eq!(hemi[center_i + 3], 255);
+        assert!(hemi[center_i + 2] >= 250);
+        // Left side (2,8) tilts -X (R < 80); right side (13,8) tilts +X (R > 175).
+        assert!(hemi[(8 * 16 + 2) * 4] < 80);
+        assert!(hemi[(8 * 16 + 13) * 4] > 175);
+
+        let bevel = generate_beveled_tile_normal_map_2d(16, 16, 3);
+        assert_eq!(bevel.len(), 16 * 16 * 4);
+        assert!(bevel[(8 * 16) * 4] < 80); // left bevel tilts -X
+        assert!(bevel[(8 * 16 + 15) * 4] > 175); // right bevel tilts +X
+        assert_eq!(bevel[(8 * 16 + 8) * 4], 128); // flat center
     }
 }
