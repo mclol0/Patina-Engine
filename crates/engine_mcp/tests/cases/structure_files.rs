@@ -3,7 +3,8 @@
 //! `scene_validate` and Studio's Problems list alike, with a stable code, the entity, the file
 //! and the check's own first finding, as export words it. Validation reports only: it refuses
 //! and writes nothing, and reads an oversized file's length, not the file, as the check does.
-//! The oversized file here is sparse, so it takes no disk space.
+//! A recipe set as well is refused first (`destruction.source_conflict`), before the file is
+//! read, and reported so. The oversized files here are sparse, so they take no disk space.
 use super::meadowbrook::open;
 use super::rename_prefab_references::{KIT, MAIN, with_prefabs};
 use super::uncompilable_script::{export_error, mcp_problems, studio, studio_problems};
@@ -393,4 +394,201 @@ fn a_kept_check_is_redone_when_the_file_or_the_settings_change() {
         "destruction.structure_missing"
     );
     assert_eq!(mcp_problems(&mut c), missing);
+}
+
+fn recipe(cells: [u32; 3]) -> Value {
+    json!({"shape":"grid","size_m":[4.0,2.0,0.2],"cells":cells})
+}
+
+/// A destructible cooked from `structure` and, unless `None`, from `recipe` too.
+fn both(structure: &str, recipe: Option<Value>) -> Value {
+    json!({"preset":"structural","material":"brick","structure":structure,"recipe":recipe})
+}
+
+fn set_destructible(root: &Path, entity: &str, value: Value) {
+    edit_json(root, MAIN, |m| {
+        m["entities"][entity]["components"][DESTRUCTIBLE] = value;
+    });
+}
+
+#[test]
+fn a_recipe_set_with_a_structure_file_is_reported_alike_whatever_the_file() {
+    // The conflict is judged before the file is read, so it comes first for every file.
+    let cases: [(&str, Option<String>); 5] = [
+        ("good", Some(HOUSE.into())),
+        ("missing", None),
+        ("unparseable", Some("{ not json".into())),
+        ("invalid", Some(bad_material())),
+        ("too large", Some(String::new())),
+    ];
+    for (what, text) in cases {
+        let (_p, root) = fixture(text.as_deref());
+        if what == "too large" {
+            std::fs::File::create(root.join(WALL))
+                .unwrap()
+                .set_len(MAX_STRUCTURE_BYTES + 1)
+                .unwrap();
+        }
+        set_destructible(&root, "4", both(WALL, Some(recipe([2, 1, 1]))));
+        let mut c = open(&root, true);
+        let finding = tool_finding(&mut c, 4);
+        assert_eq!(finding["code"], "destruction.source_conflict", "{what}");
+        assert_eq!(
+            finding["path"],
+            "scene/entities/4/components/engine.destructible/recipe"
+        );
+        assert_eq!(finding["got"], format!("recipe and {WALL}"));
+        let want = [problem(4, WALL, &finding)];
+        assert_eq!(mcp_problems(&mut c), want, "{what}");
+        assert_eq!(export_error(&mut c), Some(refusal(4, &finding)), "{what}");
+        assert_eq!(studio_problems(&studio(&root)), want, "{what}");
+        // Play still starts and says so, as before.
+        let log = play_log(&root);
+        assert_eq!(log.len(), 1, "{what}: {log:?}");
+        assert!(log[0].contains("destruction.source_conflict"), "{log:?}");
+    }
+}
+
+#[test]
+fn a_recipe_alone_and_a_structure_alone_are_clean() {
+    for value in [both("", Some(recipe([2, 1, 1]))), cooked(WALL)] {
+        let (_p, root) = fixture(Some(HOUSE));
+        set_destructible(&root, "4", value);
+        let mut c = open(&root, true);
+        assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+        assert_eq!(export_error(&mut c), None);
+        assert_eq!(studio_problems(&studio(&root)), Vec::<Value>::new());
+        assert_eq!(play_log(&root), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn an_invalid_recipe_with_a_structure_keeps_its_own_problem() {
+    let (_p, root) = fixture(Some(HOUSE));
+    set_destructible(&root, "4", both(WALL, Some(recipe([0, 1, 1]))));
+    let mut c = open(&root, true);
+    let finding = tool_finding(&mut c, 4);
+    assert_eq!(finding["code"], "destruction.source_conflict");
+    let own = json!({"severity":"error","entity":"4","asset_ref":null,
+        "message":"Invalid value for `engine.destructible.recipe`: recipe.cells: expected at least 1 cell on each axis, got [0, 1, 1]"});
+    let want = [own.clone(), problem(4, WALL, &finding)];
+    assert_eq!(mcp_problems(&mut c), want);
+    // Export gives the conflict first; Studio's Play refuses with the recipe's own words.
+    assert_eq!(export_error(&mut c), Some(refusal(4, &finding)));
+    let mut s = studio(&root);
+    assert_eq!(studio_problems(&s), want);
+    assert_eq!(s.start_play().unwrap_err().to_string(), own["message"]);
+}
+
+#[test]
+fn prefab_instance_and_override_conflicts_are_judged_alike() {
+    // Prefab file with both; prefab with the file and the instance adding a recipe; prefab
+    // with a recipe and the instance adding the file; and a file two entities share.
+    let (kit_both, kit_file, kit_recipe) = (
+        both(WALL, Some(recipe([2, 1, 1]))),
+        cooked(WALL),
+        both("", Some(recipe([2, 1, 1]))),
+    );
+    let cases = [
+        (kit_both, None),
+        (kit_file, Some(json!({"recipe": recipe([2, 1, 1])}))),
+        (kit_recipe, Some(json!({"structure": WALL}))),
+    ];
+    for (kit, instance) in cases {
+        let (_p, root) = fixture(Some(HOUSE));
+        edit_json(&root, MAIN, |m| {
+            let e = &mut m["entities"];
+            e["4"]["components"]
+                .as_object_mut()
+                .unwrap()
+                .remove(DESTRUCTIBLE);
+            if let Some(over) = &instance {
+                e["12"]["components"][DESTRUCTIBLE] = over.clone();
+            }
+        });
+        edit_json(&root, KIT, |k| k["components"][DESTRUCTIBLE] = kit.clone());
+        let mut c = open(&root, true);
+        let finding = tool_finding(&mut c, 12);
+        assert_eq!(
+            finding["code"], "destruction.source_conflict",
+            "{instance:?}"
+        );
+        let want = [problem(12, WALL, &finding)];
+        assert_eq!(mcp_problems(&mut c), want, "{instance:?}");
+        assert_eq!(export_error(&mut c), Some(refusal(12, &finding)));
+        assert_eq!(studio_problems(&studio(&root)), want, "{instance:?}");
+    }
+    let (_p, root) = fixture(Some(HOUSE));
+    set_destructible(&root, "3", both(WALL, Some(recipe([2, 1, 1]))));
+    set_destructible(&root, "4", both(WALL, Some(recipe([2, 1, 1]))));
+    let mut c = open(&root, true);
+    let want = [
+        problem(3, WALL, &tool_finding(&mut c, 3)),
+        problem(4, WALL, &tool_finding(&mut c, 4)),
+    ];
+    assert_eq!(mcp_problems(&mut c), want);
+    assert_eq!(studio_problems(&studio(&root)), want);
+}
+
+#[test]
+fn removing_either_source_clears_the_conflict_in_both_hosts() {
+    // The file is bad too: without the recipe it is reported once, as the file's problem.
+    let (_p, root) = fixture(Some("{ not json"));
+    set_destructible(&root, "4", both(WALL, Some(recipe([2, 1, 1]))));
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    let code =
+        |p: &[Value]| -> Vec<Value> { p.iter().map(|p| p["finding"]["code"].clone()).collect() };
+    assert_eq!(
+        code(&mcp_problems(&mut c)),
+        [json!("destruction.source_conflict")]
+    );
+    assert_eq!(
+        code(&studio_problems(&s)),
+        [json!("destruction.source_conflict")]
+    );
+    let set = |c: &mut super::Client, rev: &str, field: &str, value: Value| {
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":rev,"label":"Edit","dry_run":false,"edits":[{
+                "op":"component.set","entity":"4","component":DESTRUCTIBLE,
+                "field":field,"value":value}]}),
+            true,
+        );
+    };
+    // Clearing the recipe leaves the file's own problem, once.
+    set(&mut c, "0", "recipe", Value::Null);
+    s.set_entity_property(SceneEntityId(4), DESTRUCTIBLE, "recipe", Value::Null, None)
+        .unwrap();
+    let file = [problem(4, WALL, &tool_finding(&mut c, 4))];
+    assert_eq!(file[0]["finding"]["code"], "destruction.structure_invalid");
+    assert_eq!(mcp_problems(&mut c), file);
+    assert_eq!(studio_problems(&s), file);
+    // Undo brings the conflict back.
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    s.undo().unwrap();
+    assert_eq!(
+        code(&mcp_problems(&mut c)),
+        [json!("destruction.source_conflict")]
+    );
+    assert_eq!(
+        code(&studio_problems(&s)),
+        [json!("destruction.source_conflict")]
+    );
+    // Clearing the structure instead leaves a recipe, which is clean.
+    set(&mut c, "2", "structure", json!(""));
+    s.set_entity_property(SceneEntityId(4), DESTRUCTIBLE, "structure", json!(""), None)
+        .unwrap();
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    let out = c.rpc(
+        "tools/call",
+        json!({"name":"scene_export","arguments":{"expected_revision":"3","target":"web","dry_run":true}}),
+    );
+    assert_eq!(
+        out["result"]["structuredContent"]["message"],
+        Value::Null,
+        "{out}"
+    );
+    assert_ne!(out["result"]["isError"], true, "{out}");
 }
