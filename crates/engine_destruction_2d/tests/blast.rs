@@ -279,3 +279,75 @@ fn the_same_charge_gives_the_same_ruin_on_every_target() {
 }
 /// Pinned from native x86_64; `wasm32-wasip1` must give the same.
 const BLAST_DIGEST: u64 = 0xcbcc_466d_b53c_f0e2;
+
+#[path = "../../engine_destruction/tests/support/timing.rs"]
+mod timing;
+
+/// The one-wall reference in a game: the pinned charge above, through the whole runtime,
+/// timed per tick. Run in release: `cargo test --release -p engine_destruction_2d --features
+/// ecs --test blast -- --ignored --nocapture`, and report the machine.
+#[test]
+#[ignore = "timing; run in release and report the machine"]
+fn the_wall_against_the_gates() {
+    use engine_destruction::preset::gates;
+    use timing::{RUNS, Samples, report, report_once, time};
+    let scene = "2D wall, 210 bricks, 60 kJ charge";
+    let (mut physics, mut destruction, mut share) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..RUNS {
+        let (mut world, mut res) = start();
+        let (mut p, mut ds, mut sh) = (Samples::default(), Samples::default(), Samples::default());
+        for tick in 0..630 {
+            if tick == 30 {
+                charge(&mut res, DamageKind::Explosive, CHARGE_J);
+            }
+            let (_, a) = time(|| res.get_mut::<DynamicsWorld>().unwrap().step());
+            let (_, b) = time(|| step_destruction(&mut world, &mut res));
+            assert!(res.remove::<DestructionEvents>().unwrap().issue.is_none());
+            if tick >= 30 {
+                p.push(a);
+                ds.push(b);
+                sh.push(a + b);
+            }
+        }
+        assert_eq!(
+            digest(&res),
+            BLAST_DIGEST,
+            "the timed run is the pinned run"
+        );
+        physics.push(p);
+        destruction.push(ds);
+        share.push(sh);
+    }
+    report(scene, "solver step, all bodies", &physics, None);
+    report(
+        scene,
+        "destruction step (analysis, settle, sections, push, collision), an upper bound on analysis",
+        &destruction,
+        Some(("2D analysis normal", gates::ANALYSIS_NORMAL_MS_2D, "worst")),
+    );
+    report(
+        scene,
+        "destruction share of physics (solver + destruction step)",
+        &share,
+        Some(("physics share", gates::PHYSICS_SHARE_MS, "worst")),
+    );
+    // Enabled, nothing breaking: the destruction step on a standing wall.
+    let quiet: Vec<f64> = (0..RUNS)
+        .map(|_| {
+            let (mut world, mut res) = start();
+            let mut total = 0.0;
+            for _ in 0..1000 {
+                res.get_mut::<DynamicsWorld>().unwrap().step();
+                total += time(|| step_destruction(&mut world, &mut res)).1;
+                res.remove::<DestructionEvents>();
+            }
+            total / 1000.0
+        })
+        .collect();
+    report_once(
+        scene,
+        "quiet destruction step, standing wall",
+        &quiet,
+        Some(("idle check", gates::IDLE_CHECK_MS)),
+    );
+}

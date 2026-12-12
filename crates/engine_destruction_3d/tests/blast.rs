@@ -456,3 +456,106 @@ fn the_same_charge_gives_the_same_ruin_on_every_target() {
     assert_ne!(thrown, ruin(false), "the push changes the ruin");
     assert_eq!(thrown, BLAST_PIN, "{thrown:#018x}");
 }
+
+#[path = "../../engine_destruction/tests/support/timing.rs"]
+mod timing;
+
+/// The 3D wall reference: the pinned charge above, timed per tick. Run in release:
+/// `cargo test --release -p engine_destruction_3d --test blast -- --ignored --nocapture`, and
+/// report the machine.
+#[test]
+#[ignore = "timing; run in release and report the machine"]
+fn the_3d_wall_against_the_gates() {
+    use engine_destruction::preset::gates;
+    use timing::{RUNS, Samples, report, report_once, time};
+    let scene = "3D wall, 32 blocks, 4 MJ charge";
+    let mut analysis = Vec::new();
+    let (mut physics, mut destruction, mut share) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..RUNS {
+        let mut g = Game::new(true);
+        g.hit(DamageKind::Explosive, CHARGE_J);
+        let (mut an, mut p, mut ds, mut sh) = (
+            Samples::default(),
+            Samples::default(),
+            Samples::default(),
+            Samples::default(),
+        );
+        // `Game::run`, one tick at a time, with each part timed.
+        for _ in 0..600 {
+            g.tick += 1;
+            let busy = g.set.dirty() > 0;
+            let (_, a) = time(|| g.set.tick(4096));
+            if busy {
+                an.push(a);
+            }
+            let (_, b) = time(|| {
+                let settle = g.set.settle(g.tick);
+                g.view.apply(&mut g.bodies, &settle).unwrap();
+                g.events.extend(settle);
+                g.view.throw(&mut g.bodies, &g.set, &g.events).unwrap();
+                g.events.clear();
+            });
+            let (_, c) = time(|| g.bodies.step());
+            let (_, d) = time(|| g.view.tick(&mut g.bodies).unwrap());
+            p.push(c);
+            ds.push(a + b + d);
+            sh.push(a + b + c + d);
+        }
+        assert_eq!(fold(&g), BLAST_PIN, "the timed run is the pinned run");
+        analysis.push(an);
+        physics.push(p);
+        destruction.push(ds);
+        share.push(sh);
+    }
+    report(
+        scene,
+        "analysis, ticks with work, normal",
+        &analysis,
+        Some(("analysis normal", gates::ANALYSIS_NORMAL_MS, "mean")),
+    );
+    report(
+        scene,
+        "analysis, ticks with work, cap",
+        &analysis,
+        Some(("analysis cap", gates::ANALYSIS_CAP_MS, "worst")),
+    );
+    report(scene, "solver step, all bodies", &physics, None);
+    report(
+        scene,
+        "destruction step (analysis, settle, sections, push)",
+        &destruction,
+        None,
+    );
+    report(
+        scene,
+        "destruction share of physics (solver + destruction step)",
+        &share,
+        Some(("physics share", gates::PHYSICS_SHARE_MS, "worst")),
+    );
+    let quiet: Vec<f64> = (0..RUNS)
+        .map(|_| {
+            let mut g = Game::new(true);
+            let mut total = 0.0;
+            for _ in 0..1000 {
+                g.tick += 1;
+                total += time(|| {
+                    g.set.tick(4096);
+                    let settle = g.set.settle(g.tick);
+                    g.view.apply(&mut g.bodies, &settle).unwrap();
+                    g.view.throw(&mut g.bodies, &g.set, &settle).unwrap();
+                })
+                .1;
+                g.bodies.step();
+                total += time(|| g.view.tick(&mut g.bodies).unwrap()).1;
+            }
+            assert_eq!(g.view.active(), 0);
+            total / 1000.0
+        })
+        .collect();
+    report_once(
+        scene,
+        "quiet destruction step, standing wall",
+        &quiet,
+        Some(("idle check", gates::IDLE_CHECK_MS)),
+    );
+}

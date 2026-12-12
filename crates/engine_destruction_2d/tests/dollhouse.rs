@@ -992,3 +992,133 @@ fn an_island_too_big_for_one_body_falls_as_touching_slabs() {
     }
     assert_eq!((g.view.active(), g.view.rubble()), (0, 2));
 }
+
+#[path = "../../engine_destruction/tests/support/timing.rs"]
+mod timing;
+
+/// The 2D A reference: the pinned dollhouse support cut, timed per tick. Run in release:
+/// `cargo test --release -p engine_destruction_2d --test dollhouse -- --ignored --nocapture`,
+/// and report the machine.
+#[test]
+#[ignore = "timing; run in release and report the machine"]
+fn the_dollhouse_cut_against_the_gates() {
+    use engine_destruction::preset::gates;
+    use timing::{RUNS, Samples, report, report_once, time};
+    let scene = "2D dollhouse support cut";
+    let mut analysis = Vec::new();
+    let (mut physics, mut destruction, mut share) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..RUNS {
+        let mut g = Game::new(&dollhouse(), Preset::Structural.budgets_2d(false));
+        g.hit(DamageKind::Melee, 400.0, [-2.2, 1.0]);
+        let (mut an, mut p, mut ds, mut sh) = (
+            Samples::default(),
+            Samples::default(),
+            Samples::default(),
+            Samples::default(),
+        );
+        // `Game::run`, one tick at a time, with each part timed.
+        for _ in 0..900 {
+            g.tick += 1;
+            let busy = g.set.dirty() > 0;
+            let (_, a) = time(|| g.set.tick(g.units));
+            if busy {
+                an.push(a);
+            }
+            let (events, b) = time(|| {
+                let events = g.set.settle(g.tick);
+                g.view.apply(&mut g.world, &events).unwrap();
+                events
+            });
+            g.journal.extend(events);
+            let (_, c) = time(|| g.world.step());
+            let (_, d) = time(|| {
+                for (id, hit) in engine_destruction_2d::debris_hits(&[&g.view], &g.world) {
+                    g.journal.extend(g.set.damage(id, g.tick, &hit).unwrap());
+                }
+                g.view.tick(&mut g.world).unwrap();
+            });
+            p.push(c);
+            ds.push(a + b + d);
+            sh.push(a + b + c + d);
+        }
+        let bytes = encode_journal(&g.journal).unwrap();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |b: &[u8]| {
+            for x in b {
+                h = (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        eat(&bytes);
+        let ids: Vec<String> = g.view.sections().map(|(id, _)| id.to_owned()).collect();
+        for id in ids {
+            eat(id.as_bytes());
+            let s = g.world.state(&id).unwrap();
+            for v in [s.position[0], s.position[1], s.rotation] {
+                eat(&v.to_bits().to_le_bytes());
+            }
+        }
+        assert_eq!(
+            (g.journal.len(), h),
+            RUIN_PIN,
+            "the timed run is the pinned run"
+        );
+        analysis.push(an);
+        physics.push(p);
+        destruction.push(ds);
+        share.push(sh);
+    }
+    report(
+        scene,
+        "analysis, ticks with work, normal",
+        &analysis,
+        Some(("2D analysis normal", gates::ANALYSIS_NORMAL_MS_2D, "mean")),
+    );
+    report(
+        scene,
+        "analysis, ticks with work, cap",
+        &analysis,
+        Some(("analysis cap", gates::ANALYSIS_CAP_MS, "worst")),
+    );
+    report(scene, "solver step, all bodies", &physics, None);
+    report(
+        scene,
+        "destruction step (analysis, settle, sections, debris)",
+        &destruction,
+        None,
+    );
+    report(
+        scene,
+        "destruction share of physics (solver + destruction step)",
+        &share,
+        Some(("physics share", gates::PHYSICS_SHARE_MS, "worst")),
+    );
+    let quiet: Vec<f64> = (0..RUNS)
+        .map(|_| {
+            let mut g = Game::new(&dollhouse(), Preset::Structural.budgets_2d(false));
+            g.run(120);
+            let mut total = 0.0;
+            for _ in 0..1000 {
+                g.tick += 1;
+                g.world.step();
+                total += time(|| {
+                    g.set.tick(g.units);
+                    let events = g.set.settle(g.tick);
+                    g.view.apply(&mut g.world, &events).unwrap();
+                    for (id, hit) in engine_destruction_2d::debris_hits(&[&g.view], &g.world) {
+                        g.journal.extend(g.set.damage(id, g.tick, &hit).unwrap());
+                    }
+                    g.view.tick(&mut g.world).unwrap();
+                })
+                .1;
+            }
+            assert!(g.journal.is_empty(), "nothing breaks while it stands");
+            total / 1000.0
+        })
+        .collect();
+    report_once(
+        scene,
+        "quiet destruction step, standing dollhouse",
+        &quiet,
+        Some(("idle check", gates::IDLE_CHECK_MS)),
+    );
+}
