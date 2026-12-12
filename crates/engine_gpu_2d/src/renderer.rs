@@ -24,6 +24,9 @@ use crate::lighting::{
     DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings,
     pack_raw_lights_with_normal_height, preprocess_lights_cpu,
 };
+use crate::mesh2d::{
+    MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d,
+};
 use crate::postfx::{
     GpuBloom2dUniform, POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL,
     PostFx2dSettings,
@@ -309,6 +312,10 @@ pub struct FrameStats2d {
     pub water_region_count: u32,
     /// Total screen-space 2D refraction / distortion lenses rendered this frame.
     pub distortion_count: u32,
+    /// Total 2D triangle meshes (including ribbon trails & lightning arcs) rendered this frame.
+    pub mesh_count: u32,
+    /// Total 2D mesh triangles submitted this frame.
+    pub mesh_triangle_count: u32,
     /// Active texture-table physical lowering.
     pub table_mode: ResourceTableMode,
     /// Whether the removable 2D lighting feature executed this frame.
@@ -2135,6 +2142,193 @@ impl Distortion2dResources {
     }
 }
 
+struct Mesh2dResources {
+    white_tex: TextureHandle,
+    linear_sampler: SamplerHandle,
+    vtx_buf: BufferHandle,
+    idx_buf: BufferHandle,
+    bgl: BindGroupLayoutHandle,
+    white_bg: BindGroupHandle,
+    slot_bgs: std::collections::BTreeMap<u32, BindGroupHandle>,
+    shader: engine_gpu::ShaderHandle,
+    pipe_alpha: RenderPipelineHandle,
+    pipe_additive: RenderPipelineHandle,
+}
+
+impl Mesh2dResources {
+    fn new(gpu: &mut GpuDevice, camera_bgl: BindGroupLayoutHandle) -> Result<Self, GpuError> {
+        let white_tex = gpu.create_texture(&TextureDesc {
+            label: "mesh2d_white_fallback".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(white_tex, &[255, 255, 255, 255])?;
+        let linear_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "mesh2d_linear".to_owned(),
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let vtx_bytes = u64::from(MAX_MESH_VERTICES_2D)
+            * u64::try_from(std::mem::size_of::<Vertex2d>()).unwrap_or(32);
+        let idx_bytes = u64::from(MAX_MESH_INDICES_2D) * 4;
+        let vtx_buf = gpu.create_buffer(&BufferDesc {
+            label: "mesh2d_vertices".to_owned(),
+            size_bytes: vtx_bytes,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        let idx_buf = gpu.create_buffer(&BufferDesc {
+            label: "mesh2d_indices".to_owned(),
+            size_bytes: idx_bytes,
+            usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
+        })?;
+        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "mesh2d_tex_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let white_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "mesh2d_white_bg".to_owned(),
+            layout: bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(white_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })?;
+        let shader = gpu.create_shader(&ShaderDesc {
+            label: "mesh2d_wgsl".to_owned(),
+            wgsl: MESH_2D_WGSL.to_owned(),
+        })?;
+        let vtx_layout = VertexBufferLayout {
+            array_stride: u64::try_from(std::mem::size_of::<Vertex2d>()).unwrap_or(32),
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x2,
+                },
+                VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x2,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 2,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let make_pipe = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: label.to_owned(),
+                shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl, bgl],
+                vertex_buffers: vec![vtx_layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })
+        };
+        let pipe_alpha = make_pipe(gpu, "mesh2d_alpha_pipe", BlendMode::AlphaBlend)?;
+        let pipe_additive = make_pipe(gpu, "mesh2d_additive_pipe", BlendMode::Additive)?;
+        Ok(Self {
+            white_tex,
+            linear_sampler,
+            vtx_buf,
+            idx_buf,
+            bgl,
+            white_bg,
+            slot_bgs: std::collections::BTreeMap::new(),
+            shader,
+            pipe_alpha,
+            pipe_additive,
+        })
+    }
+
+    fn bind_group_for_slot(
+        &mut self,
+        gpu: &mut GpuDevice,
+        slot_index: u32,
+        tex: TextureHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        if let Some(&bg) = self.slot_bgs.get(&slot_index) {
+            return Ok(bg);
+        }
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: format!("mesh2d_slot{slot_index}_bg"),
+            layout: self.bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+            ],
+        })?;
+        self.slot_bgs.insert(slot_index, bg);
+        Ok(bg)
+    }
+
+    fn invalidate_slot(&mut self, gpu: &mut GpuDevice, slot_index: u32) -> Result<(), GpuError> {
+        if let Some(old_bg) = self.slot_bgs.remove(&slot_index) {
+            gpu.destroy_bind_group(old_bg)?;
+        }
+        Ok(())
+    }
+
+    fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        gpu.destroy_render_pipeline(self.pipe_additive)?;
+        gpu.destroy_render_pipeline(self.pipe_alpha)?;
+        gpu.destroy_shader(self.shader)?;
+        for (_, bg) in std::mem::take(&mut self.slot_bgs) {
+            gpu.destroy_bind_group(bg)?;
+        }
+        gpu.destroy_bind_group(self.white_bg)?;
+        gpu.destroy_bind_group_layout(self.bgl)?;
+        gpu.destroy_buffer(self.idx_buf)?;
+        gpu.destroy_buffer(self.vtx_buf)?;
+        gpu.destroy_sampler(self.linear_sampler)?;
+        gpu.destroy_texture(self.white_tex)?;
+        Ok(())
+    }
+}
+
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
 pub struct Renderer2d {
     config: Renderer2dConfig,
@@ -2171,6 +2365,7 @@ pub struct Renderer2d {
     postfx: PostFx2dResources,
     water: Option<Water2dResources>,
     distortion: Option<Distortion2dResources>,
+    mesh2d: Option<Mesh2dResources>,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
 }
@@ -2603,6 +2798,7 @@ impl Renderer2d {
             postfx,
             water: None,
             distortion: None,
+            mesh2d: None,
             present_bgl,
             present_shader,
         })
@@ -2943,6 +3139,9 @@ impl Renderer2d {
             let _ = gpu.destroy_texture(new_tex);
             return Err(err);
         }
+        if let Some(mesh2d) = self.mesh2d.as_mut() {
+            mesh2d.invalidate_slot(gpu, slot.index())?;
+        }
         if let Some(old_tex) = self.slot_textures.insert(slot.index(), new_tex) {
             gpu.destroy_texture(old_tex)?;
         }
@@ -3082,6 +3281,7 @@ impl Renderer2d {
             &[],
             &[],
             &[],
+            &[],
             lighting_settings,
             post_fx,
         )
@@ -3107,6 +3307,7 @@ impl Renderer2d {
             sprites,
             shapes,
             sdf_glyphs,
+            &[],
             &[],
             &[],
             lighting_settings,
@@ -3135,6 +3336,7 @@ impl Renderer2d {
             sprites,
             shapes,
             sdf_glyphs,
+            &[],
             water_regions,
             &[],
             lighting_settings,
@@ -3164,6 +3366,39 @@ impl Renderer2d {
             sprites,
             shapes,
             sdf_glyphs,
+            &[],
+            water_regions,
+            distortions,
+            lighting_settings,
+            post_fx,
+        )
+    }
+
+    /// Renders a complete 2D scene interleaving sprites, SDF vector shapes, GPU SDF/MSDF text,
+    /// textured/vertex-colored 2D triangle meshes (including curved ribbon trails, lightning arcs,
+    /// and radial UI gauges), planar reflective 2D water regions, screen-space refraction /
+    /// distortion lenses, optional dynamic 2D lighting, and optional 2D post-FX.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_2d_complete(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        meshes: &[Mesh2d],
+        water_regions: &[Water2dRegion],
+        distortions: &[Distortion2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            camera.to_uniform(),
+            sprites,
+            shapes,
+            sdf_glyphs,
+            meshes,
             water_regions,
             distortions,
             lighting_settings,
@@ -3190,6 +3425,7 @@ impl Renderer2d {
             &[],
             &[],
             &[],
+            &[],
             lighting_settings,
             post_fx,
         )
@@ -3203,6 +3439,7 @@ impl Renderer2d {
         sprites: &[Sprite2d],
         shapes: &[VectorShape2d],
         sdf_glyphs: &[SdfGlyphQuad2d],
+        meshes: &[Mesh2d],
         water_regions: &[Water2dRegion],
         distortions: &[Distortion2d],
         lighting_settings: Option<&Lighting2dSettings>,
@@ -3212,6 +3449,7 @@ impl Renderer2d {
             Sprite(&'a Sprite2d),
             Shape(&'a VectorShape2d),
             SdfGlyph(&'a SdfGlyphQuad2d),
+            Mesh(&'a Mesh2d),
         }
         enum DrawOp {
             Sprite {
@@ -3229,6 +3467,12 @@ impl Renderer2d {
                 bind_group: BindGroupHandle,
                 start: u32,
                 end: u32,
+            },
+            Mesh {
+                blend: BlendMode,
+                bind_group: BindGroupHandle,
+                index_start: u32,
+                index_end: u32,
             },
         }
 
@@ -3292,18 +3536,39 @@ impl Renderer2d {
             let key = SortKey2d::new(gl.layer, SDF_TEXT_BLEND, gl.sort_y, font_bucket, seq_u16);
             keyed.push((key, gl.stable_id, DrawItem::SdfGlyph(gl)));
         }
+        for (seq, m) in meshes.iter().enumerate() {
+            if m.vertices.is_empty() || m.indices.len() < 3 {
+                continue;
+            }
+            let tex_bucket = m
+                .texture
+                .map_or(0, |s| u16::try_from(s.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX));
+            let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+            let key = SortKey2d::new(m.layer, m.blend, m.sort_y, tex_bucket, seq_u16);
+            keyed.push((key, m.stable_id, DrawItem::Mesh(m)));
+        }
         keyed.sort_unstable_by_key(|(k, id, _)| (*k, *id));
+
+        let has_any_mesh = meshes
+            .iter()
+            .any(|m| !m.vertices.is_empty() && m.indices.len() >= 3);
+        if has_any_mesh && self.mesh2d.is_none() {
+            self.mesh2d = Some(Mesh2dResources::new(gpu, self.camera_bgl)?);
+        }
 
         let mut instances = Vec::with_capacity(sprites.len());
         let mut normal_instances: Vec<SpriteInstanceGpu> = Vec::new();
         let mut normal_batches: Vec<(BindGroupHandle, u32, u32)> = Vec::new();
         let mut shape_instances = Vec::with_capacity(shapes.len());
         let mut glyph_instances = Vec::with_capacity(sdf_glyphs.len());
+        let mut mesh_vertices: Vec<Vertex2d> = Vec::new();
+        let mut mesh_indices: Vec<u32> = Vec::new();
         let mut world_ops: Vec<DrawOp> = Vec::new();
         let mut ui_ops: Vec<DrawOp> = Vec::new();
         let mut sprite_draw_calls: u32 = 0;
         let mut shape_draw_calls: u32 = 0;
         let mut sdf_glyph_draw_calls: u32 = 0;
+        let mut mesh_count: u32 = 0;
 
         for (_, _, item) in &keyed {
             match item {
@@ -3477,6 +3742,66 @@ impl Renderer2d {
                         sdf_glyph_draw_calls = sdf_glyph_draw_calls.saturating_add(1);
                     }
                 }
+                DrawItem::Mesh(mesh) => {
+                    let Some(mres) = self.mesh2d.as_mut() else {
+                        continue;
+                    };
+                    let max_v = usize::try_from(MAX_MESH_VERTICES_2D).unwrap_or(16_384);
+                    let max_i = usize::try_from(MAX_MESH_INDICES_2D).unwrap_or(49_152);
+                    let tri_indices = (mesh.indices.len() / 3) * 3;
+                    if tri_indices == 0
+                        || mesh_vertices.len().saturating_add(mesh.vertices.len()) > max_v
+                        || mesh_indices.len().saturating_add(tri_indices) > max_i
+                    {
+                        continue;
+                    }
+                    let base_v = u32::try_from(mesh_vertices.len()).unwrap_or(0);
+                    let idx_start = u32::try_from(mesh_indices.len()).unwrap_or(0);
+                    let mesh_v_len = u32::try_from(mesh.vertices.len()).unwrap_or(0);
+                    mesh_vertices.extend_from_slice(&mesh.vertices);
+                    for &local_idx in &mesh.indices[..tri_indices] {
+                        let clamped = local_idx.min(mesh_v_len.saturating_sub(1));
+                        mesh_indices.push(base_v.saturating_add(clamped));
+                    }
+                    let idx_end = u32::try_from(mesh_indices.len()).unwrap_or(idx_start);
+                    let mesh_bg = if let Some(slot) = mesh.texture
+                        && let Some(&tex) = self.slot_textures.get(&slot.index())
+                    {
+                        mres.bind_group_for_slot(gpu, slot.index(), tex)?
+                    } else {
+                        mres.white_bg
+                    };
+                    let mesh_blend = if mesh.blend == BlendMode::Additive {
+                        BlendMode::Additive
+                    } else {
+                        BlendMode::AlphaBlend
+                    };
+                    let target_ops = if defer_ui_overlay && mesh.layer >= Layer2d::UI {
+                        &mut ui_ops
+                    } else {
+                        &mut world_ops
+                    };
+                    if let Some(DrawOp::Mesh {
+                        blend,
+                        bind_group,
+                        index_end,
+                        ..
+                    }) = target_ops.last_mut()
+                        && *blend == mesh_blend
+                        && *bind_group == mesh_bg
+                        && *index_end == idx_start
+                    {
+                        *index_end = idx_end;
+                    } else {
+                        target_ops.push(DrawOp::Mesh {
+                            blend: mesh_blend,
+                            bind_group: mesh_bg,
+                            index_start: idx_start,
+                            index_end: idx_end,
+                        });
+                    }
+                    mesh_count = mesh_count.saturating_add(1);
+                }
             }
         }
 
@@ -3500,6 +3825,13 @@ impl Renderer2d {
         } else {
             Some(self.sdf_text_ring.write_slice(gpu, &glyph_instances)?)
         };
+        let mesh_triangle_count = u32::try_from(mesh_indices.len() / 3).unwrap_or(0);
+        if mesh_triangle_count > 0
+            && let Some(mres) = self.mesh2d.as_ref()
+        {
+            gpu.write_buffer(mres.vtx_buf, 0, bytemuck::cast_slice(&mesh_vertices))?;
+            gpu.write_buffer(mres.idx_buf, 0, bytemuck::cast_slice(&mesh_indices))?;
+        }
 
         // Lazily initialize and upload reflective 2D water regions only when submitted.
         let water_cap = usize::try_from(MAX_WATER_REGIONS_2D).unwrap_or(64);
@@ -3590,6 +3922,10 @@ impl Renderer2d {
         let sdf_pipe_alpha = self.sdf_pipe_alpha;
         let sdf_pipe_additive = self.sdf_pipe_additive;
         let sdf_text_pipe = self.sdf_text_pipe;
+        let mesh_draw_handles = self
+            .mesh2d
+            .as_ref()
+            .map(|m| (m.vtx_buf, m.idx_buf, m.pipe_alpha, m.pipe_additive));
 
         let emit_ops = |pass: &mut engine_gpu::RenderPassEncoder<'_>,
                         ops: &[DrawOp]|
@@ -3599,7 +3935,7 @@ impl Renderer2d {
             }
             pass.set_bind_group(0, camera_bg)?;
             pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
-            let mut bound_kind: u8 = 0; // 1 = sprite, 2 = sdf shape, 3 = sdf text glyph
+            let mut bound_kind: u8 = 0; // 1 = sprite, 2 = sdf shape, 3 = sdf text glyph, 4 = mesh2d
             for op in ops {
                 match *op {
                     DrawOp::Sprite {
@@ -3609,6 +3945,9 @@ impl Renderer2d {
                         end,
                     } => {
                         if let Some(slice) = instance_slice {
+                            if bound_kind == 4 {
+                                pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                            }
                             if bound_kind != 1 {
                                 pass.set_vertex_buffer_slice(
                                     0,
@@ -3630,6 +3969,9 @@ impl Renderer2d {
                     }
                     DrawOp::Shape { blend, start, end } => {
                         if let Some(slice) = shape_slice {
+                            if bound_kind == 4 {
+                                pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                            }
                             if bound_kind != 2 {
                                 pass.set_vertex_buffer_slice(
                                     0,
@@ -3654,6 +3996,9 @@ impl Renderer2d {
                         end,
                     } => {
                         if let Some(slice) = glyph_slice {
+                            if bound_kind == 4 {
+                                pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                            }
                             if bound_kind != 3 {
                                 pass.set_vertex_buffer_slice(
                                     0,
@@ -3666,6 +4011,28 @@ impl Renderer2d {
                             pass.set_pipeline(sdf_text_pipe)?;
                             pass.set_bind_group(1, bind_group)?;
                             pass.draw_indexed(0..6, 0, start..end);
+                        }
+                    }
+                    DrawOp::Mesh {
+                        blend,
+                        bind_group,
+                        index_start,
+                        index_end,
+                    } => {
+                        if let Some((vtx_buf, idx_buf, m_alpha, m_add)) = mesh_draw_handles {
+                            if bound_kind != 4 {
+                                pass.set_vertex_buffer(0, vtx_buf)?;
+                                pass.set_index_buffer(idx_buf, IndexFormat::Uint32)?;
+                                bound_kind = 4;
+                            }
+                            let pipe = if blend == BlendMode::Additive {
+                                m_add
+                            } else {
+                                m_alpha
+                            };
+                            pass.set_pipeline(pipe)?;
+                            pass.set_bind_group(1, bind_group)?;
+                            pass.draw_indexed(index_start..index_end, 0, 0..1);
                         }
                     }
                 }
@@ -3972,6 +4339,8 @@ impl Renderer2d {
                 sdf_glyph_draw_calls,
                 water_region_count,
                 distortion_count,
+                mesh_count,
+                mesh_triangle_count,
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
@@ -4053,6 +4422,9 @@ impl Renderer2d {
         }
         if let Some(distortion) = self.distortion.take() {
             distortion.destroy(gpu)?;
+        }
+        if let Some(mesh2d) = self.mesh2d.take() {
+            mesh2d.destroy(gpu)?;
         }
         self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
@@ -4382,6 +4754,27 @@ mod shader_tests {
         })
         .unwrap();
         dist_val
+            .assert_struct_layout::<Camera2dUniform>(
+                "Camera2dUniform",
+                &[(
+                    "origin_inv_size",
+                    offset_of!(Camera2dUniform, origin_inv_size),
+                )],
+            )
+            .unwrap();
+
+        let mesh_val = validate_contract(&ShaderContract {
+            name: "mesh_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: MESH_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        mesh_val
             .assert_struct_layout::<Camera2dUniform>(
                 "Camera2dUniform",
                 &[(

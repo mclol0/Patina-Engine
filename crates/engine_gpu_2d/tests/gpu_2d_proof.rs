@@ -2998,3 +2998,317 @@ fn live_2d_screen_space_shockwave_heat_haze_and_vortex_distortion() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_meshes_curved_ribbon_trails_lightning_and_radial_ui_gauge() {
+    use engine_gpu_2d::{LightningArc2d, Mesh2d, RibbonTrail2d};
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [12, 16, 26, 255],
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 2x2 textured banner texture (left half bright crimson, right half bright gold).
+    let banner_rgba: [u8; 16] = [
+        245, 42, 48, 255, 250, 215, 38, 255, 245, 42, 48, 255, 250, 215, 38, 255,
+    ];
+    let banner_tex = renderer
+        .register_rgba8_texture(&mut gpu, "mesh2d_banner", 2, 2, &banner_rgba)
+        .unwrap();
+    let pillar_tex = renderer
+        .register_rgba8_texture(&mut gpu, "mesh2d_pillar", 2, 2, &make_solid([38, 44, 58, 255]))
+        .unwrap();
+
+    // 1. Curved tapered orange-white sword-slash ribbon trail on the LEFT (Layer2d::ACTORS, sort_y=10).
+    let mut slash_pts = Vec::new();
+    for i in 0..=12u32 {
+        let t = f32::from(u16::try_from(i).unwrap_or(0)) / 12.0;
+        let ang = -2.2 + t * 2.1;
+        slash_pts.push([36.0 + ang.cos() * 24.0, 50.0 + ang.sin() * 22.0]);
+    }
+    let slash_mesh = RibbonTrail2d {
+        points_px: slash_pts,
+        tail_width_px: 1.5,
+        head_width_px: 10.0,
+        tail_color: [1.0, 0.35, 0.08, 0.25],
+        head_color: [1.0, 0.96, 0.72, 1.0],
+        blend: BlendMode::Additive,
+        layer: Layer2d::ACTORS,
+        sort_y: 10.0,
+        stable_id: 1,
+        ..RibbonTrail2d::default()
+    }
+    .build_mesh();
+
+    // Foreground occluding pillar sprite intersecting the middle of the slash (sort_y=50 > 10)!
+    let mut pillar = Sprite2d::new(pillar_tex, [32.0, 18.0], [10.0, 52.0]);
+    pillar.layer = Layer2d::ACTORS;
+    pillar.sort_y = 50.0;
+    pillar.stable_id = 2;
+
+    // 2. Deterministic electric blue-white lightning bolt across CENTER-TOP.
+    let bolt_seed_a = LightningArc2d {
+        start_px: [58.0, 24.0],
+        end_px: [148.0, 24.0],
+        segments: 14,
+        jitter_px: 7.5,
+        core_width_px: 2.2,
+        glow_width_px: 7.0,
+        core_color: [0.96, 0.99, 1.0, 1.0],
+        glow_color: [0.18, 0.62, 1.0, 0.65],
+        seed: 101,
+        layer: Layer2d::FX,
+        sort_y: 24.0,
+        stable_id: 3,
+    };
+    let bolt_mesh_a = bolt_seed_a.build_mesh();
+    let mut bolt_seed_b = bolt_seed_a;
+    bolt_seed_b.seed = 202;
+    let bolt_mesh_b = bolt_seed_b.build_mesh();
+
+    // 3. Perspective-warped textured 2D banner mesh on CENTER-BOTTOM.
+    let mut warped_banner = Mesh2d::textured_quad_deformed(
+        [[62.0, 48.0], [102.0, 42.0], [98.0, 78.0], [66.0, 74.0]],
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        [[1.0; 4]; 4],
+        banner_tex,
+        Layer2d::ACTORS,
+    );
+    warped_banner.sort_y = 60.0;
+    warped_banner.stable_id = 4;
+
+    // 4. Crisp unlit emerald-gold radial stamina UI gauge on BOTTOM-RIGHT (Layer2d::UI).
+    let mut ui_gauge = Mesh2d::radial_arc_gauge(
+        [134.0, 64.0],
+        10.0,
+        16.0,
+        -std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+        24,
+        [0.12, 0.95, 0.42, 1.0],
+        [0.98, 0.88, 0.14, 1.0],
+        Layer2d::UI,
+    );
+    ui_gauge.stable_id = 5;
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    // Dim ambient dynamic lighting: world meshes get lit, while Layer2d::UI radial gauge stays 100% bright!
+    let dim_light = Lighting2dSettings {
+        ambient_rgb: [0.65, 0.65, 0.72],
+        lights: Vec::new(),
+        occluders: Vec::new(),
+    };
+
+    let meshes_a = [
+        slash_mesh.clone(),
+        bolt_mesh_a,
+        warped_banner.clone(),
+        ui_gauge.clone(),
+    ];
+    let meshes_b = [
+        slash_mesh,
+        bolt_mesh_b,
+        warped_banner.clone(),
+        ui_gauge.clone(),
+    ];
+
+    let (tex_a, stats_a) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[pillar],
+            &[],
+            &[],
+            &meshes_a,
+            &[],
+            &[],
+            Some(&dim_light),
+            None,
+        )
+        .unwrap();
+    assert_eq!(stats_a.mesh_count, 4);
+    assert!(stats_a.mesh_triangle_count >= 100);
+    let rgba_a = gpu.readback_rgba8(tex_a).unwrap();
+
+    let (tex_b, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[pillar],
+            &[],
+            &[],
+            &meshes_b,
+            &[],
+            &[],
+            Some(&dim_light),
+            None,
+        )
+        .unwrap();
+    let rgba_b = gpu.readback_rgba8(tex_b).unwrap();
+
+    let pixel = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * W + x) * 4).unwrap();
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    let mut slash_warm_px = 0u32;
+    let mut bolt_cyan_px = 0u32;
+    let mut bolt_crackle_diff_px = 0u32;
+    let mut banner_red_px = 0u32;
+    let mut banner_gold_px = 0u32;
+    let mut ui_gauge_bright_px = 0u32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let pa = pixel(&rgba_a, x, y);
+            let pb = pixel(&rgba_b, x, y);
+            if x < 56 && pa[0] > 120 && pa[0] > pa[2].saturating_add(40) {
+                slash_warm_px += 1;
+            }
+            if x >= 56 && y < 40 {
+                if pa[2] > 110 && pa[2] >= pa[0] {
+                    bolt_cyan_px += 1;
+                }
+                if pa[0].abs_diff(pb[0]) >= 25 || pa[2].abs_diff(pb[2]) >= 25 {
+                    bolt_crackle_diff_px += 1;
+                }
+            }
+            if (60..104).contains(&x) && (40..80).contains(&y) {
+                if pa[0] > 120 && pa[1] < 70 && pa[2] < 70 {
+                    banner_red_px += 1;
+                } else if pa[0] > 130 && pa[1] > 110 && pa[2] < 70 {
+                    banner_gold_px += 1;
+                }
+            }
+            if (114..154).contains(&x) && (44..84).contains(&y) {
+                // Unlit Layer2d::UI emerald/gold radial arc stays full brightness (>200 G) despite 0.65 ambient!
+                if pa[1] > 200 && pa[2] < 120 {
+                    ui_gauge_bright_px += 1;
+                }
+            }
+        }
+    }
+
+    assert!(
+        slash_warm_px >= 120,
+        "curved sword-slash ribbon trail must render warm glowing arc (slash_px={slash_warm_px})"
+    );
+    assert!(
+        bolt_cyan_px >= 180 && bolt_crackle_diff_px >= 100,
+        "lightning arc must render bright electric bolt and crackle across seeds (bolt_px={bolt_cyan_px}, crackle_px={bolt_crackle_diff_px})"
+    );
+    assert!(
+        banner_red_px >= 120 && banner_gold_px >= 120,
+        "perspective-deformed textured 2D mesh must sample crimson & gold texels (red={banner_red_px}, gold={banner_gold_px})"
+    );
+    assert!(
+        ui_gauge_bright_px >= 160,
+        "Layer2d::UI radial arc gauge must stay full brightness unlit on top (ui_px={ui_gauge_bright_px})"
+    );
+
+    // Hot-swap the banner texture to solid vivid magenta -> Mesh2dResources invalidates cached BG automatically!
+    renderer
+        .replace_rgba8_texture(&mut gpu, banner_tex, "mesh2d_banner_magenta", 2, 2, &make_solid([240, 35, 225, 255]))
+        .unwrap();
+    let (tex_swap, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[pillar],
+            &[],
+            &[],
+            &meshes_a,
+            &[],
+            &[],
+            Some(&dim_light),
+            None,
+        )
+        .unwrap();
+    let rgba_swap = gpu.readback_rgba8(tex_swap).unwrap();
+    let banner_mid = pixel(&rgba_swap, 82, 60);
+    assert!(
+        banner_mid[0] > 120 && banner_mid[2] > 120 && banner_mid[1] < 55,
+        "replace_rgba8_texture must immediately update textured Mesh2d (center={banner_mid:?})"
+    );
+
+    // Restore original banner texture and verify live viewport resize roundtrip bit-identity!
+    renderer
+        .replace_rgba8_texture(&mut gpu, banner_tex, "mesh2d_banner", 2, 2, &banner_rgba)
+        .unwrap();
+    renderer.resize(&mut gpu, 128, 72).unwrap();
+    renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &Camera2d {
+                center: [64.0, 36.0],
+                viewport_px: [128, 72],
+                snap_to_texels: true,
+            },
+            &[pillar],
+            &[],
+            &[],
+            &meshes_a,
+            &[],
+            &[],
+            Some(&dim_light),
+            None,
+        )
+        .unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (after_tex, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[pillar],
+            &[],
+            &[],
+            &meshes_a,
+            &[],
+            &[],
+            Some(&dim_light),
+            None,
+        )
+        .unwrap();
+    let after_rgba = gpu.readback_rgba8(after_tex).unwrap();
+    let max_resize_diff = rgba_a
+        .iter()
+        .zip(after_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "2D meshes/ribbons/lightning must roundtrip resize bit-identically (diff={max_resize_diff})"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] mesh2d_trails_ok: backend={:?} tris={} slash_px={slash_warm_px} bolt_px={bolt_cyan_px} crackle_px={bolt_crackle_diff_px} banner_rg=({banner_red_px},{banner_gold_px}) ui_gauge_px={ui_gauge_bright_px} swap={banner_mid:?} resize_exact=true",
+        gpu.capabilities().backend,
+        stats_a.mesh_triangle_count,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

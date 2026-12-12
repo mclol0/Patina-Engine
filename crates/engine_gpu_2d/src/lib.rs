@@ -20,6 +20,7 @@ pub mod atlas;
 pub mod camera;
 pub mod distortion;
 pub mod lighting;
+pub mod mesh2d;
 pub mod particles;
 pub mod postfx;
 pub mod psd;
@@ -57,6 +58,10 @@ pub use lighting::{
     generate_hemisphere_normal_map_2d, pack_raw_lights, pack_raw_lights_with_normal_height,
     preprocess_lights_cpu, segment_occludes_ray_2d, segment_penumbra_occlusion_2d,
     spot_cone_attenuation_2d,
+};
+pub use mesh2d::{
+    LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,
+    Vertex2d,
 };
 pub use particles::{Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
 pub use postfx::{
