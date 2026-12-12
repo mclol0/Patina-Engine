@@ -1031,9 +1031,10 @@ pub struct StudioState {
     pub scene_path: PathBuf,
     /// Accumulated dirty seconds toward the 60s crash-recovery autosave.
     pub autosave_timer_secs: f32,
-    /// Seconds since unsaved script drafts were last written to their recovery files.
+    /// Seconds since unsaved script, prefab and loop drafts were last written to their
+    /// recovery files.
     #[cfg(not(target_arch = "wasm32"))]
-    pub script_autosave_timer_secs: f32,
+    pub draft_autosave_timer_secs: f32,
     /// Optional modal dialog (closing via `cancel_modal` preserves `doc` & `undo`).
     pub modal: Option<StudioModal>,
     /// Whether the `Ctrl+P` searchable Command Palette is open.
@@ -1150,7 +1151,7 @@ impl StudioState {
             scene_path: PathBuf::from("scenes/meadowbrook_sample.scene.json"),
             autosave_timer_secs: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
-            script_autosave_timer_secs: 0.0,
+            draft_autosave_timer_secs: 0.0,
             modal: None,
             command_palette_open: false,
             command_palette_just_opened: false,
@@ -3437,6 +3438,29 @@ impl StudioState {
         );
     }
 
+    /// Write a crash-recovery file for every unsaved script, prefab and loop draft in the
+    /// project at `root`, logging any that could not be written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_draft_recovery(&mut self, root: &std::path::Path) {
+        let mut failures = self.scripts.write_recovery_under(root);
+        for (rel, draft) in self.prefab_drafts.iter_mut().filter(|(_, d)| d.dirty()) {
+            let written = engine_scene::project_path::confined_join(root, rel)
+                .map_err(|e| e.to_string())
+                .and_then(|file| draft.write_recovery(&file));
+            if let Err(e) = written {
+                failures.push(format!("Autosave of prefab `{rel}` skipped: {e}"));
+            }
+        }
+        for (rel, draft) in self.loop_drafts.iter_mut().filter(|(_, d)| d.dirty()) {
+            if let Err(e) = draft.write_recovery() {
+                failures.push(format!("Autosave of loop points for `{rel}` skipped: {e}"));
+            }
+        }
+        for failure in failures {
+            self.log(LogLevel::Warn, failure);
+        }
+    }
+
     /// Advances the 60-second background autosave timer while unsaved edits exist.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tick_autosave(&mut self, dt_secs: f32) {
@@ -3485,20 +3509,22 @@ impl StudioState {
                 self.log(level, note);
             }
         }
-        // Unsaved script drafts get their own recovery files on the same one-minute rhythm.
+        // Unsaved script, prefab and loop drafts get their own recovery files on the same
+        // one-minute rhythm.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if paused || !self.scripts.has_dirty_scripts() {
-                self.script_autosave_timer_secs = 0.0;
+            let dirty = self.scripts.has_dirty_scripts()
+                || self.prefab_drafts.values().any(|d| d.dirty())
+                || self.loop_drafts.values().any(|d| d.dirty());
+            if paused || !dirty {
+                self.draft_autosave_timer_secs = 0.0;
             } else {
-                self.script_autosave_timer_secs += dt_secs.max(0.0);
-                if self.script_autosave_timer_secs >= 60.0
+                self.draft_autosave_timer_secs += dt_secs.max(0.0);
+                if self.draft_autosave_timer_secs >= 60.0
                     && let Some(root) = self.files.project_root.clone()
                 {
-                    self.script_autosave_timer_secs = 0.0;
-                    for failure in self.scripts.write_recovery_under(&root) {
-                        self.log(LogLevel::Warn, failure);
-                    }
+                    self.draft_autosave_timer_secs = 0.0;
+                    self.write_draft_recovery(&root);
                 }
             }
         }
@@ -5765,6 +5791,8 @@ end
 
         // Update script workspace document & active_script
         if let Some(mut sdoc) = self.scripts.documents.remove(old_norm) {
+            // The next autosave writes the draft's recovery file under its new name.
+            self.scripts.forget_recovery(old_norm);
             sdoc.asset_path = new_norm.to_owned();
             self.scripts.documents.insert(new_norm.to_owned(), sdoc);
             if self.scripts.active_script.as_deref() == Some(old_norm) {
@@ -5773,7 +5801,8 @@ end
             self.scripts.recompile_all_package();
         }
 
-        if let Some(draft) = self.prefab_drafts.remove(old_norm) {
+        if let Some(mut draft) = self.prefab_drafts.remove(old_norm) {
+            draft.forget_recovery();
             self.prefab_drafts.insert(new_norm.to_owned(), draft);
         }
         if let Some(draft) = self.loop_drafts.remove(old_norm) {

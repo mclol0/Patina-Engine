@@ -480,9 +480,8 @@ impl ScriptDocument {
         engine_scene::document::write_replacement(&path, |f| f.write_all(self.source.as_bytes()))
             .map_err(|err| format!("Failed saving script `{}`: {err}", path.display()))?;
         self.mark_saved();
-        // The draft is on disk now; its crash-recovery copy is obsolete. If removing it fails,
-        // it is older than the file just written and is ignored on the next load.
-        let _ = std::fs::remove_file(engine_scene::document::autosave_path_for(&path));
+        // The draft is on disk now; its crash-recovery copy is obsolete.
+        crate::draft_recovery::remove(&path);
         Ok(())
     }
 }
@@ -641,34 +640,13 @@ struct ScriptRecovery {
     source: String,
 }
 
-/// Where `rel`'s crash-recovery file lives under `root`.
-#[cfg(not(target_arch = "wasm32"))]
-fn script_recovery_path(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
-    engine_scene::project_path::confined_join(root, rel)
-        .ok()
-        .map(|p| engine_scene::document::autosave_path_for(&p))
-}
-
-/// The recovered source for `rel`, if its recovery file is newer than the script on disk (or
-/// the script is gone) and holds something different from `on_disk`.
+/// The recovered source for `rel`, if its recovery file is not older than the script on disk
+/// (or the script is gone) and holds something different from `on_disk`.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_script_recovery(root: &Path, rel: &str, on_disk: Option<&str>) -> Option<String> {
-    let sidecar = script_recovery_path(root, rel)?;
-    let meta = std::fs::symlink_metadata(&sidecar).ok()?;
-    if !meta.is_file() || meta.len() > crate::project_files::MAX_PROJECT_MANIFEST_BYTES * 16 {
-        return None;
-    }
-    let script_time = engine_scene::project_path::confined_join(root, rel)
-        .ok()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
-    if let (Some(script_time), Ok(saved)) = (script_time, meta.modified())
-        && saved < script_time
-    {
-        return None; // The script was saved after this draft was.
-    }
-    let recovery: ScriptRecovery =
-        serde_json::from_str(&std::fs::read_to_string(&sidecar).ok()?).ok()?;
+    let script = engine_scene::project_path::confined_join(root, rel).ok()?;
+    let text = crate::draft_recovery::read(&script, &script)?;
+    let recovery: ScriptRecovery = serde_json::from_str(&text).ok()?;
     (recovery.asset == rel && Some(recovery.source.as_str()) != on_disk).then_some(recovery.source)
 }
 
@@ -728,14 +706,13 @@ impl ScriptWorkspaceState {
     /// message per draft that could not be written.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn write_recovery_under(&mut self, root: &Path) -> Vec<String> {
-        use std::io::Write;
         self.recovery_root = Some(root.to_path_buf());
         let mut failures = Vec::new();
         for (rel, doc) in &self.documents {
             if !doc.is_dirty() {
                 continue;
             }
-            let Some(path) = script_recovery_path(root, rel) else {
+            let Ok(path) = engine_scene::project_path::confined_join(root, rel) else {
                 continue;
             };
             let body = ScriptRecovery {
@@ -744,10 +721,7 @@ impl ScriptWorkspaceState {
             };
             let written = serde_json::to_vec(&body)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| {
-                    engine_scene::document::write_replacement(&path, |f| f.write_all(&bytes))
-                        .map_err(|e| e.to_string())
-                });
+                .and_then(|bytes| crate::draft_recovery::write(&path, &bytes));
             if let Err(e) = written {
                 failures.push(format!("Autosave of script `{rel}` skipped: {e}"));
             }
@@ -761,11 +735,9 @@ impl ScriptWorkspaceState {
         if let Some(path) = self
             .recovery_root
             .as_deref()
-            .and_then(|root| script_recovery_path(root, rel))
+            .and_then(|root| engine_scene::project_path::confined_join(root, rel).ok())
         {
-            // Missing is the usual case. A file left behind by another failure is older than
-            // the script's next save and is then ignored on load.
-            let _ = std::fs::remove_file(path);
+            crate::draft_recovery::remove(&path);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = rel;

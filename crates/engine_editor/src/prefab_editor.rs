@@ -13,6 +13,9 @@ pub(crate) struct PrefabDraft {
     undo: VecDeque<PrefabDocument>,
     redo: Vec<PrefabDocument>,
     last_group: Option<u64>,
+    /// The prefab file whose crash-recovery file this draft last wrote.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery: Option<std::path::PathBuf>,
 }
 
 impl PrefabDraft {
@@ -27,6 +30,24 @@ impl PrefabDraft {
             undo: VecDeque::new(),
             redo: Vec::new(),
             last_group: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            recovery: None,
+        }
+    }
+    /// Write the unsaved draft as `file`'s crash-recovery file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_recovery(&mut self, file: &std::path::Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(&self.value).map_err(|e| e.to_string())?;
+        crate::draft_recovery::write(file, text.as_bytes())?;
+        self.recovery = Some(file.to_path_buf());
+        Ok(())
+    }
+    /// Remove the crash-recovery file this draft wrote, if any: it was saved, discarded or
+    /// moved.
+    pub fn forget_recovery(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(file) = self.recovery.take() {
+            crate::draft_recovery::remove(&file);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +58,7 @@ impl PrefabDraft {
         self.saved != self.value
     }
     pub fn discard(&mut self) {
+        self.forget_recovery();
         self.value.clone_from(&self.saved);
         self.undo.clear();
         self.redo.clear();
@@ -96,12 +118,28 @@ impl StudioState {
             .ok_or_else(|| SceneSdkError::Io(format!("Unknown prefab file {path}")))?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(root) = &self.files.project_root {
-            match std::fs::read_to_string(root.join(path)) {
+            let file = root.join(path);
+            match std::fs::read_to_string(&file) {
                 Ok(data) => {
                     let document = PrefabDocument::from_json(&data)?;
                     self.prefabs.register(document.clone());
-                    self.prefab_drafts
-                        .insert(path.into(), PrefabDraft::new(document, true));
+                    let mut draft = PrefabDraft::new(document, true);
+                    // Edits that were unsaved when Studio stopped come back unsaved.
+                    let recovered = crate::draft_recovery::read(&file, &file)
+                        .and_then(|text| PrefabDocument::from_json(&text).ok())
+                        .filter(|r| r.prefab_id == draft.saved.prefab_id && *r != draft.saved);
+                    if let Some(recovered) = recovered {
+                        draft.edit(recovered, None);
+                        draft.recovery = Some(file);
+                        self.log(
+                            crate::state::LogLevel::Warn,
+                            format!(
+                                "Recovered unsaved edits to prefab `{path}` from its autosave. \
+                                 Save to keep them, or discard to return to the file on disk."
+                            ),
+                        );
+                    }
+                    self.prefab_drafts.insert(path.into(), draft);
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -147,6 +185,8 @@ impl StudioState {
             }
         }
         draft.value.save_to_path(&file)?;
+        draft.forget_recovery();
+        crate::draft_recovery::remove(&file);
         self.prefabs.register(draft.value.clone());
         draft.saved = draft.value.clone();
         draft.existed_on_disk = true;
@@ -291,6 +331,62 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn studio_with_prefab_file(root: &std::path::Path, path: &str) -> StudioState {
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_root = Some(root.to_owned());
+        studio
+            .files
+            .register_prefab_entry(path, Some("npc.villager".into()));
+        studio
+    }
+
+    #[test]
+    fn an_unsaved_prefab_draft_is_autosaved_recovered_and_cleared_by_save_or_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "prefabs/villager.prefab.json";
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut studio = studio_with_prefab_file(dir.path(), path);
+        studio
+            .prefabs
+            .get("npc.villager")
+            .unwrap()
+            .clone()
+            .save_to_path(&file)
+            .unwrap();
+        studio.open_project_file(path);
+        let draft = studio.active_prefab_draft().unwrap();
+        let mut edited = draft.value.clone();
+        edited.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Unsaved default");
+        draft.edit(edited.clone(), None);
+        assert!(studio.is_project_path_dirty(path));
+        assert!(!studio.undo.is_dirty());
+        studio.tick_autosave(61.0);
+        let sidecar = engine_scene::document::autosave_path_for(&file);
+        let text = fs::read_to_string(&sidecar).expect("a dirty prefab needs a recovery file");
+        assert_eq!(PrefabDocument::from_json(&text).unwrap(), edited);
+
+        // Studio stops; the next session gets the edit back, unsaved, file untouched.
+        let on_disk = fs::read_to_string(&file).unwrap();
+        let mut next = studio_with_prefab_file(dir.path(), path);
+        next.open_project_file(path);
+        assert_eq!(next.active_prefab_draft().unwrap().value, edited);
+        assert!(next.is_project_path_dirty(path));
+        assert_eq!(fs::read_to_string(&file).unwrap(), on_disk);
+        // Discarding returns to the file and forgets the recovery.
+        next.active_prefab_draft().unwrap().discard();
+        assert!(!sidecar.exists());
+
+        // Saving clears it too.
+        studio.tick_autosave(61.0);
+        assert!(sidecar.exists());
+        studio.save_prefab_draft(path).unwrap();
+        assert!(!sidecar.exists(), "saving clears the prefab recovery file");
+        let mut third = studio_with_prefab_file(dir.path(), path);
+        third.open_project_file(path);
+        assert!(!third.is_project_path_dirty(path));
+    }
 
     #[test]
     fn editable_tab_saves_defaults_and_preserves_instance_overrides_and_conflicting_disk_edits() {

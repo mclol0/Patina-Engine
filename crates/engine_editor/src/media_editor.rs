@@ -190,11 +190,20 @@ impl MediaPreview {
         let path = project.join(relative);
         if self.path.as_ref() != Some(&path) {
             self.loaded = Some(if kind == ProjectItemKind::Sound {
-                LoopPanel::load(&path).map(|(s, draft)| {
-                    studio
-                        .loop_drafts
-                        .entry(relative.to_owned())
-                        .or_insert(draft);
+                LoopPanel::load(&path).map(|(s, mut draft)| {
+                    if !studio.loop_drafts.contains_key(relative) {
+                        if draft.recover() {
+                            studio.log(
+                                crate::state::LogLevel::Warn,
+                                format!(
+                                    "Recovered unsaved loop points for `{relative}` from their \
+                                     autosave. Save to keep them, or discard to return to the \
+                                     file on disk."
+                                ),
+                            );
+                        }
+                        studio.loop_drafts.insert(relative.to_owned(), draft);
+                    }
                     Media::Sound(Box::new(s))
                 })
             } else {
@@ -232,6 +241,50 @@ impl MediaPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsaved_loop_points_are_autosaved_recovered_and_cleared_by_save_or_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = "sounds/pond.wav";
+        let src = root.join(rel);
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        fs::write(&src, encode_wav(&[0.0; 8], 2, 8000)).unwrap();
+        studio.open_project_directory(root).unwrap();
+        studio.open_project_file(rel);
+        let (_, mut draft) = LoopPanel::load(&src).unwrap();
+        draft.edit(0, 1, true);
+        draft.edit(0, 2, true);
+        draft.finish_drag();
+        assert!(draft.dirty());
+        studio.loop_drafts.insert(rel.into(), draft);
+        assert!(!studio.undo.is_dirty());
+        studio.tick_autosave(61.0);
+        let sidecar =
+            engine_scene::document::autosave_path_for(&src.with_added_extension("meta.json"));
+        assert!(sidecar.is_file(), "dirty loop points need a recovery file");
+
+        // Reopened after a crash: the loop comes back unsaved; Discard forgets it.
+        let (_, mut again) = LoopPanel::load(&src).unwrap();
+        assert!(again.recover());
+        assert_eq!(again.range, [2, 4]);
+        assert!(again.dirty());
+        again.discard();
+        assert!(!sidecar.exists());
+        let (_, mut fresh) = LoopPanel::load(&src).unwrap();
+        assert!(!fresh.recover());
+
+        // Saving clears it too.
+        studio.tick_autosave(61.0);
+        assert!(sidecar.is_file());
+        studio.loop_drafts.get_mut(rel).unwrap().save().unwrap();
+        assert!(!sidecar.exists());
+    }
+
     #[test]
     fn loop_history_stays_in_its_tab_and_survives_files_rename_save_and_reopen() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

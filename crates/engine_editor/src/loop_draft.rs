@@ -11,7 +11,19 @@ pub(crate) struct LoopDraft {
     pub original: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     sidecar: std::path::PathBuf,
+    /// Whether this draft wrote a crash-recovery file next to `sidecar`.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_written: bool,
 }
+
+/// Unsaved loop points in a crash-recovery file, in sample frames.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LoopRecovery {
+    loop_start_samples: u64,
+    loop_end_samples: u64,
+}
+
 impl LoopDraft {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
@@ -29,12 +41,51 @@ impl LoopDraft {
             frames,
             original,
             sidecar,
+            recovery_written: false,
         }
+    }
+    /// Write the unsaved loop points as a crash-recovery file next to the audio metadata.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_recovery(&mut self) -> Result<(), String> {
+        let body = LoopRecovery {
+            loop_start_samples: self.range[0],
+            loop_end_samples: self.range[1],
+        };
+        let text = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+        crate::draft_recovery::write(&self.sidecar, text.as_bytes())?;
+        self.recovery_written = true;
+        Ok(())
+    }
+    /// Remove the crash-recovery file this draft wrote, if any.
+    pub fn forget_recovery(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::mem::take(&mut self.recovery_written) {
+            crate::draft_recovery::remove(&self.sidecar);
+        }
+    }
+    /// Take back loop points that were unsaved when Studio stopped, if a recovery file newer
+    /// than the metadata holds a valid loop for this track. Returns whether it did.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn recover(&mut self) -> bool {
+        let Some(r) = crate::draft_recovery::read(&self.sidecar, &self.sidecar)
+            .and_then(|text| serde_json::from_str::<LoopRecovery>(&text).ok())
+        else {
+            return false;
+        };
+        let range = [r.loop_start_samples, r.loop_end_samples];
+        if range == self.range || range[0] >= range[1] || range[1] > self.frames {
+            return false;
+        }
+        self.undo.push_back(self.range);
+        self.range = range;
+        self.recovery_written = true;
+        true
     }
     pub fn dirty(&self) -> bool {
         self.range != self.saved
     }
     pub fn discard(&mut self) {
+        self.forget_recovery();
         self.range = self.saved;
         self.undo.clear();
         self.redo.clear();
@@ -77,6 +128,7 @@ impl LoopDraft {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn relocate(&mut self, audio_path: &std::path::Path) {
+        self.forget_recovery();
         self.sidecar = audio_path.with_added_extension("meta.json");
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -110,6 +162,8 @@ impl LoopDraft {
         })
         .map_err(|e| e.to_string())?;
         self.original = Some(json);
+        crate::draft_recovery::remove(&self.sidecar);
+        self.recovery_written = false;
         self.saved = self.range;
         self.editing = None;
         Ok(())

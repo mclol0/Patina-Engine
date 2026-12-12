@@ -10,6 +10,8 @@ pub mod sample;
 pub mod script_workspace;
 mod selection;
 pub use selection::TileStamp;
+#[cfg(not(target_arch = "wasm32"))]
+mod draft_recovery;
 mod loop_draft;
 pub mod state;
 mod triggers;
