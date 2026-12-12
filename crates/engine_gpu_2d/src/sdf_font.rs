@@ -206,11 +206,17 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     return out;
 }
 
+fn median3(r: f32, g: f32, b: f32) -> f32 {
+    return max(min(r, g), min(max(r, g), b));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let sd = textureSample(atlas_tex, atlas_samp, in.uv).r;
+    let sample_c = textureSample(atlas_tex, atlas_samp, in.uv);
+    let sd = median3(sample_c.r, sample_c.g, sample_c.b);
     let sh_uv = clamp(in.uv - in.params.yz, in.uv_bounds.xy, in.uv_bounds.zw);
-    let sh_sd = textureSample(atlas_tex, atlas_samp, sh_uv).r;
+    let sh_c = textureSample(atlas_tex, atlas_samp, sh_uv);
+    let sh_sd = median3(sh_c.r, sh_c.g, sh_c.b);
     let aa = max(fwidth(sd) * 0.75, 0.015) + in.params.w;
 
     var out_rgb = vec3<f32>(0.0);

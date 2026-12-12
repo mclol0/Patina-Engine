@@ -13,18 +13,18 @@ use engine_gpu_2d::{
     AseBlendMode, AseCel2d, AseColorDepth, AseFrame2d, AseLayer2d, AseSlice2d, AseTag2d,
     AseTagDirection, AsepriteDoc2d, AtlasPackConfig2d, Bone2d, BoneChannel2d, BoneTransform2d,
     Camera2d, Camera2dRig, FabrikIk2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings,
-    NineSlice2d, Palette2d, ParallaxLayer2d, PixelFont2d, PointLight2d, PostFx2dSettings,
-    PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
+    MsdfBakeConfig2d, NineSlice2d, Palette2d, ParallaxLayer2d, PixelFont2d, PointLight2d,
+    PostFx2dSettings, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
     Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, SdfFont2d, SdfTextStyle2d,
     ShadowSegment2d, Spline2d,
     SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteFx2d,
     SpriteSwapOverride2d,
-    SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
-    VectorShape2d, Water2dRegion, emit_psd_layer_sprites, emit_spline_terrain_sprites,
-    encode_aseprite,
-    encode_psd, generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d,
-    generate_ui_frame_rgba8, parse_aseprite, parse_psd, pick_top_shape_2d, pick_top_sprite_2d,
-    solve_fabrik_ik_2d, solve_two_bone_ik_2d,
+    SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TtfGlyphInput2d,
+    TwoBoneIk2d, VectorShape2d, Water2dRegion, bake_ttf_msdf_atlas, emit_psd_layer_sprites,
+    emit_spline_terrain_sprites, encode_aseprite, encode_minimal_ttf, encode_psd,
+    generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d,
+    generate_ui_frame_rgba8, parse_aseprite, parse_psd, parse_ttf, pick_top_shape_2d,
+    pick_top_sprite_2d, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -2587,6 +2587,155 @@ fn reflective_2d_water_mirrors_scene_ripples_over_time_shows_foam_and_survives_r
     eprintln!(
         "[gpu_2d_proof] water_2d_ok: backend={:?} refl_red={refl_red:?} refl_green={refl_green:?} foam={foam_px:?} chest_sub={chest_sub:?} ripple_diff_px={ripple_diff} resize_exact=true",
         gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[ignore = "requires live Vulkan (lavapipe) or GL (llvmpipe) GPU adapter"]
+fn truetype_ttf_msdf_renders_razor_sharp_corners_curved_holes_outline_and_shadow() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let clear = [22, 30, 48, 255];
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: clear,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Author a spec-compliant TrueType .ttf containing a razor-sharp 90-degree 'L' + curved
+    // quadratic Bezier 'O' with a CCW interior counter hole, encode -> parse -> bake MSDF -> render!
+    let ttf_bytes = encode_minimal_ttf(
+        1000,
+        800,
+        -200,
+        &[
+            TtfGlyphInput2d {
+                ch: 'L',
+                advance_width: 760,
+                left_side_bearing: 60,
+                contours: vec![vec![
+                    (80, 0, true),
+                    (80, 760, true),
+                    (280, 760, true),
+                    (280, 200, true),
+                    (680, 200, true),
+                    (680, 0, true),
+                ]],
+            },
+            TtfGlyphInput2d {
+                ch: 'O',
+                advance_width: 820,
+                left_side_bearing: 60,
+                contours: vec![
+                    vec![
+                        (410, 760, true),
+                        (760, 760, false),
+                        (760, 380, true),
+                        (760, 0, false),
+                        (410, 0, true),
+                        (60, 0, false),
+                        (60, 380, true),
+                        (60, 760, false),
+                    ],
+                    vec![
+                        (410, 560, true),
+                        (230, 560, false),
+                        (230, 380, true),
+                        (230, 200, false),
+                        (410, 200, true),
+                        (590, 200, false),
+                        (590, 380, true),
+                        (590, 560, false),
+                    ],
+                ],
+            },
+        ],
+    );
+    let parsed_ttf = parse_ttf(&ttf_bytes).expect("encoded TTF must parse cleanly");
+    let msdf_font =
+        bake_ttf_msdf_atlas(&parsed_ttf, &['L', 'O'], &MsdfBakeConfig2d::default()).unwrap();
+    let msdf_handle = msdf_font
+        .upload(&mut renderer, &mut gpu, "ttf_msdf_lo")
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let style = SdfTextStyle2d {
+        font_size_px: 72.0,
+        fill_rgba: [1.0, 1.0, 1.0, 1.0],
+        outline_width_sdf: 0.14,
+        outline_rgba: [0.98, 0.72, 0.12, 1.0],
+        shadow_offset_px: [3.0, 3.0],
+        shadow_rgba: [0.02, 0.03, 0.06, 0.90],
+        ..SdfTextStyle2d::default()
+    };
+    let mut glyphs = Vec::new();
+    let emitted = msdf_font.emit_text(msdf_handle, "LO", [16.0, 8.0], &style, 100, &mut glyphs);
+    assert_eq!(emitted, 2);
+
+    let (tex, stats) = renderer
+        .render_scene_2d(&mut gpu, &cam, &[], &[], &glyphs, None, None)
+        .unwrap();
+    assert_eq!(stats.sdf_glyph_count, 2);
+    assert_eq!(stats.sdf_glyph_draw_calls, 1);
+
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+    let mut white_fill_px = 0u32;
+    let mut gold_outline_px = 0u32;
+    let mut shadow_px = 0u32;
+    for y in 0..H {
+        for x in 0..W {
+            let p = pixel(&rgba, x, y);
+            if p[0] > 230 && p[1] > 230 && p[2] > 230 {
+                white_fill_px += 1;
+            } else if p[0] > 180 && p[1] > 120 && p[2] < 95 {
+                gold_outline_px += 1;
+            } else if p[2].saturating_add(10) < clear[2] {
+                shadow_px += 1;
+            }
+        }
+    }
+    assert!(
+        white_fill_px >= 1200 && gold_outline_px >= 400 && shadow_px >= 150,
+        "72px TrueType MSDF 'LO' must render dense crisp fill, gold outline, and soft shadow: fill={white_fill_px} outline={gold_outline_px} shadow={shadow_px}"
+    );
+
+    // Verify sharp 90-degree bottom-left outer corner of 'L' at x=16 + 0.08*72 = 21.76, y=8 + 0.80*72 = 65.6!
+    // Just inside the 90-degree corner (x=24, y=63) MUST be solid crisp white fill!
+    let l_corner_inside = pixel(&rgba, 24, 63);
+    assert!(
+        l_corner_inside[0] > 235 && l_corner_inside[1] > 235 && l_corner_inside[2] > 235,
+        "MSDF 90-degree 'L' corner interior (24, 63) must stay razor-sharp white, got {l_corner_inside:?}"
+    );
+
+    // Verify 'O' interior hole at x=16 + (0.76 + 0.41)*72 = 100.2, y=8 + (0.80 - 0.38)*72 = 38.2 is empty clear!
+    let o_hole = pixel(&rgba, 100, 38);
+    assert_eq!(
+        o_hole, clear,
+        "TrueType quadratic Bezier 'O' CCW counter hole at (100, 38) must stay clear background, got {o_hole:?}"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] ttf_msdf_2d_ok: backend={:?} ttf_bytes={} fill_px={white_fill_px} outline_px={gold_outline_px} shadow_px={shadow_px} l_corner={l_corner_inside:?} o_hole={o_hole:?}",
+        gpu.capabilities().backend,
+        ttf_bytes.len(),
     );
 
     renderer.destroy(&mut gpu).unwrap();

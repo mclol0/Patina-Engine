@@ -30,6 +30,7 @@ pub mod sort_key;
 pub mod spline;
 pub mod text;
 pub mod tilemap;
+pub mod ttf_msdf;
 pub mod ui;
 pub mod water;
 
@@ -91,5 +92,11 @@ pub use text::{
     PixelFont2d, TextAlign2d, TextStyle2d,
 };
 pub use tilemap::{TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK, TilemapChunk2d};
+pub use ttf_msdf::{
+    MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_COMPOSITE_DEPTH, MAX_TTF_CONTOURS, MAX_TTF_GLYPHS,
+    MAX_TTF_POINTS, MAX_TTF_TABLES, MsdfBakeConfig2d, MsdfFont2d, MsdfGlyphMetric2d, TtfContour2d,
+    TtfEdge2d, TtfError, TtfFont2d, TtfGlyphInput2d, TtfGlyphOutline2d, bake_ttf_msdf_atlas,
+    encode_minimal_ttf, parse_ttf,
+};
 pub use ui::{IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8};
 pub use water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};
