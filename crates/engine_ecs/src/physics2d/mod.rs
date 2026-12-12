@@ -97,6 +97,9 @@ impl ColliderParts2d {
     }
 }
 
+/// Most boxes one static layer holds.
+pub const MAX_STATIC_BOXES: u32 = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColliderId {
     Entity(Entity),
@@ -115,6 +118,12 @@ pub enum ColliderId {
         entity: Entity,
         x: i32,
         y: i32,
+    },
+    /// A box in a static layer an engine system publishes (see
+    /// [`CollisionWorld2d::set_statics`]), by layer and position in that layer.
+    Static {
+        layer: u32,
+        index: u32,
     },
 }
 
@@ -217,6 +226,8 @@ pub struct CollisionWorld2d {
     entities: BTreeMap<Entity, Collider2d>,
     parts: BTreeMap<(Entity, u16), Collider2d>,
     entity_tiles: BTreeMap<Entity, Arc<CollisionTiles>>,
+    /// Static boxes engine systems publish, by layer; kept across steps until replaced.
+    statics: BTreeMap<u32, Vec<Collider2d>>,
 }
 
 impl ColliderId {
@@ -225,7 +236,7 @@ impl ColliderId {
             Self::Entity(entity) | Self::EntityTile { entity, .. } | Self::Part { entity, .. } => {
                 Some(entity)
             }
-            Self::Tile { .. } => None,
+            Self::Tile { .. } | Self::Static { .. } => None,
         }
     }
 }
@@ -248,6 +259,40 @@ impl CollisionWorld2d {
         for (&entity, tiles) in &self.entity_tiles {
             tiles.visit(area, |x, y| ColliderId::EntityTile { entity, x, y }, &mut f);
         }
+        for (&layer, boxes) in &self.statics {
+            for (index, &c) in (0u32..).zip(boxes) {
+                if area.min.cmple(c.bounds.max).all() && c.bounds.min.cmple(area.max).all() {
+                    f(ColliderId::Static { layer, index }, c);
+                }
+            }
+        }
+    }
+
+    /// Replace static layer `layer` with `boxes`, in order; an empty list removes it.
+    /// Characters, overlaps and raycasts see them from the next query. Engine systems with
+    /// world geometry outside the ECS, such as standing destructibles and their rubble,
+    /// publish it here. Refuses, changing nothing, more than [`MAX_STATIC_BOXES`] boxes.
+    pub fn set_statics(&mut self, layer: u32, boxes: Vec<Collider2d>) -> Result<(), String> {
+        if u32::try_from(boxes.len()).is_ok_and(|n| n > MAX_STATIC_BOXES)
+            || u32::try_from(boxes.len()).is_err()
+        {
+            return Err(format!(
+                "static layer {layer} has {} boxes; at most {MAX_STATIC_BOXES}",
+                boxes.len()
+            ));
+        }
+        if boxes.is_empty() {
+            self.statics.remove(&layer);
+        } else {
+            self.statics.insert(layer, boxes);
+        }
+        Ok(())
+    }
+
+    /// Static layer `layer`'s boxes, in order.
+    #[must_use]
+    pub fn statics(&self, layer: u32) -> &[Collider2d] {
+        self.statics.get(&layer).map_or(&[], Vec::as_slice)
     }
 
     /// Stable IDs of all colliders with positive-area intersection in the latest snapshot.

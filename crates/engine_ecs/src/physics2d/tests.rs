@@ -346,3 +346,74 @@ fn collider_parts_block_trigger_sensors_ignore_owner_and_move_with_character() {
         }]
     );
 }
+
+#[test]
+fn published_static_boxes_block_characters_persist_across_steps_and_can_be_replaced() {
+    let mut app = setup();
+    // A 4 px step of rubble at x 10..14, standing on a floor at y 20.
+    let solid = |bounds| Collider2d {
+        bounds,
+        kind: CollisionKind::Solid,
+    };
+    app.resources
+        .get_mut::<CollisionWorld2d>()
+        .unwrap()
+        .set_statics(
+            0x4445_5354,
+            vec![
+                solid(rect(-100., 20., 300., 4.)),
+                solid(rect(10., 16., 4., 4.)),
+            ],
+        )
+        .unwrap();
+    // Walking right on the floor (gravity is the game's job: a small downward velocity),
+    // the character stops at the step's face.
+    let walker = character(&mut app, Vec2::new(0., 17.), Vec2::new(100., 50.));
+    for _ in 0..10 {
+        app.tick_frame_with_dt(Duration::from_millis(10));
+    }
+    let at = app.world.get::<&Transform>(walker).unwrap().xy();
+    assert_eq!(
+        at,
+        Vec2::new(8., 18.),
+        "blocked by the step and standing on the floor"
+    );
+    let moved = app.world.get::<&Character2d>(walker).unwrap().movement;
+    assert_eq!(
+        moved.contacts,
+        [
+            Some(ColliderId::Static {
+                layer: 0x4445_5354,
+                index: 1
+            }),
+            Some(ColliderId::Static {
+                layer: 0x4445_5354,
+                index: 0
+            })
+        ]
+    );
+    // Jumping up and over, it lands on top of the step: rubble is climbable.
+    app.world.get::<&mut Character2d>(walker).unwrap().velocity = Vec2::new(0., -1000.);
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    app.world.get::<&mut Character2d>(walker).unwrap().velocity = Vec2::new(300., 0.);
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    app.world.get::<&mut Character2d>(walker).unwrap().velocity = Vec2::new(0., 1000.);
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    let top = app.world.get::<&Transform>(walker).unwrap().xy();
+    assert_eq!(top.y, 14., "standing on the step at y 16: {top}");
+    assert!((10. ..14.).contains(&(top.x + 1.)), "{top}");
+    let space = app.resources.get::<CollisionWorld2d>().unwrap();
+    assert_eq!(space.statics(0x4445_5354).len(), 2);
+    assert_eq!(
+        space.overlap(rect(11., 17., 1., 1.), Some(CollisionKind::Solid)),
+        [ColliderId::Static {
+            layer: 0x4445_5354,
+            index: 1
+        }]
+    );
+    // An empty list removes the layer.
+    let space = app.resources.get_mut::<CollisionWorld2d>().unwrap();
+    space.set_statics(0x4445_5354, Vec::new()).unwrap();
+    assert!(space.statics(0x4445_5354).is_empty());
+    assert!(space.overlap(rect(11., 17., 1., 1.), None).is_empty());
+}
