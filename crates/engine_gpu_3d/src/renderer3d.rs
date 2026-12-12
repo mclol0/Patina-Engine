@@ -466,6 +466,17 @@ pub struct Material3d {
     /// Whether back faces are rendered (`CullMode::None`) with `@builtin(front_facing)` normal flip
     /// (for foliage cards, cloth banners, thin architecture, and glTF 2.0 `doubleSided: true`).
     pub double_sided: bool,
+    /// Dielectric clearcoat layer intensity (`0.0..=1.0`, default `0.0` = disabled; `1.0` = lacquered car paint/ceramic).
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat varnish layer (`0.04..=1.0`, default `0.10`).
+    pub clearcoat_roughness: f32,
+    /// World-space triplanar texture projection scale in tiles per meter (`0.0` = standard UV mapping (default),
+    /// `> 0.0` = seamless world-locked XY/XZ/YZ triplanar Albedo + Whiteout Normal + ORM projection).
+    pub triplanar_scale: f32,
+    /// Triplanar normal-weight blend sharpness exponent (`1.0..=16.0`, default `4.0`).
+    pub triplanar_sharpness: f32,
+    /// Warm subsurface scattering wrap & backlit translucency strength (`0.0..=1.0`, default `0.0` = disabled).
+    pub subsurface: f32,
 }
 
 impl Material3d {
@@ -490,6 +501,11 @@ impl Material3d {
             normal_strength: 0.0,
             use_orm_maps: false,
             double_sided: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.10,
+            triplanar_scale: 0.0,
+            triplanar_sharpness: 4.0,
+            subsurface: 0.0,
         }
     }
 
@@ -529,6 +545,11 @@ impl Material3d {
             normal_strength: 0.0,
             use_orm_maps: false,
             double_sided: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.10,
+            triplanar_scale: 0.0,
+            triplanar_sharpness: 4.0,
+            subsurface: 0.0,
         }
     }
 
@@ -552,6 +573,30 @@ impl Material3d {
         self.uv_scale = uv_scale;
         self.normal_strength = normal_strength;
         self.use_orm_maps = use_orm_maps;
+        self
+    }
+
+    /// Adds a physically-based dielectric clearcoat varnish layer (`IOR = 1.5`, `F0 = 0.04`).
+    #[must_use]
+    pub const fn with_clearcoat(mut self, clearcoat: f32, clearcoat_roughness: f32) -> Self {
+        self.clearcoat = clearcoat;
+        self.clearcoat_roughness = clearcoat_roughness;
+        self
+    }
+
+    /// Enables seamless world-space triplanar Albedo + Whiteout Normal + ORM projection
+    /// (`tiles_per_meter > 0.0`), eliminating vertical UV stretching on cliffs and terrain.
+    #[must_use]
+    pub const fn with_triplanar(mut self, tiles_per_meter: f32, blend_sharpness: f32) -> Self {
+        self.triplanar_scale = tiles_per_meter;
+        self.triplanar_sharpness = blend_sharpness;
+        self
+    }
+
+    /// Enables warm subsurface scattering terminator wrap & backlit translucency (`0.0..=1.0`).
+    #[must_use]
+    pub const fn with_subsurface(mut self, subsurface: f32) -> Self {
+        self.subsurface = subsurface;
         self
     }
 }
@@ -1077,7 +1122,7 @@ pub struct FrameUniform3d {
     pub fog_sun_scatter: [f32; 4],
 }
 
-/// Per-draw object transform & PBR/Cel material entry (`208` bytes).
+/// Per-draw object transform & PBR/Cel material entry (`240` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ObjectUniform3d {
@@ -1095,15 +1140,19 @@ pub struct ObjectUniform3d {
     pub emissive_style: [f32; 4],
     /// `x = rim_strength`, `y = shadow_band_floor`, `z = spec_threshold`, `w = outline_width`.
     pub cel_params: [f32; 4],
-    /// `xyz` = linear cel ink outline color, `w = 0.0`.
+    /// `xyz` = linear cel ink outline color, `w = opacity`.
     pub outline_color_pad: [f32; 4],
-    /// `x = albedo_slot`, `y = normal_slot`, `z = orm_slot`, `w = 0` (`NativeBindingArray` indices).
+    /// `x = albedo_slot`, `y = normal_slot`, `z = orm_slot`, `w = alpha_cutoff_milli`.
     pub texture_slots: [u32; 4],
-    /// `x = uv_scale`, `y = normal_strength`, `z = use_orm_maps (1.0/0.0)`, `w = 0.0`.
+    /// `x = uv_scale`, `y = normal_strength`, `z = use_orm_maps (1.0/0.0)`, `w = skin_base_plus_1`.
     pub uv_normal_params: [f32; 4],
+    /// `x = clearcoat (0..1)`, `y = clearcoat_roughness (0.04..1)`, `z = triplanar_scale (0=UV)`, `w = subsurface (0..1)`.
+    pub pbr_ext: [f32; 4],
+    /// `xyz = f64-wrapped camera-world triplanar tile phase`, `w = triplanar_sharpness`.
+    pub triplanar_phase_sharp: [f32; 4],
 }
 
-/// Fixed-capacity object uniform table (`64 * 208 = 13,312` bytes, fits WebGL2 16 KiB UBO floor).
+/// Fixed-capacity object uniform table (`64 * 240 = 15,360` bytes, fits WebGL2 16 KiB UBO floor).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ObjectTable3d {
@@ -1199,8 +1248,9 @@ const _: () = {
     assert!(std::mem::size_of::<InstanceGpu3d>() == 96);
     assert!(std::mem::size_of::<ShadowCascadeUniform3d>() == 16);
     assert!(std::mem::size_of::<FrameUniform3d>() == 720);
-    assert!(std::mem::size_of::<ObjectUniform3d>() == 208);
-    assert!(std::mem::size_of::<ObjectTable3d>() == 13_312);
+    assert!(std::mem::size_of::<ObjectUniform3d>() == 240);
+    assert!(std::mem::size_of::<ObjectTable3d>() == 15_360);
+    assert!(std::mem::size_of::<ObjectTable3d>() <= 16_384);
     assert!(std::mem::size_of::<SkyUniform3d>() == 224);
     assert!(std::mem::size_of::<BloomUniform3d>() == 16);
     assert!(std::mem::size_of::<TonemapUniform3d>() == 80);
@@ -1245,6 +1295,8 @@ struct ObjectUniform3d {
     outline_color_pad: vec4<f32>,
     texture_slots: vec4<u32>,
     uv_normal_params: vec4<f32>,
+    pbr_ext: vec4<f32>,
+    triplanar_phase_sharp: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -1574,6 +1626,8 @@ struct ObjectUniform3d {
     outline_color_pad: vec4<f32>,
     texture_slots: vec4<u32>,
     uv_normal_params: vec4<f32>,
+    pbr_ext: vec4<f32>,
+    triplanar_phase_sharp: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -1772,6 +1826,52 @@ fn eval_pbr_light(
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let diff = kd * albedo / PI;
     return (diff + spec) * radiance * n_dot_l;
+}
+
+fn eval_clearcoat_light(
+    n_coat: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    clearcoat: f32,
+    coat_roughness: f32,
+) -> vec3<f32> {
+    let n_dot_l = max(dot(n_coat, l), 0.0);
+    if (n_dot_l <= 0.0 || clearcoat <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let n_dot_v = max(dot(n_coat, v), 1e-4);
+    let h = normalize(v + l);
+    let n_dot_h = max(dot(n_coat, h), 0.0);
+    let h_dot_v = max(dot(h, v), 0.0);
+    let r = clamp(coat_roughness, 0.04, 1.0);
+    let ndf = distribution_ggx(n_dot_h, r);
+    let g = geometry_smith(n_dot_v, n_dot_l, r);
+    let t = clamp(1.0 - h_dot_v, 0.0, 1.0);
+    let t2 = t * t;
+    let f = 0.04 + 0.96 * (t2 * t2 * t);
+    let spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    return radiance * (spec * clearcoat * n_dot_l);
+}
+
+fn eval_subsurface_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    sss: f32,
+) -> vec3<f32> {
+    if (sss <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let ndotl_raw = dot(n, l);
+    let wrap = max((ndotl_raw + 0.5) / 1.5, 0.0) - max(ndotl_raw, 0.0);
+    let back_h = normalize(l + n * 0.35);
+    let trans = pow(clamp(dot(v, -back_h), 0.0, 1.0), 3.0);
+    let scatter_tint = albedo * vec3<f32>(1.0, 0.52, 0.34);
+    return radiance * scatter_tint * (sss * (1.0 - metallic) * (max(wrap, 0.0) * 0.45 + trans * 0.85));
 }
 
 fn cel_band(x: f32, floor_band: f32) -> f32 {
@@ -2049,10 +2149,58 @@ fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
 fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool) -> vec4<f32> {
     let obj = objects.items[in.object_index];
     let tex_uv = in.uv * max(obj.uv_normal_params.x, 0.001);
-    let raw_albedo_rgba = sample_mat_albedo(tex_uv, obj.texture_slots.x);
+    let face_sign = select(-1.0, 1.0, front_facing);
+    let n_geom = normalize(in.world_normal) * face_sign;
+    let n_strength = max(obj.uv_normal_params.y, 0.0);
+
+    var raw_albedo_rgba = sample_mat_albedo(tex_uv, obj.texture_slots.x);
+    let raw_normal_uv = sample_mat_normal(tex_uv, obj.texture_slots.y);
+    var raw_orm_tex = sample_mat_orm(tex_uv, obj.texture_slots.z);
+
+    // Gram-Schmidt tangent-space normal mapping (identity when normal_strength == 0.0 or flat map),
+    // with glTF 2.0 double-sided back-face normal flip via @builtin(front_facing).
+    let t_raw = in.world_tangent.xyz;
+    let t_proj = t_raw - n_geom * dot(n_geom, t_raw);
+    let t_ortho = normalize(select(vec3<f32>(1.0, 0.0, 0.0), t_proj, dot(t_proj, t_proj) > 1e-6));
+    let b_ortho = cross(n_geom, t_ortho) * in.world_tangent.w;
+    let ts_raw = raw_normal_uv * 2.0 - vec3<f32>(1.0);
+    let ts_n = normalize(vec3<f32>(ts_raw.xy * n_strength, max(ts_raw.z, 0.05)));
+    var n = normalize(t_ortho * ts_n.x + b_ortho * ts_n.y + n_geom * ts_n.z);
+
+    // Seamless camera-relative-f64 world-locked triplanar projection (Albedo + Whiteout Normal + ORM)
+    // when obj.pbr_ext.z (triplanar_scale) > 0.0. Uses explicit LOD 0 so control flow stays WebGL2-clean.
+    let tri_scale = obj.pbr_ext.z;
+    if (tri_scale > 0.0001) {
+        let tri_p = in.rel_world_pos * tri_scale + obj.triplanar_phase_sharp.xyz;
+        let sharpness = clamp(obj.triplanar_phase_sharp.w, 1.0, 16.0);
+        let bw_raw = pow(max(abs(n_geom), vec3<f32>(1e-4)), vec3<f32>(sharpness));
+        let bw = bw_raw / max(bw_raw.x + bw_raw.y + bw_raw.z, 1e-4);
+        let uv_x = tri_p.zy;
+        let uv_y = tri_p.xz;
+        let uv_z = tri_p.xy;
+
+        raw_albedo_rgba = sample_mat_albedo_lod0(uv_x, obj.texture_slots.x) * bw.x
+            + sample_mat_albedo_lod0(uv_y, obj.texture_slots.x) * bw.y
+            + sample_mat_albedo_lod0(uv_z, obj.texture_slots.x) * bw.z;
+        raw_orm_tex = sample_mat_orm_lod0(uv_x, obj.texture_slots.z) * bw.x
+            + sample_mat_orm_lod0(uv_y, obj.texture_slots.z) * bw.y
+            + sample_mat_orm_lod0(uv_z, obj.texture_slots.z) * bw.z;
+
+        let tnx_raw = sample_mat_normal_lod0(uv_x, obj.texture_slots.y) * 2.0 - vec3<f32>(1.0);
+        let tny_raw = sample_mat_normal_lod0(uv_y, obj.texture_slots.y) * 2.0 - vec3<f32>(1.0);
+        let tnz_raw = sample_mat_normal_lod0(uv_z, obj.texture_slots.y) * 2.0 - vec3<f32>(1.0);
+        let tnx = normalize(vec3<f32>(tnx_raw.xy * n_strength, max(tnx_raw.z, 0.05)));
+        let tny = normalize(vec3<f32>(tny_raw.xy * n_strength, max(tny_raw.z, 0.05)));
+        let tnz = normalize(vec3<f32>(tnz_raw.xy * n_strength, max(tnz_raw.z, 0.05)));
+        let sx = select(-1.0, 1.0, n_geom.x >= 0.0);
+        let sy = select(-1.0, 1.0, n_geom.y >= 0.0);
+        let sz = select(-1.0, 1.0, n_geom.z >= 0.0);
+        let wx_n = vec3<f32>(tnx.z * sx, tnx.y, tnx.x);
+        let wy_n = vec3<f32>(tny.x, tny.z * sy, tny.y);
+        let wz_n = vec3<f32>(tnz.x, tnz.y, tnz.z * sz);
+        n = normalize(wx_n * bw.x + wy_n * bw.y + wz_n * bw.z);
+    }
     let raw_albedo_tex = raw_albedo_rgba.rgb;
-    let raw_normal_tex = sample_mat_normal(tex_uv, obj.texture_slots.y);
-    let raw_orm_tex = sample_mat_orm(tex_uv, obj.texture_slots.z);
 
     let base_alpha = clamp(raw_albedo_rgba.a * obj.outline_color_pad.w, 0.0, 1.0);
     if (obj.texture_slots.w > 0u) {
@@ -2061,19 +2209,6 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
             discard;
         }
     }
-
-    // Gram-Schmidt tangent-space normal mapping (identity when normal_strength == 0.0 or flat map),
-    // with glTF 2.0 double-sided back-face normal flip via @builtin(front_facing).
-    let face_sign = select(-1.0, 1.0, front_facing);
-    let n_geom = normalize(in.world_normal) * face_sign;
-    let t_raw = in.world_tangent.xyz;
-    let t_proj = t_raw - n_geom * dot(n_geom, t_raw);
-    let t_ortho = normalize(select(vec3<f32>(1.0, 0.0, 0.0), t_proj, dot(t_proj, t_proj) > 1e-6));
-    let b_ortho = cross(n_geom, t_ortho) * in.world_tangent.w;
-    let ts_raw = raw_normal_tex * 2.0 - vec3<f32>(1.0);
-    let n_strength = max(obj.uv_normal_params.y, 0.0);
-    let ts_n = normalize(vec3<f32>(ts_raw.xy * n_strength, max(ts_raw.z, 0.05)));
-    let n = normalize(t_ortho * ts_n.x + b_ortho * ts_n.y + n_geom * ts_n.z);
 
     // Camera is at origin (0, 0, 0) in camera-relative world space!
     let v = normalize(-in.rel_world_pos);
@@ -2146,8 +2281,26 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         let env_spec = prefiltered * (f0_amb * brdf.x + vec3<f32>(brdf.y));
         env_spec_dbg = env_spec;
         let ambient = (irradiance * k_d_amb * albedo + env_spec) * (ao * ssao_factor);
-        color = ambient + obj.emissive_style.xyz;
-        color = color + eval_pbr_light(n, v, sun_l, sun_rad * shadow, albedo, metallic, roughness);
+        let clearcoat = clamp(obj.pbr_ext.x, 0.0, 1.0);
+        let coat_roughness = clamp(obj.pbr_ext.y, 0.04, 1.0);
+        let sss = clamp(obj.pbr_ext.w, 0.0, 1.0);
+
+        var base_lit = ambient + eval_pbr_light(n, v, sun_l, sun_rad * shadow, albedo, metallic, roughness);
+        var coat_direct = vec3<f32>(0.0);
+        if (clearcoat > 0.001) {
+            coat_direct = coat_direct + eval_clearcoat_light(n_geom, v, sun_l, sun_rad * shadow, clearcoat, coat_roughness);
+        }
+        if (sss > 0.001) {
+            base_lit = base_lit + eval_subsurface_light(
+                n,
+                v,
+                sun_l,
+                sun_rad * mix(0.35, 1.0, shadow),
+                albedo,
+                metallic,
+                sss,
+            );
+        }
 
         let light_count = min(frame.counts.x, 32u);
         for (var i: u32 = 0u; i < light_count; i = i + 1u) {
@@ -2175,9 +2328,38 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                 let atten = ((window * window) / (dist * dist + 0.25)) * cone * local_vis_i;
                 if (atten > 1e-5) {
                     let rad = lp.color_intensity.xyz * (lp.color_intensity.w * atten);
-                    color = color + eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
+                    base_lit = base_lit + eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
+                    if (clearcoat > 0.001) {
+                        coat_direct = coat_direct + eval_clearcoat_light(n_geom, v, l_dir, rad, clearcoat, coat_roughness);
+                    }
+                    if (sss > 0.001) {
+                        base_lit = base_lit + eval_subsurface_light(n, v, l_dir, rad, albedo, metallic, sss);
+                    }
                 }
             }
+        }
+
+        if (clearcoat > 0.001) {
+            let n_dot_v_coat = max(dot(n_geom, v), 1e-4);
+            let t_c = clamp(1.0 - n_dot_v_coat, 0.0, 1.0);
+            let t_c2 = t_c * t_c;
+            let f_coat_v = 0.04 + 0.96 * (t_c2 * t_c2 * t_c);
+            let coat_atten = 1.0 - clearcoat * f_coat_v;
+            let coat_refl = reflect(-v, n_geom);
+            let coat_env = decode_env_hdr(
+                textureSampleLevel(env_prefilter_tex, ibl_sampler, oct_encode_env(coat_refl), coat_roughness * 4.0).rgb
+            );
+            let coat_brdf = textureSampleLevel(
+                brdf_lut_tex,
+                ibl_sampler,
+                vec2<f32>(clamp(n_dot_v_coat, 0.01, 0.99), clamp(coat_roughness, 0.01, 0.99)),
+                0.0,
+            ).rg;
+            let coat_ibl = coat_env * (0.04 * coat_brdf.x + coat_brdf.y) * clearcoat * (ao * ssao_factor);
+            env_spec_dbg = env_spec_dbg * coat_atten + coat_ibl;
+            color = base_lit * coat_atten + coat_ibl + coat_direct + obj.emissive_style.xyz;
+        } else {
+            color = base_lit + obj.emissive_style.xyz;
         }
     } else {
         // --- Stylized Cel-Banded Shading (shadows enter BEFORE banding!) ---
@@ -2350,6 +2532,15 @@ fn sample_mat_normal(uv: vec2<f32>, slot: u32) -> vec3<f32> {
 fn sample_mat_orm(uv: vec2<f32>, slot: u32) -> vec3<f32> {
     return textureSample(mat_textures[min(slot, 31u)], mat_sampler, uv).rgb;
 }
+fn sample_mat_albedo_lod0(uv: vec2<f32>, slot: u32) -> vec4<f32> {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0);
+}
+fn sample_mat_normal_lod0(uv: vec2<f32>, slot: u32) -> vec3<f32> {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).rgb;
+}
+fn sample_mat_orm_lod0(uv: vec2<f32>, slot: u32) -> vec3<f32> {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).rgb;
+}
 "#
 );
 
@@ -2368,6 +2559,15 @@ fn sample_mat_normal(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
 fn sample_mat_orm(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
     return textureSample(orm_tex, mat_sampler, uv).rgb;
 }
+fn sample_mat_albedo_lod0(uv: vec2<f32>, _slot: u32) -> vec4<f32> {
+    return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0);
+}
+fn sample_mat_normal_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSampleLevel(normal_tex, mat_sampler, uv, 0.0).rgb;
+}
+fn sample_mat_orm_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSampleLevel(orm_tex, mat_sampler, uv, 0.0).rgb;
+}
 "#
 );
 
@@ -2385,6 +2585,15 @@ fn sample_mat_normal(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
 }
 fn sample_mat_orm(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
     return textureSample(orm_tex, mat_sampler, uv).rgb;
+}
+fn sample_mat_albedo_lod0(uv: vec2<f32>, _slot: u32) -> vec4<f32> {
+    return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0);
+}
+fn sample_mat_normal_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSampleLevel(normal_tex, mat_sampler, uv, 0.0).rgb;
+}
+fn sample_mat_orm_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSampleLevel(orm_tex, mat_sampler, uv, 0.0).rgb;
 }
 "#
 );
@@ -2421,6 +2630,8 @@ struct ObjectUniform3d {
     outline_color_pad: vec4<f32>,
     texture_slots: vec4<u32>,
     uv_normal_params: vec4<f32>,
+    pbr_ext: vec4<f32>,
+    triplanar_phase_sharp: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -9805,8 +10016,12 @@ impl Renderer3d {
                 item.rotation_y_radians,
                 item.scale,
             );
-            object_table.items[i] =
-                self.pack_object_uniform(model, item.material, item.skin_joint_base);
+            object_table.items[i] = self.pack_object_uniform(
+                model,
+                item.material,
+                item.skin_joint_base,
+                scene.camera.position_world,
+            );
             regular_instances.push(InstanceGpu3d::regular(u32::try_from(i).unwrap_or(0)));
         }
 
@@ -9841,8 +10056,12 @@ impl Renderer3d {
                     detail: format!("unknown MeshHandle3d({})", batch.mesh.0),
                 })?;
             let obj_slot_u32 = u32::try_from(next_obj_slot).unwrap_or(0);
-            object_table.items[next_obj_slot] =
-                self.pack_object_uniform(Mat4::IDENTITY, batch.material, None);
+            object_table.items[next_obj_slot] = self.pack_object_uniform(
+                Mat4::IDENTITY,
+                batch.material,
+                None,
+                scene.camera.position_world,
+            );
             next_obj_slot += 1;
 
             let batch_idx_u32 = u32::try_from(batch_idx).unwrap_or(0);
@@ -10210,6 +10429,7 @@ impl Renderer3d {
         model: Mat4,
         mat: Material3d,
         skin_joint_base: Option<u32>,
+        cam_world: [f64; 3],
     ) -> ObjectUniform3d {
         let nmat = normal_matrix_from_model(model);
         let style_f = match mat.style {
@@ -10239,6 +10459,17 @@ impl Renderer3d {
                 q.clamp(1, 1000)
             }
             _ => 0,
+        };
+        let tri_scale = mat.triplanar_scale.max(0.0);
+        let tri_phase = if tri_scale > 0.0 {
+            let s64 = f64::from(tri_scale);
+            [
+                f64_to_f32_camera_rel((cam_world[0] * s64).rem_euclid(1.0)),
+                f64_to_f32_camera_rel((cam_world[1] * s64).rem_euclid(1.0)),
+                f64_to_f32_camera_rel((cam_world[2] * s64).rem_euclid(1.0)),
+            ]
+        } else {
+            [0.0, 0.0, 0.0]
         };
         ObjectUniform3d {
             model: model.to_cols_array_2d(),
@@ -10272,6 +10503,18 @@ impl Renderer3d {
                 skin_joint_base.map_or(0.0, |base| {
                     f32::from(u16::try_from(base.min(63)).unwrap_or(0)) + 1.0
                 }),
+            ],
+            pbr_ext: [
+                mat.clearcoat.clamp(0.0, 1.0),
+                mat.clearcoat_roughness.clamp(0.04, 1.0),
+                tri_scale,
+                mat.subsurface.clamp(0.0, 1.0),
+            ],
+            triplanar_phase_sharp: [
+                tri_phase[0],
+                tri_phase[1],
+                tri_phase[2],
+                mat.triplanar_sharpness.clamp(1.0, 16.0),
             ],
         }
     }
@@ -10428,8 +10671,12 @@ impl Renderer3d {
                 _pad0: 0,
                 _pad1: 0,
             };
-            object_table.items[i] =
-                self.pack_object_uniform(model, item.material, item.skin_joint_base);
+            object_table.items[i] = self.pack_object_uniform(
+                model,
+                item.material,
+                item.skin_joint_base,
+                scene.camera.position_world,
+            );
             regular_instances.push(InstanceGpu3d::regular(u32::try_from(i).unwrap_or(0)));
         }
 
@@ -10469,8 +10716,12 @@ impl Renderer3d {
                     detail: format!("unknown MeshHandle3d({})", batch.mesh.0),
                 })?;
             let obj_slot_u32 = u32::try_from(next_obj_slot).unwrap_or(0);
-            object_table.items[next_obj_slot] =
-                self.pack_object_uniform(Mat4::IDENTITY, batch.material, None);
+            object_table.items[next_obj_slot] = self.pack_object_uniform(
+                Mat4::IDENTITY,
+                batch.material,
+                None,
+                scene.camera.position_world,
+            );
             next_obj_slot += 1;
 
             let batch_idx_u32 = u32::try_from(batch_idx).unwrap_or(0);
@@ -13640,6 +13891,11 @@ mod shader_contract_tests {
                 "uv_normal_params",
                 offset_of!(ObjectUniform3d, uv_normal_params),
             ),
+            ("pbr_ext", offset_of!(ObjectUniform3d, pbr_ext)),
+            (
+                "triplanar_phase_sharp",
+                offset_of!(ObjectUniform3d, triplanar_phase_sharp),
+            ),
         ];
         let obj_table_fields: &[(&str, usize)] = &[("items", offset_of!(ObjectTable3d, items))];
         let light_fields: &[(&str, usize)] = &[
@@ -14827,7 +15083,7 @@ mod cross_width_and_feature_tests {
         );
         assert_eq!(std::mem::size_of::<FrameUniform3d>(), 720);
         assert_eq!(std::mem::size_of::<ShadowCascadeUniform3d>(), 16);
-        assert_eq!(std::mem::size_of::<ObjectUniform3d>(), 208);
+        assert_eq!(std::mem::size_of::<ObjectUniform3d>(), 240);
         assert_eq!(std::mem::size_of::<ClusterMasks3d>(), 1024);
     }
 }

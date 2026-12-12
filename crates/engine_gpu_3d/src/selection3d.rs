@@ -295,6 +295,8 @@ struct ObjectUniform3d {
     outline_color_pad: vec4<f32>,
     texture_slots: vec4<u32>,
     uv_normal_params: vec4<f32>,
+    pbr_ext: vec4<f32>,
+    triplanar_phase_sharp: vec4<f32>,
 };
 
 struct ObjectTable3d {

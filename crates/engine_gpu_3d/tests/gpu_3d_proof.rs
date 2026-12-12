@@ -7097,3 +7097,361 @@ fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km()
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create Renderer3d for PBR clearcoat/triplanar/subsurface proof");
+
+    let sphere_mesh = renderer
+        .upload_mesh(&mut gpu, "pbr_ext_sphere", &generate_uv_sphere(1.05, 32, 24))
+        .unwrap();
+
+    // Build a cube whose UVs are ALL collapsed to [0.0, 0.0] (worst-case sheer cliff / procedural mesh!)
+    // so ONLY seamless world-space triplanar projection can map textures & bumped normals onto its faces!
+    let mut collapsed_uv_box = generate_box([2.2, 2.2, 2.2]);
+    for v in &mut collapsed_uv_box.vertices {
+        v.uv = [0.0, 0.0];
+    }
+    let cliff_mesh = renderer
+        .upload_mesh(&mut gpu, "triplanar_cliff_box", &collapsed_uv_box)
+        .unwrap();
+
+    // High-contrast striped Albedo + strong ridge Normal + varied ORM texture set (64x64)
+    let dim = 64u32;
+    let mut albedo = Vec::with_capacity(usize::try_from(dim * dim * 4).unwrap());
+    let mut normal = Vec::with_capacity(usize::try_from(dim * dim * 4).unwrap());
+    let mut orm = Vec::with_capacity(usize::try_from(dim * dim * 4).unwrap());
+    for y in 0..dim {
+        for x in 0..dim {
+            let band = ((x / 16) + (y / 16)) & 1;
+            if band == 0 {
+                albedo.extend_from_slice(&[235, 190, 80, 255]); // warm ochre rock
+                normal.extend_from_slice(&[215, 165, 200, 255]); // tilted normal
+                orm.extend_from_slice(&[230, 190, 0, 255]);
+            } else {
+                albedo.extend_from_slice(&[55, 110, 165, 255]); // slate blue strata
+                normal.extend_from_slice(&[45, 95, 200, 255]); // opposing tilted normal
+                orm.extend_from_slice(&[210, 130, 0, 255]);
+            }
+        }
+    }
+    let tri_tex = renderer
+        .upload_pbr_texture_set(
+            &mut gpu,
+            "triplanar_strata",
+            &engine_gpu_3d::PbrTextureSet {
+                width: dim,
+                height: dim,
+                albedo_rgba8: albedo,
+                normal_rgba8: normal,
+                orm_rgba8: orm,
+            },
+        )
+        .unwrap();
+
+    let count_diff = |a: &[u8], b: &[u8], thresh: u8| -> u32 {
+        let mut c = 0u32;
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+            let d = pa[0]
+                .abs_diff(pb[0])
+                .max(pa[1].abs_diff(pb[1]))
+                .max(pa[2].abs_diff(pb[2]));
+            if d >= thresh {
+                c += 1;
+            }
+        }
+        c
+    };
+
+    // --- PART 1: Physically-Based Clearcoat (glossy lacquer over rough dark-crimson base) ---
+    let build_clearcoat_scene = |offset: [f64; 3], clearcoat: f32, debug_view: DebugView3d| -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        let mat = Material3d::pbr([0.08, 0.03, 0.03], 0.0, 0.90).with_clearcoat(clearcoat, 0.12);
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 0.4, 4.2]),
+                target_world: shift([0.0, 0.0, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 42.0_f32.to_radians(),
+                near: 0.1,
+                far: 50.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.25, 0.55, 0.80],
+                color: [1.0, 0.98, 0.95],
+                intensity: 3.4,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.55, 0.72, 0.95],
+            sky_zenith: [0.15, 0.35, 0.78],
+            ground_ambient: [0.08, 0.09, 0.12],
+            debug_view,
+            items: vec![DrawItem3d {
+                mesh: sphere_mesh,
+                position_world: shift([0.0, 0.0, 0.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    renderer
+        .render_frame(&mut gpu, &build_clearcoat_scene([0.0; 3], 0.0, DebugView3d::Lit), None)
+        .unwrap();
+    let rgba_matte = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    renderer
+        .render_frame(&mut gpu, &build_clearcoat_scene([0.0; 3], 1.0, DebugView3d::Lit), None)
+        .unwrap();
+    let rgba_coat = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Measure peak brightness strictly inside the inscribed disk of the center sphere (excluding sky corners!)
+    let mut matte_peak = 0u8;
+    let mut coat_peak = 0u8;
+    for y in 48..132u32 {
+        for x in 118..202u32 {
+            let dx = i32::try_from(x).unwrap() - 160;
+            let dy = i32::try_from(y).unwrap() - 90;
+            if dx * dx + dy * dy > 38 * 38 {
+                continue;
+            }
+            let i = usize::try_from((y * w + x) * 4).unwrap();
+            matte_peak = matte_peak.max(rgba_matte[i]).max(rgba_matte[i + 1]).max(rgba_matte[i + 2]);
+            coat_peak = coat_peak.max(rgba_coat[i]).max(rgba_coat[i + 1]).max(rgba_coat[i + 2]);
+        }
+    }
+    let coat_peak_gain = coat_peak.saturating_sub(matte_peak);
+    assert!(
+        coat_peak_gain >= 50,
+        "clearcoat must add a bright glossy dielectric specular highlight over rough base (matte_peak={matte_peak}, coat_peak={coat_peak})"
+    );
+
+    // Clearcoat must also lift SpecularIbl reflection energy!
+    renderer
+        .render_frame(
+            &mut gpu,
+            &build_clearcoat_scene([0.0; 3], 0.0, DebugView3d::SpecularIbl),
+            None,
+        )
+        .unwrap();
+    let ibl_matte = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    renderer
+        .render_frame(
+            &mut gpu,
+            &build_clearcoat_scene([0.0; 3], 1.0, DebugView3d::SpecularIbl),
+            None,
+        )
+        .unwrap();
+    let ibl_coat = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let coat_ibl_px = count_diff(&ibl_matte, &ibl_coat, 15);
+    assert!(
+        coat_ibl_px >= 1_500,
+        "clearcoat must visibly boost Split-Sum Specular IBL across sphere (coat_ibl_px={coat_ibl_px})"
+    );
+
+    // --- PART 2: World-Space Triplanar Albedo + Whiteout Normal on UV-collapsed cliff box ---
+    let build_triplanar_scene = |offset: [f64; 3], tri_scale: f32, debug_view: DebugView3d| -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        let mat = Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.72)
+            .with_textures(tri_tex, 1.0, 1.0, true)
+            .with_triplanar(tri_scale, 4.0);
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([3.2, 2.6, 3.6]),
+                target_world: shift([0.0, 0.0, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 44.0_f32.to_radians(),
+                near: 0.1,
+                far: 50.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.45, 0.75, 0.45],
+                color: [1.0, 0.98, 0.94],
+                intensity: 2.5,
+                ..DirectionalLight3d::default()
+            },
+            debug_view,
+            items: vec![DrawItem3d {
+                mesh: cliff_mesh,
+                position_world: shift([0.0, 0.0, 0.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    renderer
+        .render_frame(&mut gpu, &build_triplanar_scene([0.0; 3], 0.0, DebugView3d::Lit), None)
+        .unwrap();
+    let rgba_uv_collapsed = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    renderer
+        .render_frame(&mut gpu, &build_triplanar_scene([0.0; 3], 0.5, DebugView3d::Lit), None)
+        .unwrap();
+    let rgba_tri_lit = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let tri_lit_diff = count_diff(&rgba_uv_collapsed, &rgba_tri_lit, 24);
+    assert!(
+        tri_lit_diff >= 3_500,
+        "triplanar projection must restore crisp strata texture onto UV-collapsed cliff box (tri_lit_diff={tri_lit_diff})"
+    );
+
+    // Verify Whiteout Triplanar Normal Blending visibly perturbs WorldNormal across all 3 visible faces!
+    renderer
+        .render_frame(
+            &mut gpu,
+            &build_triplanar_scene([0.0; 3], 0.0, DebugView3d::WorldNormal),
+            None,
+        )
+        .unwrap();
+    let nrm_uv = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    renderer
+        .render_frame(
+            &mut gpu,
+            &build_triplanar_scene([0.0; 3], 0.5, DebugView3d::WorldNormal),
+            None,
+        )
+        .unwrap();
+    let nrm_tri = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let tri_nrm_diff = count_diff(&nrm_uv, &nrm_tri, 20);
+    assert!(
+        tri_nrm_diff >= 3_500,
+        "Whiteout triplanar normal blending must perturb world normals across UV-collapsed cliff faces (tri_nrm_diff={tri_nrm_diff})"
+    );
+
+    // --- PART 3: Warm Backlit Subsurface Scattering (sun BEHIND sphere toward camera!) ---
+    let build_sss_scene = |offset: [f64; 3], sss: f32| -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        let mat = Material3d::pbr([0.90, 0.74, 0.62], 0.0, 0.65).with_subsurface(sss);
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 0.2, 4.2]),
+                target_world: shift([0.0, 0.0, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 42.0_f32.to_radians(),
+                near: 0.1,
+                far: 50.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.0, 0.15, -1.0],
+                color: [1.0, 0.96, 0.88],
+                intensity: 3.6,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.06, 0.08, 0.12],
+            sky_zenith: [0.02, 0.03, 0.06],
+            ground_ambient: [0.03, 0.03, 0.04],
+            items: vec![DrawItem3d {
+                mesh: sphere_mesh,
+                position_world: shift([0.0, 0.0, 0.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    renderer
+        .render_frame(&mut gpu, &build_sss_scene([0.0; 3], 0.0), None)
+        .unwrap();
+    let rgba_no_sss = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    renderer
+        .render_frame(&mut gpu, &build_sss_scene([0.0; 3], 1.0), None)
+        .unwrap();
+    let rgba_sss = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let center_i = usize::try_from(((h / 2) * w + (w / 2)) * 4).unwrap();
+    let sss_r_gain = rgba_sss[center_i].saturating_sub(rgba_no_sss[center_i]);
+    let sss_b_gain = rgba_sss[center_i + 2].saturating_sub(rgba_no_sss[center_i + 2]);
+    let sss_lit_px = count_diff(&rgba_no_sss, &rgba_sss, 20);
+    assert!(
+        sss_r_gain >= 35 && sss_r_gain > sss_b_gain && sss_lit_px >= 2_500,
+        "backlit subsurface scattering must impart warm reddish-amber transmission glow (r_gain={sss_r_gain}, b_gain={sss_b_gain}, sss_lit_px={sss_lit_px})"
+    );
+
+    // --- PART 4: Combined +100 km bit-identity & live device-loss recovery! ---
+    let far_off = [100_000.0, -5_000.0, 100_000.0];
+    let scene_tri_far = build_triplanar_scene(far_off, 0.5, DebugView3d::Lit);
+    renderer
+        .render_frame(&mut gpu, &scene_tri_far, None)
+        .unwrap();
+    let rgba_tri_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_tri_lit, rgba_tri_far,
+        "world-space triplanar cliff projection must be 100% bit-identical at +100 km"
+    );
+
+    let scene_coat_far = build_clearcoat_scene(far_off, 1.0, DebugView3d::Lit);
+    renderer
+        .render_frame(&mut gpu, &scene_coat_far, None)
+        .unwrap();
+    let rgba_coat_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_coat, rgba_coat_far,
+        "PBR clearcoat rendering must be 100% bit-identical at +100 km"
+    );
+
+    let scene_sss_far = build_sss_scene(far_off, 1.0);
+    renderer
+        .render_frame(&mut gpu, &scene_sss_far, None)
+        .unwrap();
+    let rgba_sss_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_sss, rgba_sss_far,
+        "PBR subsurface scattering must be 100% bit-identical at +100 km"
+    );
+
+    gpu.recreate_device_blocking()
+        .expect("device-loss recovery for PBR extensions");
+    renderer
+        .render_frame(&mut gpu, &build_triplanar_scene([0.0; 3], 0.5, DebugView3d::Lit), None)
+        .unwrap();
+    let rgba_tri_rec = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_tri_lit, rgba_tri_rec,
+        "triplanar PBR material must survive live device-loss recovery bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_pbr_extensions_ok: backend={:?} coat_peak={matte_peak}->{coat_peak} coat_ibl_px={coat_ibl_px} tri_lit_px={tri_lit_diff} tri_nrm_px={tri_nrm_diff} sss_rgb_gain=({sss_r_gain},{},{sss_b_gain}) sss_px={sss_lit_px} 100km_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
+        rgba_sss[center_i + 1].saturating_sub(rgba_no_sss[center_i + 1]),
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
