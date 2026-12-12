@@ -30,6 +30,8 @@ Start the local Patina MCP host on your project. A writer can use the following 
 4. Call `sprite_import_history` with the new revision and `operation:"persist"`. The same tool accepts `undo` and `redo`. A changed sidecar or mismatched verified source prevents a stale save.
 5. Call `sprite_reimport` to inspect current media and settings. Use `offset` and `limit` for long frame, clip or layer lists. Call `sprite_bind` with `source`, `sheet`, `clip`, `entity`, the scene’s `expected_revision` and `dry_run`. `scene_save` persists a committed scene binding.
 
+`unsaved_drafts` (read tier) lists every sprite source the session has staged or edited and not persisted, with its revision and current import settings. Studio's sprite author keeps its drafts in the same store (`engine_sprite::project::SpriteDrafts`, held by `StudioState::sprite_drafts`), and Studio's unsaved-changes prompt reads, saves and discards them through `StudioState::unsaved_drafts`, `save_unsaved_drafts` and `discard_unsaved_drafts`. Drafts belong to the process that holds them: an MCP session lists its own, not those of a Studio window running in another process.
+
 In Rust, native authoring tools can enable `engine_sprite/import-authoring` and use `engine_sprite::project::SpriteDocument`. Both Studio and MCP use this API. The playable engine uses `aseprite-native` or `sprite-import` and the scene source descriptor. [PNG recipe schema](../crates/engine_sprite_import/src/recipe.schema.json) · [Upstream Aseprite fixture provenance](../testdata/aseprite/README.md)
 
 ## Place art and publish a playable scene

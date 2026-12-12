@@ -3,13 +3,14 @@ use crate::{
     schema::{Access, Tool},
     session::{ToolResult, arguments, conflict, decimal, failure},
 };
-use engine_sprite::project::{Edit, SpriteDocument};
+use engine_sprite::project::{Edit, SpriteDocument, SpriteDraft, SpriteDrafts};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
+/// This session's sprite source drafts: the same draft store Studio's sprite author uses.
 #[derive(Default)]
-pub struct Sprites(BTreeMap<String, SpriteDocument>);
+pub struct Sprites(SpriteDrafts);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Read {
@@ -43,13 +44,12 @@ fn issue(path: &str, e: impl ToString) -> Value {
     )
 }
 impl Sprites {
-    fn doc(&mut self, root: &Path, source: &str) -> Result<&mut SpriteDocument, Value> {
-        match self.0.entry(source.into()) {
-            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(SpriteDocument::open(root, source).map_err(|e| issue(source, e))?))
-            }
-        }
+    fn doc(&mut self, root: &Path, source: &str) -> Result<&mut SpriteDraft, Value> {
+        self.0.open(root, source).map_err(|e| issue(source, e))
+    }
+    /// Every sprite source this session has edited and not saved, with its settings.
+    pub fn unsaved(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
+        self.0.read_unsaved()
     }
     pub fn call(&mut self, root: &Path, name: &str, args: Value, writer: bool) -> ToolResult {
         match name {
@@ -81,7 +81,7 @@ impl Sprites {
                 let a: Stage = arguments(args)?;
                 let doc = SpriteDocument::stage_project_files(root, &a.name, &a.paths)
                     .map_err(|e| issue(&a.name, e))?;
-                if self.0.contains_key(doc.source()) {
+                if self.0.contains(root, doc.source()) {
                     return Err(issue(
                         &a.name,
                         "this sprite is already open in this session",
@@ -89,7 +89,7 @@ impl Sprites {
                 }
                 let mut result = doc.inspect();
                 result["preview"] = doc.preview().map_err(|e| issue(&a.name, e))?.report(0, 64);
-                self.0.insert(doc.source().into(), doc);
+                self.0.insert(root, doc);
                 Ok(result)
             }
             "sprite_import_schema" => {
@@ -106,7 +106,7 @@ impl Sprites {
             }
             "sprite_import_read" | "sprite_reimport" => {
                 let a: Read = arguments(args)?;
-                let d = self.doc(root, &a.source)?;
+                let d = self.doc(root, &a.source)?.document();
                 let mut result = d.inspect();
                 if name == "sprite_reimport" {
                     let limit = a.limit.unwrap_or(64);
@@ -132,18 +132,18 @@ impl Sprites {
                 }
                 let d = self.doc(root, &a.source)?;
                 let version = decimal(&a.expected_revision, "expected_revision")?;
-                if version != d.revision() {
-                    return Err(conflict(version, d.revision()));
+                if version != d.document().revision() {
+                    return Err(conflict(version, d.document().revision()));
                 }
                 let preview = d
-                    .edit(
+                    .edit_at(
                         version,
                         a.edit,
                         a.dry_run,
                         a.expected_source_digest.as_deref(),
                     )
                     .map_err(|e| issue(&a.source, e))?;
-                let mut result = d.inspect();
+                let mut result = d.document().inspect();
                 result["dry_run"] = json!(a.dry_run);
                 result["preview"] = preview.report(0, 64);
                 Ok(result)
@@ -152,16 +152,16 @@ impl Sprites {
                 let a: History = arguments(args)?;
                 let d = self.doc(root, &a.source)?;
                 let v = decimal(&a.expected_revision, "expected_revision")?;
-                if v != d.revision() {
-                    return Err(conflict(v, d.revision()));
+                if v != d.document().revision() {
+                    return Err(conflict(v, d.document().revision()));
                 }
                 match a.operation.as_str() {
-                    "persist" => d.save(v),
-                    "undo" | "redo" => d.undo_redo(v, a.operation == "redo"),
+                    "persist" => d.persist(v),
+                    "undo" | "redo" => d.undo_redo_at(v, a.operation == "redo"),
                     _ => Err("expected undo, redo or persist".into()),
                 }
                 .map_err(|e| issue(&a.source, e))?;
-                Ok(d.inspect())
+                Ok(d.document().inspect())
             }
             _ => Err(issue("tool", "unknown sprite import tool")),
         }

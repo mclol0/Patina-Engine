@@ -1,15 +1,6 @@
-//! Unsaved editor drafts, shared by Patina Studio and the MCP session.
-//!
-//! A [`MaterialDrafts`] holds every material file an editor has open: its document with
-//! applied revisions and, for Studio's text editor, the definition text not yet applied.
-//! Studio's state and an MCP session each own one and create, edit, save, discard and read
-//! drafts through the same methods. [`UnsavedDraft`] is the read: what each unsaved draft is
-//! and the content the editor shows for it. Drafts are in-memory state of the process that
-//! holds them; one process cannot read another's.
-#![forbid(unsafe_code)]
-
+//! Material drafts: see [`super`].
+use super::UnsavedDraft;
 use crate::material::project::{MaterialEdit, ProjectMaterial};
-use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -18,29 +9,6 @@ use std::{
 
 /// The definition a new or empty material draft starts from.
 pub const POST_TEMPLATE: &str = "{\n  \"id\": \"effect\",\n  \"shader\": \"effect.wgsl\",\n  \"stage\": \"post_fog\",\n  \"blend\": \"replace\",\n  \"vertex_hook\": false,\n  \"uniforms\": []\n}";
-
-/// One unsaved draft, as Studio's unsaved-changes prompt counts it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum UnsavedDraft {
-    /// A material file with edits not yet written.
-    Material {
-        /// Project-relative path of the material file.
-        path: String,
-        /// The definition text in the editor, applied or not.
-        text: String,
-        /// Whether `text` has edits not yet applied to the document.
-        unapplied: bool,
-        /// The document's revision: how many applied edits it has, saved or not. Sent as a
-        /// decimal string, like every revision over MCP.
-        #[serde(serialize_with = "decimal")]
-        revision: u64,
-    },
-}
-
-fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(value)
-}
 
 /// A material file open in an editor: its document and the editor's text for it.
 pub struct MaterialDraft {

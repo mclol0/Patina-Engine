@@ -7,7 +7,7 @@ use engine_scene::{
     command_bus::SceneTransaction,
     sprite_source::{SpriteSource, asset_path, native},
 };
-use engine_sprite::project::{Edit, Preview, SourceFile, SpriteDocument};
+use engine_sprite::project::{Preview, SourceFile, SpriteDocument, SpriteDraft, SpriteDrafts};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -16,13 +16,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Draft {
-    doc: SpriteDocument,
-    synchronized: Value,
-    previewed: Value,
-    definition: Value,
-    preview: Option<Preview>,
+/// What the panel shows for one sprite source: cached textures, playback and the pick and
+/// hitbox editors. The source's draft itself lives in [`StudioState::sprite_drafts`].
+struct View {
     textures: BTreeMap<usize, egui::TextureHandle>,
+    textures_epoch: u64,
+    playback_epoch: u64,
     clip: usize,
     play_ms: f64,
     playing: bool,
@@ -30,16 +29,12 @@ struct Draft {
     hitboxes: hitboxes::HitboxEditor,
     json: String,
 }
-impl Draft {
-    fn new(doc: SpriteDocument) -> Self {
-        let definition = doc.definition().unwrap_or(Value::Null);
+impl View {
+    fn new(d: &SpriteDraft) -> Self {
         Self {
-            doc,
-            synchronized: definition.clone(),
-            previewed: Value::Null,
-            definition,
-            preview: None,
             textures: Default::default(),
+            textures_epoch: d.textures_epoch(),
+            playback_epoch: d.playback_epoch(),
             clip: 0,
             play_ms: 0.,
             playing: true,
@@ -48,77 +43,28 @@ impl Draft {
             json: String::new(),
         }
     }
-    fn commit_hitbox_edit(&mut self, edit: Edit) -> Result<(), String> {
-        if self.definition == self.synchronized {
-            let expected = (self.previewed == self.definition)
-                .then(|| self.preview.as_ref().map(Preview::source_digest))
-                .flatten();
-            let result = self
-                .doc
-                .edit(self.doc.revision(), edit, false, expected.as_deref())?;
-            let definition = self.doc.definition().unwrap_or(Value::Null);
-            self.definition = definition.clone();
-            self.synchronized = definition.clone();
-            self.previewed = definition;
-            self.preview = Some(result);
+    /// Drop cached textures and restart playback when the draft's preview says so.
+    fn sync(&mut self, d: &SpriteDraft) {
+        if self.textures_epoch != d.textures_epoch() {
+            self.textures_epoch = d.textures_epoch();
             self.textures.clear();
-            Ok(())
-        } else if let Edit::SetHitboxes {
-            scope,
-            key,
-            rectangles,
-        } = edit
-        {
-            engine_sprite::project::set_hitboxes(&mut self.definition, scope, key, rectangles)?;
-            self.apply(true)
-        } else {
-            Ok(())
+        }
+        if self.playback_epoch != d.playback_epoch() {
+            self.playback_epoch = d.playback_epoch();
+            self.play_ms = 0.;
         }
     }
-    fn apply(&mut self, dry_run: bool) -> Result<(), String> {
-        let expected = (!dry_run && self.previewed == self.definition)
-            .then(|| self.preview.as_ref().map(Preview::source_digest))
-            .flatten();
-        let result = self.doc.edit(
-            self.doc.revision(),
-            Edit::Replace {
-                definition: self.definition.clone(),
-            },
-            dry_run,
-            expected.as_deref(),
-        )?;
-        self.previewed = self.definition.clone();
-        if !dry_run {
-            self.synchronized = self.definition.clone();
-        }
-        self.preview = Some(result);
-        self.textures.clear();
-        self.play_ms = 0.;
-        Ok(())
-    }
-    fn save(&mut self) -> Result<(), String> {
-        if self.definition != self.synchronized || self.doc.revision() == 0 {
-            self.apply(false)?;
-        }
-        self.doc.save(self.doc.revision())
-    }
-    fn reload(&mut self) -> Result<(), String> {
-        self.definition = self.doc.definition().unwrap_or(Value::Null);
-        self.synchronized = self.definition.clone();
-        self.previewed = self.definition.clone();
-        self.textures.clear();
-        self.play_ms = 0.;
-        self.preview = None;
-        if self.definition != Value::Null {
-            self.preview = Some(self.doc.preview()?);
-        }
-        Ok(())
-    }
-    fn texture(&mut self, ctx: &egui::Context, page: usize) -> Option<&egui::TextureHandle> {
-        let image = self.preview.as_ref()?.pages.get(page)?;
+    fn texture(
+        &mut self,
+        d: &SpriteDraft,
+        ctx: &egui::Context,
+        page: usize,
+    ) -> Option<&egui::TextureHandle> {
+        self.sync(d);
+        let image = d.preview()?.pages.get(page)?;
         Some(self.textures.entry(page).or_insert_with(|| {
             ctx.load_texture(
-                format!("sprite-import-{}-{page}", self.doc.source()),
+                format!("sprite-import-{}-{page}", d.document().source()),
                 egui::ColorImage::from_rgba_unmultiplied(
                     [image.width as usize, image.height as usize],
                     &image.rgba8,
@@ -127,10 +73,9 @@ impl Draft {
             )
         }))
     }
-    fn draw_frame(&mut self, ui: &mut egui::Ui, dt: f32) -> Option<String> {
-        let Some(preview) = &self.preview else {
-            return None;
-        };
+    fn draw_frame(&mut self, d: &mut SpriteDraft, ui: &mut egui::Ui, dt: f32) -> Option<String> {
+        self.sync(d);
+        let preview = d.preview()?;
         if preview.clips.is_empty() {
             return None;
         }
@@ -197,7 +142,7 @@ impl Draft {
             w,
             h
         ));
-        let tex = self.texture(ui.ctx(), page)?.clone();
+        let tex = self.texture(d, ui.ctx(), page)?.clone();
         let size = tex.size_vec2();
         let uv = egui::Rect::from_min_max(
             egui::pos2(x as f32 / size.x, y as f32 / size.y),
@@ -213,12 +158,12 @@ impl Draft {
             trim_offset,
             pivot,
         };
-        let canvas_edit = self.hitboxes.draw_canvas(ui, &self.definition, &view);
+        let canvas_edit = self.hitboxes.draw_canvas(ui, d.definition(), &view);
         let panel_edit =
             self.hitboxes
-                .draw_controls(ui, &self.definition, &frame_id, &clip_id, source_size);
+                .draw_controls(ui, d.definition(), &frame_id, &clip_id, source_size);
         if let Some(edit) = canvas_edit.or(panel_edit) {
-            return self.commit_hitbox_edit(edit).err();
+            return d.commit_hitbox_edit(edit).err();
         }
         None
     }
@@ -232,7 +177,7 @@ fn clip_label(c: &Value) -> String {
 }
 #[derive(Default)]
 pub(super) struct Panel {
-    docs: BTreeMap<(PathBuf, String), Draft>,
+    views: BTreeMap<(PathBuf, String), View>,
     selected: Option<(PathBuf, String)>,
     pub(super) position: [f32; 2],
     tile_frame: u32,
@@ -241,51 +186,50 @@ pub(super) struct Panel {
     status: String,
 }
 impl Panel {
-    /// Sprite sources with edits not yet saved: unapplied settings or applied revisions.
-    pub(super) fn unsaved(&self) -> Vec<String> {
-        self.docs
-            .iter()
-            .filter(|(_, d)| d.definition != d.synchronized || d.doc.dirty())
-            .map(|((_, source), _)| source.clone())
-            .collect()
-    }
-    /// Save every sprite with unsaved edits; stops at the first that fails.
-    pub(super) fn save_unsaved(&mut self) -> Result<(), String> {
-        for ((_, source), draft) in &mut self.docs {
-            if draft.definition != draft.synchronized || draft.doc.dirty() {
-                draft.save().map_err(|e| format!("{source}: {e}"))?;
-            }
-        }
-        Ok(())
-    }
-    /// Drop unsaved edits; the files on disk are unchanged and reopen as saved.
-    pub(super) fn discard_unsaved(&mut self) {
-        self.docs
-            .retain(|_, d| !(d.definition != d.synchronized || d.doc.dirty()));
+    /// Forget what the panel showed for sources whose drafts were dropped (Discard), so they
+    /// reopen as saved.
+    pub(super) fn forget_dropped(&mut self, drafts: &SpriteDrafts) {
+        self.views
+            .retain(|(root, source), _| drafts.contains(root, source));
         if self
             .selected
             .as_ref()
-            .is_some_and(|key| !self.docs.contains_key(key))
+            .is_some_and(|(root, source)| !drafts.contains(root, source))
         {
             self.selected = None;
         }
     }
-    fn select(&mut self, root: &Path, doc: SpriteDocument) -> Result<(), String> {
+    fn select(
+        &mut self,
+        drafts: &mut SpriteDrafts,
+        root: &Path,
+        doc: SpriteDocument,
+    ) -> Result<(), String> {
         let key = (root.to_owned(), doc.source().to_owned());
-        let d = self
-            .docs
+        let d = drafts.insert(root, doc);
+        let view = self
+            .views
             .entry(key.clone())
-            .or_insert_with(|| Draft::new(doc));
-        if d.preview.is_none() && d.definition != Value::Null {
-            d.apply(true)?;
-        }
+            .or_insert_with(|| View::new(d));
+        let result = if d.preview().is_none() && d.definition() != &Value::Null {
+            d.apply(true)
+        } else {
+            Ok(())
+        };
+        view.sync(d);
+        result?;
         self.tile_view = None;
         self.tile_frame = 0;
         self.target = key.1.clone();
         self.selected = Some(key);
         Ok(())
     }
-    pub(super) fn drop_files(&mut self, root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    pub(super) fn drop_files(
+        &mut self,
+        drafts: &mut SpriteDrafts,
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(), String> {
         if paths.is_empty() || paths.len() > 256 {
             return Err("drop 1..256 sprite sources".into());
         }
@@ -298,7 +242,7 @@ impl Panel {
         {
             let logical = inside.to_string_lossy().replace('\\', "/");
             if asset_path(&logical) {
-                return self.select(&root, SpriteDocument::open(&root, &logical)?);
+                return self.select(drafts, &root, SpriteDocument::open(&root, &logical)?);
             }
         }
         let mut files = Vec::new();
@@ -330,7 +274,7 @@ impl Panel {
             })
             .collect::<String>();
         let doc = SpriteDocument::stage(&root, &id, files)?;
-        self.select(&root, doc)
+        self.select(drafts, &root, doc)
     }
     pub(super) fn error(&mut self, error: String) {
         self.status = error;
@@ -351,32 +295,41 @@ impl Panel {
             ui.text_edit_singleline(&mut self.target);
             if ui.button("Open sprite").clicked() {
                 let result = SpriteDocument::open(&root, &self.target)
-                    .and_then(|doc| self.select(&root, doc));
+                    .and_then(|doc| self.select(&mut studio.sprite_drafts, &root, doc));
                 self.status = result.err().unwrap_or_default();
             }
         });
-        if let Some(key) = &self.selected
+        // The selected source's draft is taken out of Studio's state for the frame, so the
+        // panel can place and bind through `studio` while editing it, and put back after.
+        if let Some(key) = self.selected.clone()
             && key.0 == root
-            && let Some(d) = self.docs.get_mut(key)
+            && let Some(mut draft) = studio.sprite_drafts.take(&key.0, &key.1)
         {
-            ui.label(d.doc.source());
-            for warning in d.preview.iter().flat_map(Preview::webgl2_warnings) {
+            let d = &mut draft;
+            let v = self
+                .views
+                .entry(key.clone())
+                .or_insert_with(|| View::new(d));
+            ui.label(d.document().source());
+            for warning in d.preview().into_iter().flat_map(Preview::webgl2_warnings) {
                 ui.colored_label(egui::Color32::from_rgb(230, 170, 60), warning);
             }
-            if native(d.doc.source()) {
-                layout::native(ui, &mut d.definition, d.preview.as_ref());
+            let native_source = native(d.document().source());
+            let (definition, preview) = d.definition_and_preview();
+            if native_source {
+                layout::native(ui, definition, preview);
             } else {
-                layout::png(ui, &mut d.definition, d.preview.as_ref());
-                d.picks.draw(ui, &mut d.definition, d.preview.as_ref());
+                layout::png(ui, definition, preview);
+                v.picks.draw(ui, definition, preview);
             }
             ui.collapsing("Import JSON", |ui| {
                 if ui.button("Load current settings as JSON").clicked() {
-                    d.json = serde_json::to_string_pretty(&d.definition).unwrap_or_default();
+                    v.json = serde_json::to_string_pretty(d.definition()).unwrap_or_default();
                 }
-                ui.text_edit_multiline(&mut d.json);
+                ui.text_edit_multiline(&mut v.json);
                 if ui.button("Use these settings").clicked() {
-                    match serde_json::from_str(&d.json) {
-                        Ok(v) => d.definition = v,
+                    match serde_json::from_str(&v.json) {
+                        Ok(value) => *d.definition_mut() = value,
                         Err(e) => self.status = e.to_string(),
                     }
                 }
@@ -394,24 +347,19 @@ impl Panel {
                 if ui.button("Save sprite").clicked() {
                     self.status = d
                         .save()
-                        .map(|()| format!("Saved {}", d.doc.source()))
+                        .map(|()| format!("Saved {}", d.document().source()))
                         .unwrap_or_else(|e| e);
                 }
                 for (button, redo) in [("Undo import", false), ("Redo import", true)] {
                     if ui.button(button).clicked() {
-                        self.status = d
-                            .doc
-                            .undo_redo(d.doc.revision(), redo)
-                            .and_then(|()| d.reload())
-                            .err()
-                            .unwrap_or_default();
+                        self.status = d.undo_redo(redo).err().unwrap_or_default();
                     }
                 }
                 if ui.button("Reimport source").clicked() {
                     self.status = d.apply(true).err().unwrap_or_default();
                 }
             });
-            if let Some(err) = d.draw_frame(ui, dt) {
+            if let Some(err) = v.draw_frame(d, ui, dt) {
                 self.status = err;
             }
             ui.horizontal(|ui| {
@@ -419,7 +367,7 @@ impl Panel {
                 ui.add(egui::DragValue::new(&mut self.position[0]).prefix("X "));
                 ui.add(egui::DragValue::new(&mut self.position[1]).prefix("Y "));
             });
-            if let Some(clip) = d.preview.as_ref().and_then(|p| p.clips.get(d.clip))
+            if let Some(clip) = d.preview().and_then(|p| p.clips.get(v.clip)).cloned()
                 && ui
                     .add_enabled(
                         studio.pie.is_none(),
@@ -428,7 +376,7 @@ impl Panel {
                     .clicked()
             {
                 let sprite = SpriteSource {
-                    source: d.doc.source().into(),
+                    source: d.document().source().into(),
                     sheet: clip["sheet"].as_str().unwrap_or_default().into(),
                     clip: clip["id"].as_str().unwrap_or_default().into(),
                 };
@@ -441,17 +389,16 @@ impl Panel {
                     .map(|id| format!("Placed sprite {}", id.0))
                     .unwrap_or_else(|e| e);
             }
-            if d.preview
-                .as_ref()
+            if d.preview()
                 .and_then(|p| p.native.as_ref())
                 .and_then(|v| v["tilesets"].as_array())
                 .is_some_and(|v| !v.is_empty())
             {
-                let hidden = d.definition["include_hidden"].as_bool().unwrap_or(false);
+                let hidden = d.definition()["include_hidden"].as_bool().unwrap_or(false);
                 ui.collapsing("Tile Set import", |ui| {
                     ui.add(egui::DragValue::new(&mut self.tile_frame).prefix("Frame "));
                     if ui.button("Inspect tile layers").clicked() {
-                        match d.doc.tilemap(self.tile_frame, hidden, 0, 1) {
+                        match d.tilemap(self.tile_frame, hidden, 0, 1) {
                             Ok(v) => self.tile_view = Some(v),
                             Err(e) => {
                                 self.tile_view = None;
@@ -480,7 +427,7 @@ impl Panel {
                         .clicked()
                     {
                         let map = engine_scene::sprite_source::TileSource {
-                            source: d.doc.source().into(),
+                            source: d.document().source().into(),
                             frame: self.tile_frame,
                             include_hidden: hidden,
                         };
@@ -496,7 +443,7 @@ impl Panel {
                 });
             }
             if let Some(id) = studio.selected_entity
-                && let Some(clip) = d.preview.as_ref().and_then(|p| p.clips.get(d.clip))
+                && let Some(clip) = d.preview().and_then(|p| p.clips.get(v.clip)).cloned()
                 && ui
                     .add_enabled(
                         studio.pie.is_none(),
@@ -505,7 +452,7 @@ impl Panel {
                     .clicked()
             {
                 let s = SpriteSource {
-                    source: d.doc.source().into(),
+                    source: d.document().source().into(),
                     sheet: clip["sheet"].as_str().unwrap_or_default().into(),
                     clip: clip["id"].as_str().unwrap_or_default().into(),
                 };
@@ -513,6 +460,7 @@ impl Panel {
                     .err()
                     .unwrap_or_else(|| "Assigned sprite animation".into());
             }
+            studio.sprite_drafts.restore(&key.0, draft);
         }
         if !self.status.is_empty() {
             ui.label(&self.status);
@@ -566,6 +514,8 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_scene::drafts::UnsavedDraft;
+    use engine_sprite::project::Edit;
     use serde_json::json;
     const ASE: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.aseprite");
     const PNG: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.png");
@@ -575,25 +525,50 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let ase = project.path().join("hero.aseprite");
         std::fs::write(&ase, ASE).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        let mut ui = crate::ui::StudioUiInteraction::new();
         let mut panel = Panel::default();
-        panel.drop_files(project.path(), &[ase]).unwrap();
-        panel.save_unsaved().unwrap();
-        assert!(panel.unsaved().is_empty(), "a saved asset is clean");
-        let key = panel.selected.clone().unwrap();
-        panel.docs.get_mut(&key).unwrap().definition["padding"] = json!(2);
-        assert_eq!(panel.unsaved(), ["hero.aseprite"]);
-        panel.docs.get_mut(&key).unwrap().apply(false).unwrap();
+        panel
+            .drop_files(&mut studio.sprite_drafts, project.path(), &[ase])
+            .unwrap();
+        studio.save_unsaved_drafts().unwrap();
+        assert!(studio.unsaved_drafts().is_empty(), "a saved asset is clean");
+        let (root, source) = panel.selected.clone().unwrap();
+        fn draft<'a>(studio: &'a mut StudioState, key: &(PathBuf, String)) -> &'a mut SpriteDraft {
+            studio.sprite_drafts.get_mut(&key.0, &key.1).unwrap()
+        }
+        let key = (root, source);
+        draft(&mut studio, &key).definition_mut()["padding"] = json!(2);
+        // The draft is Studio state: its unapplied settings are read with no frame drawn.
+        let read = studio.unsaved_drafts();
+        assert!(matches!(
+            &read[..],
+            [UnsavedDraft::Sprite { source, settings, unapplied: true, .. }]
+                if source == "hero.aseprite" && settings["padding"] == 2
+        ));
+        assert!(!studio.request_close_window(), "closing asks first");
+        studio.modal = None;
+        draft(&mut studio, &key).apply(false).unwrap();
         assert_eq!(
-            panel.unsaved(),
+            studio.sprite_drafts.unsaved(),
             ["hero.aseprite"],
             "applied but unsaved revisions are unsaved work"
         );
-        panel.save_unsaved().unwrap();
-        assert!(panel.unsaved().is_empty());
+        assert!(matches!(
+            &studio.unsaved_drafts()[..],
+            [UnsavedDraft::Sprite {
+                unapplied: false,
+                ..
+            }]
+        ));
+        ui.save_unsaved_drafts(&mut studio).unwrap();
+        assert!(studio.unsaved_drafts().is_empty());
 
-        panel.docs.get_mut(&key).unwrap().definition["padding"] = json!(3);
-        panel.discard_unsaved();
-        assert!(panel.unsaved().is_empty());
+        draft(&mut studio, &key).definition_mut()["padding"] = json!(3);
+        ui.discard_unsaved_drafts(&mut studio);
+        panel.forget_dropped(&studio.sprite_drafts);
+        assert!(studio.unsaved_drafts().is_empty());
+        assert!(!studio.has_any_unsaved_changes());
         assert!(panel.selected.is_none());
     }
 
@@ -604,17 +579,20 @@ mod tests {
         let src = inbox.path().join("pilot.aseprite");
         std::fs::write(&src, ASE).unwrap();
         let mut panel = Panel::default();
-        panel.drop_files(project.path(), &[src]).unwrap();
-        let draft = panel
-            .docs
-            .get_mut(panel.selected.as_ref().unwrap())
+        let mut drafts = SpriteDrafts::default();
+        panel
+            .drop_files(&mut drafts, project.path(), &[src])
             .unwrap();
-        draft.definition["trim"] = json!(false);
-        draft.definition["padding"] = json!(0);
+        let draft = {
+            let (root, source) = panel.selected.clone().unwrap();
+            drafts.get_mut(&root, &source).unwrap()
+        };
+        draft.definition_mut()["trim"] = json!(false);
+        draft.definition_mut()["padding"] = json!(0);
         draft.apply(true).unwrap();
-        assert!(!project.path().join(draft.doc.source()).exists());
+        assert!(!project.path().join(draft.document().source()).exists());
         draft.save().unwrap();
-        let p = draft.doc.preview().unwrap();
+        let p = draft.document().preview().unwrap();
         let frame = &p.frames[0];
         let [x, y, w, h]: [u32; 4] = serde_json::from_value(frame["rect"].clone()).unwrap();
         let reference = engine_assets::ImageAsset::from_png_bytes(PNG).unwrap();
@@ -635,7 +613,7 @@ mod tests {
         let mut studio = StudioState::new_with_sample();
         let entity = *studio.doc.entities.keys().next().unwrap();
         let selection = SpriteSource {
-            source: draft.doc.source().into(),
+            source: draft.document().source().into(),
             sheet: "merged".into(),
             clip: p.clips[0]["id"].as_str().unwrap().into(),
         };
@@ -671,11 +649,12 @@ mod tests {
             json!(selection)
         );
         let ctx = egui::Context::default();
+        let mut view = View::new(draft);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            assert!(draft.draw_frame(ui, 0.016).is_none());
+            assert!(view.draw_frame(draft, ui, 0.016).is_none());
         });
         output.textures_delta.clear();
-        assert_eq!(draft.textures.len(), 1);
+        assert_eq!(view.textures.len(), 1);
     }
 
     #[test]
@@ -685,11 +664,14 @@ mod tests {
         let ase = project.path().join("hero.aseprite");
         std::fs::write(&ase, ASE).unwrap();
         let mut panel = Panel::default();
-        panel.drop_files(project.path(), &[ase]).unwrap();
-        let draft = panel
-            .docs
-            .get_mut(panel.selected.as_ref().unwrap())
+        let mut drafts = SpriteDrafts::default();
+        panel
+            .drop_files(&mut drafts, project.path(), &[ase])
             .unwrap();
+        let draft = {
+            let (root, source) = panel.selected.clone().unwrap();
+            drafts.get_mut(&root, &source).unwrap()
+        };
         // Clip fallback on untagged native Aseprite ("default").
         draft
             .commit_hitbox_edit(Edit::SetHitboxes {
@@ -702,8 +684,11 @@ mod tests {
                 }]),
             })
             .unwrap();
-        assert_eq!(draft.doc.revision(), 1);
-        assert_eq!(draft.definition["hitboxes"]["clips"]["default"][0]["id"], 0);
+        assert_eq!(draft.document().revision(), 1);
+        assert_eq!(
+            draft.definition()["hitboxes"]["clips"]["default"][0]["id"],
+            0
+        );
         // Frame override with sensor rectangle.
         draft
             .commit_hitbox_edit(Edit::SetHitboxes {
@@ -723,7 +708,7 @@ mod tests {
                 ]),
             })
             .unwrap();
-        assert_eq!(draft.doc.revision(), 2);
+        assert_eq!(draft.document().revision(), 2);
         // Reject unknown frame target cleanly without advancing revision.
         assert!(
             draft
@@ -738,26 +723,28 @@ mod tests {
                 })
                 .is_err()
         );
-        assert_eq!(draft.doc.revision(), 2);
+        assert_eq!(draft.document().revision(), 2);
         // Render interactive canvas and hitbox controls in headless egui.
         let ctx = egui::Context::default();
+        let mut view = View::new(draft);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            assert!(draft.draw_frame(ui, 0.016).is_none());
+            assert!(view.draw_frame(draft, ui, 0.016).is_none());
         });
         output.textures_delta.clear();
         // Undo reverts frame override while keeping clip fallback.
-        draft.doc.undo_redo(draft.doc.revision(), false).unwrap();
-        draft.reload().unwrap();
-        assert!(draft.definition["hitboxes"]["frames"].is_null());
-        assert_eq!(draft.definition["hitboxes"]["clips"]["default"][0]["id"], 0);
+        draft.undo_redo(false).unwrap();
+        assert!(draft.definition()["hitboxes"]["frames"].is_null());
+        assert_eq!(
+            draft.definition()["hitboxes"]["clips"]["default"][0]["id"],
+            0
+        );
         // Redo and persist, then reopen from disk through shared SpriteDocument.
-        draft.doc.undo_redo(draft.doc.revision(), true).unwrap();
-        draft.reload().unwrap();
+        draft.undo_redo(true).unwrap();
         draft.save().unwrap();
         let reopened = SpriteDocument::open(project.path(), "hero.aseprite").unwrap();
         assert_eq!(
             reopened.definition().unwrap()["hitboxes"],
-            draft.definition["hitboxes"]
+            draft.definition()["hitboxes"]
         );
     }
 
@@ -767,24 +754,26 @@ mod tests {
         let png = project.path().join("tiles.png");
         std::fs::write(&png, PNG).unwrap();
         let mut panel = Panel::default();
-        panel.drop_files(project.path(), &[png]).unwrap();
-        let draft = panel
-            .docs
-            .get_mut(panel.selected.as_ref().unwrap())
+        let mut drafts = SpriteDrafts::default();
+        panel
+            .drop_files(&mut drafts, project.path(), &[png])
             .unwrap();
-        draft.definition["layout"] =
+        let draft = {
+            let (root, source) = panel.selected.clone().unwrap();
+            drafts.get_mut(&root, &source).unwrap()
+        };
+        draft.definition_mut()["layout"] =
             json!({"kind":"sheet","source":"image_0","grid":{"kind":"count","columns":2,"rows":2}});
-        draft.definition["clips"] = json!([{"id":"turn","name":"Turn","frames":[{"frame":"image_0@1,1","duration_ms":30},{"frame":"image_0@0,0","duration_ms":90}]}]);
+        draft.definition_mut()["clips"] = json!([{"id":"turn","name":"Turn","frames":[{"frame":"image_0@1,1","duration_ms":30},{"frame":"image_0@0,0","duration_ms":90}]}]);
         draft.apply(true).unwrap();
-        let p = draft.preview.as_ref().unwrap();
+        let p = draft.preview().unwrap();
         assert_eq!(p.catalog.len(), 4);
         assert_eq!(p.frames[0]["id"], "image_0@1,1");
         assert_eq!(p.frames[1]["duration_ms"], 90);
         draft.save().unwrap();
-        let asset = project.path().join(draft.doc.source());
+        let asset = project.path().join(draft.document().source());
         assert!(asset.exists());
-        draft.doc.undo_redo(draft.doc.revision(), false).unwrap();
-        draft.reload().unwrap();
+        draft.undo_redo(false).unwrap();
         draft.save().unwrap();
         assert!(!asset.exists());
     }
@@ -857,12 +846,15 @@ mod tests {
         std::fs::write(&src, &psd).unwrap();
 
         let mut panel = Panel::default();
-        panel.drop_files(project.path(), &[src]).unwrap();
-        let draft = panel
-            .docs
-            .get_mut(panel.selected.as_ref().unwrap())
+        let mut drafts = SpriteDrafts::default();
+        panel
+            .drop_files(&mut drafts, project.path(), &[src])
             .unwrap();
-        let p = draft.preview.as_ref().unwrap();
+        let draft = {
+            let (root, source) = panel.selected.clone().unwrap();
+            drafts.get_mut(&root, &source).unwrap()
+        };
+        let p = draft.preview().unwrap();
         assert_eq!(p.layers.len(), 4);
         assert_eq!(p.layers[0]["key"], "Guide");
         assert_eq!(p.layers[0]["visible"], false);
@@ -871,10 +863,10 @@ mod tests {
         assert_eq!(p.layers[3]["key"], "Body");
 
         // Switch to psd_layers layout extracting visible pixel layers as frames.
-        draft.definition["layout"] =
+        draft.definition_mut()["layout"] =
             json!({"kind": "psd_layers", "source": "image_0", "include_hidden": false});
         draft.apply(false).unwrap();
-        let p2 = draft.preview.as_ref().unwrap();
+        let p2 = draft.preview().unwrap();
         assert_eq!(p2.catalog.len(), 2);
         assert_eq!(p2.catalog[0]["id"], "image_0@Body");
         assert_eq!(p2.catalog[1]["id"], "image_0@Armor/Helmet");
@@ -885,7 +877,7 @@ mod tests {
         studio.doc = engine_scene::SceneDocument::new_template("PsdStage", 16);
         studio.undo = engine_scene::UndoStack::new();
         let selection = SpriteSource {
-            source: draft.doc.source().into(),
+            source: draft.document().source().into(),
             sheet: "merged".into(),
             clip: "default".into(),
         };

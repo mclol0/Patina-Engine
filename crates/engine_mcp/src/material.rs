@@ -46,8 +46,8 @@ impl Materials {
         self.0.open(root, path).map_err(|e| issue(path, e))
     }
     /// Every material this session has edited and not saved, with its content.
-    pub fn unsaved(&self) -> Value {
-        json!(self.0.read_unsaved())
+    pub fn unsaved(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
+        self.0.read_unsaved()
     }
     pub fn call(&mut self, root: &Path, name: &str, args: Value, writable: bool) -> ToolResult {
         match name {
@@ -150,7 +150,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "unsaved_drafts",
-            description: "List this session's unsaved editor drafts (materials edited and not persisted) with their path, revision and definition text: the same draft read Patina Studio's unsaved-changes prompt uses for its own drafts. Drafts belong to the process holding them; another running Studio's are not visible here.",
+            description: "List this session's unsaved editor drafts (materials and sprite sources edited and not persisted) with their path, revision and current definition text or import settings: the same draft read Patina Studio's unsaved-changes prompt uses for its own drafts. Drafts belong to the process holding them; another running Studio's are not visible here.",
             access: Access::Read,
             input: json!({"type":"object","properties":{},"additionalProperties":false}),
         },

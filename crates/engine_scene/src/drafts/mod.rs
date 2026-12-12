@@ -1,0 +1,53 @@
+//! Unsaved editor drafts, shared by Patina Studio and the MCP session.
+//!
+//! A draft store holds every file of one kind an editor has open: its document with applied
+//! revisions and the editor's edits not yet applied. Studio's state and an MCP session each
+//! own the same stores ([`MaterialDrafts`] here, `engine_sprite::project::SpriteDrafts` for
+//! sprite sources) and create, edit, save, discard and read drafts through the same methods.
+//! [`UnsavedDraft`] is the read: what each unsaved draft is and the content the editor shows
+//! for it. Drafts are in-memory state of the process that holds them; one process cannot read
+//! another's.
+#![forbid(unsafe_code)]
+
+use serde::{Serialize, Serializer};
+use serde_json::Value;
+
+#[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+mod material;
+#[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+pub use material::{MaterialDraft, MaterialDrafts, POST_TEMPLATE};
+
+/// One unsaved draft, as Studio's unsaved-changes prompt counts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnsavedDraft {
+    /// A material file with edits not yet written.
+    Material {
+        /// Project-relative path of the material file.
+        path: String,
+        /// The definition text in the editor, applied or not.
+        text: String,
+        /// Whether `text` has edits not yet applied to the document.
+        unapplied: bool,
+        /// The document's revision: how many applied edits it has, saved or not. Sent as a
+        /// decimal string, like every revision over MCP.
+        #[serde(serialize_with = "decimal")]
+        revision: u64,
+    },
+    /// A sprite source whose import settings have edits not yet written.
+    Sprite {
+        /// Project-relative path of the sprite source.
+        source: String,
+        /// The import settings in the editor, applied or not.
+        settings: Value,
+        /// Whether `settings` has edits not yet applied to the document.
+        unapplied: bool,
+        /// The document's revision, as for materials.
+        #[serde(serialize_with = "decimal")]
+        revision: u64,
+    },
+}
+
+fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}

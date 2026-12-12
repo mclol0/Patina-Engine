@@ -1203,3 +1203,72 @@ fn an_atlas_past_the_webgl2_side_is_reported_to_agents_and_studio() {
     assert_eq!(small_preview["pages"][0]["webgl2_fallback_exceeded"], false);
     assert_eq!(small_preview["warnings"], json!([]));
 }
+
+#[test]
+fn unsaved_sprite_drafts_read_as_studio_reads_them_and_clear_on_persist() {
+    let root = project();
+    let mut client = Client::new(root.path(), true);
+    let stage = client.call(
+        "sprite_import_stage",
+        json!({"name":"sailor","paths":["idle.png","step.png"]}),
+        true,
+    );
+    let source = stage["source"].as_str().unwrap().to_owned();
+    // A staged source is unsaved work until it is persisted.
+    let drafts = client.call("unsaved_drafts", json!({}), true)["drafts"].clone();
+    assert_eq!(drafts.as_array().unwrap().len(), 1);
+    assert_eq!(drafts[0]["kind"], "sprite");
+    assert_eq!(drafts[0]["source"], source.as_str());
+    assert_eq!(drafts[0]["settings"], stage["definition"]);
+
+    let mut def = stage["definition"].clone();
+    def["clips"] = json!([{"id":"walk","name":"Walk east","frames":[{"frame":"image_1","duration_ms":250},{"frame":"image_0"}]}]);
+    let edit = |preview| json!({"source":source,"expected_revision":"0","dry_run":preview,"edit":{"op":"replace","definition":def}});
+    client.call("sprite_import_edit", edit(true), true);
+    assert_eq!(
+        client.call("unsaved_drafts", json!({}), true)["drafts"][0]["settings"],
+        stage["definition"],
+        "a dry run changes nothing"
+    );
+    client.call("sprite_import_edit", edit(false), true);
+    let drafts = client.call("unsaved_drafts", json!({}), true)["drafts"].clone();
+    assert_eq!(drafts[0]["revision"], "1");
+    assert_eq!(drafts[0]["unapplied"], false);
+    assert_eq!(drafts[0]["settings"]["clips"][0]["id"], "walk");
+
+    // Studio's state, given the same source and edit, reads the same draft.
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    let doc = SpriteDocument::stage_project_files(
+        root.path(),
+        "sailor",
+        &["idle.png".into(), "step.png".into()],
+    )
+    .unwrap();
+    studio
+        .sprite_drafts
+        .insert(root.path(), doc)
+        .edit_at(
+            0,
+            Edit::Replace {
+                definition: def.clone(),
+            },
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(drafts, json!(studio.unsaved_drafts()));
+    assert!(studio.has_any_unsaved_changes());
+
+    let history =
+        |rev: &str, op: &str| json!({"source":source,"expected_revision":rev,"operation":op});
+    client.call("sprite_import_history", history("1", "persist"), true);
+    assert_eq!(
+        client.call("unsaved_drafts", json!({}), true)["drafts"],
+        json!([])
+    );
+    client.call("sprite_import_history", history("1", "undo"), true);
+    assert_eq!(
+        client.call("unsaved_drafts", json!({}), true)["drafts"][0]["revision"],
+        "2"
+    );
+}

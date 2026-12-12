@@ -151,14 +151,9 @@ fn safe_png_name(name: &str) -> bool {
 }
 
 impl SpriteImportWizard {
-    pub(crate) fn unsaved(&self) -> Vec<String> {
-        self.source_panel.unsaved()
-    }
-    pub(crate) fn save_unsaved(&mut self) -> Result<(), String> {
-        self.source_panel.save_unsaved()
-    }
-    pub(crate) fn discard_unsaved(&mut self) {
-        self.source_panel.discard_unsaved();
+    /// After Discard: forget the source panel's views of dropped sprite drafts.
+    pub(crate) fn forget_dropped(&mut self, drafts: &engine_sprite::project::SpriteDrafts) {
+        self.source_panel.forget_dropped(drafts);
     }
 }
 
@@ -256,8 +251,10 @@ impl SpriteImportWizard {
                 self.drop_paths(&paths);
             } else {
                 self.open = true;
-                if let Some(root) = &studio.files.project_root
-                    && let Err(e) = self.source_panel.drop_files(root, &paths)
+                if let Some(root) = studio.files.project_root.clone()
+                    && let Err(e) =
+                        self.source_panel
+                            .drop_files(&mut studio.sprite_drafts, &root, &paths)
                 {
                     self.source_panel.error(e);
                 }

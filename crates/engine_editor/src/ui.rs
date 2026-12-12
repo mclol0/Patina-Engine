@@ -97,21 +97,20 @@ pub struct StudioUiInteraction {
 }
 
 impl StudioUiInteraction {
-    /// Unsaved edits still held by Studio's panels (sprite sources, the animator), which the
-    /// close and project-switch prompt must see as unsaved work. Material drafts live in
-    /// [`StudioState::material_drafts`].
+    /// Unsaved edits still held by Studio's panels (the animator), which the close and
+    /// project-switch prompt must see as unsaved work. Material and sprite drafts live in
+    /// [`StudioState`] ([`StudioState::unsaved_drafts`]).
     pub fn unsaved_drafts(&self) -> Vec<String> {
-        let mut out = self.sprite_import.unsaved();
-        for id in self.animator_panel.unsaved() {
-            out.push(format!("animator on entity #{}", id.0));
-        }
-        out
+        self.animator_panel
+            .unsaved()
+            .into_iter()
+            .map(|id| format!("animator on entity #{}", id.0))
+            .collect()
     }
 
     /// Save every panel's unsaved edits, as the prompt's Save does.
     pub fn save_unsaved_drafts(&mut self, studio: &mut StudioState) -> Result<(), String> {
         studio.save_unsaved_drafts()?;
-        self.sprite_import.save_unsaved()?;
         self.animator_panel.save_unsaved(studio)?;
         studio.ui_unsaved_drafts = self.unsaved_drafts();
         Ok(())
@@ -120,7 +119,7 @@ impl StudioUiInteraction {
     /// Drop every panel's unsaved edits, as the prompt's Discard does.
     pub fn discard_unsaved_drafts(&mut self, studio: &mut StudioState) {
         studio.discard_unsaved_drafts();
-        self.sprite_import.discard_unsaved();
+        self.sprite_import.forget_dropped(&studio.sprite_drafts);
         self.animator_panel.discard_unsaved();
         studio.ui_unsaved_drafts = self.unsaved_drafts();
     }

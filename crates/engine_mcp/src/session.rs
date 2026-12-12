@@ -464,7 +464,9 @@ impl Session {
             #[serde(deny_unknown_fields)]
             struct Empty {}
             let _: Empty = arguments(args)?;
-            return Ok(json!({"drafts": self.materials.unsaved()}));
+            let mut drafts = self.materials.unsaved();
+            drafts.extend(self.sprites.unsaved());
+            return Ok(json!({ "drafts": drafts }));
         }
         if name.starts_with("material_") {
             let writable = self.writable();

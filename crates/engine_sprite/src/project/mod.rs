@@ -4,6 +4,8 @@
 #[cfg(all(feature = "animator", feature = "sprite-import"))]
 pub mod animator;
 mod bundle;
+mod drafts;
+pub use drafts::{SpriteDraft, SpriteDrafts};
 pub mod export;
 mod files;
 pub use bundle::SourceFile;
