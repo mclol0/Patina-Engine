@@ -129,3 +129,58 @@ fn handler_param_annotation_must_match_trigger() {
     let ok = "object Guide\n  on interact(player: Entity)\n    say \"hi\" to player\n  end\nend\n";
     assert!(compile_pscript("behaviors/guide.pscript", ok, &registry).is_ok());
 }
+
+#[test]
+fn asset_literals_adopt_the_expected_asset_kind() {
+    use engine_script::{InteractionIntent, ScriptRuntime, ScriptValue};
+    use std::collections::BTreeMap;
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let src = r#"object Keeper
+  state key: Asset<Key> = asset("keys/a.key")
+  state matched: Bool = false
+
+  on interact(player)
+    set key = asset("keys/b.key")
+    if key == asset("keys/b.key")
+      set matched = true
+    end
+  end
+end
+"#;
+    let compiled = compile_pscript("behaviors/keeper.pscript", src, &registry);
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    let mut rt = ScriptRuntime::new();
+    rt.register_behavior(compiled.artifact.expect("artifact"));
+    rt.register_session("local", 1);
+    rt.spawn_instance(7, "behaviors/keeper.pscript", BTreeMap::new())
+        .expect("spawn");
+    let out = rt.step_tick(
+        1,
+        &[InteractionIntent {
+            session: "local".to_owned(),
+            sequence: 1,
+            target: 7,
+        }],
+        None,
+    );
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(
+        rt.instance_state(7, "key"),
+        Some(&ScriptValue::Asset {
+            kind: "Key".to_owned(),
+            path: "keys/b.key".to_owned()
+        })
+    );
+    assert_eq!(
+        rt.instance_state(7, "matched"),
+        Some(&ScriptValue::Bool(true))
+    );
+    // Two different concrete kinds still do not mix.
+    let mixed = "object Mixed\n  state key: Asset<Key> = asset(\"keys/a.key\")\n  state item: Asset<Item> = asset(\"items/a.item\")\n\n  on interact(player)\n    set key = item\n  end\nend\n";
+    let res = compile_pscript("behaviors/mixed.pscript", mixed, &registry);
+    assert!(
+        res.diagnostics.iter().any(|d| d.code == "PS0104"),
+        "{:?}",
+        res.diagnostics
+    );
+}

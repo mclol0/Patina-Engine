@@ -158,6 +158,27 @@ impl<'a> ProcGraph<'a> {
     }
 }
 
+/// An `asset("...")` literal has no kind of its own (`Asset<Any>`); where the context expects
+/// `Asset<Kind>` (a state, an argument, a return value, the other side of `==`), it takes that
+/// kind, in its type and in its constant, so runtime equality compares like with like. Anything
+/// else, including two different concrete kinds, is left for the caller's type check.
+fn adopt_asset_kind(mut ir: IrExpr, expected: &ScriptType) -> IrExpr {
+    let ScriptType::Asset(want) = expected else {
+        return ir;
+    };
+    if want == ASSET_ANY || ir.ty != ScriptType::Asset(ASSET_ANY.to_owned()) {
+        return ir;
+    }
+    if let IrExprKind::Const(ScriptValue::Asset { kind, .. }) = &mut ir.kind {
+        kind.clone_from(want);
+        ir.ty = expected.clone();
+    }
+    ir
+}
+
+/// The kind of an `asset("...")` literal before its context gives it one.
+const ASSET_ANY: &str = "Any";
+
 /// Supported Patina Script language major version (`v1`).
 pub const SUPPORTED_LANGUAGE_MAJOR: u32 = 1;
 
@@ -1320,6 +1341,7 @@ impl<'a> BodyChecker<'a> {
                         uses_shared,
                         diags,
                     ) {
+                        let ir_v = adopt_asset_kind(ir_v, &st_field.ty);
                         if ir_v.ty != st_field.ty {
                             diags.push(ScriptDiagnostic {
                                 code: "PS0104".to_owned(),
@@ -1588,6 +1610,7 @@ impl<'a> BodyChecker<'a> {
                             uses_shared,
                             diags,
                         ) {
+                            let ir_v = adopt_asset_kind(ir_v, exp);
                             if &ir_v.ty != exp {
                                 diags.push(ScriptDiagnostic {
                                     code: "PS0104".to_owned(),
@@ -1878,6 +1901,7 @@ impl<'a> BodyChecker<'a> {
                 uses_shared,
                 diags,
             ) {
+                let ir_v = adopt_asset_kind(ir_v, &spec.ty);
                 if ir_v.ty != spec.ty {
                     diags.push(ScriptDiagnostic {
                         code: "PS0104".to_owned(),
@@ -1971,10 +1995,10 @@ impl<'a> BodyChecker<'a> {
             }),
             ExprKind::AssetLiteral(path) => Some(IrExpr {
                 kind: IrExprKind::Const(ScriptValue::Asset {
-                    kind: "Any".to_owned(),
+                    kind: ASSET_ANY.to_owned(),
                     path: path.clone(),
                 }),
-                ty: ScriptType::Asset("Any".to_owned()),
+                ty: ScriptType::Asset(ASSET_ANY.to_owned()),
                 span: expr.span,
             }),
             ExprKind::Ident(name) => {
@@ -2083,6 +2107,14 @@ impl<'a> BodyChecker<'a> {
                     self.check_expr(scope_label, lhs, locals, must_be_pure, uses_shared, diags)?;
                 let r =
                     self.check_expr(scope_label, rhs, locals, must_be_pure, uses_shared, diags)?;
+                // `key == asset("keys/b.key")`: the literal takes the other side's asset kind.
+                let (l, r) = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let l = adopt_asset_kind(l, &r.ty);
+                    let r = adopt_asset_kind(r, &l.ty);
+                    (l, r)
+                } else {
+                    (l, r)
+                };
                 let out_ty = match op {
                     BinOp::Or | BinOp::And => {
                         if l.ty != ScriptType::Bool || r.ty != ScriptType::Bool {
