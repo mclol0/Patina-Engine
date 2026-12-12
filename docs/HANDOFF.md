@@ -9,7 +9,8 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 0 seams (hub #2574), item 41.** Phase 1 waits for Peter's answer to the section 11 check-in.
+- **Current: destruction Phase 1 (hub #2587), item 42.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
+- **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
 ### Done in this batch
@@ -477,6 +478,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - No timing measured against the gates yet.
       - Section 11 decisions stay open; the recommendation goes to Peter in a hub check-in before Phase 1.
 
+42. **Destruction Phase 1, slice 1: Make Destructible and its checks (hub #2587).** Nothing breaks in a game yet.
+    - **Decisions:** Section 11 was approved by Matthew and ruled on by Peter (#2587), and is recorded in `docs/destruction.md`. Multiplayer Safe now has a 64-body cap in 2D and 3D (`MULTIPLAYER_SAFE_BODIES`), sized to the 256 kbit/s collapse bandwidth gate. The 64-bond limit per piece stays.
+    - **Component:** `engine.destructible` (preset, material, cooked `*.structure.json`) is registered by `engine_scene`'s `destruction` feature. Studio and MCP enable that feature; the engine's default graph still excludes the crate (the gate passes). Generic reflected tools cover discovery, docs, editing, dry run, undo and save, with no destruction-specific write tool.
+    - **Checks:** `engine_scene::destruction::inspect` is shared by Studio's inspector **Destruction check** section and by MCP `destruction_validate` and `destruction_report` (read tier). Findings are structured `{severity, code, entity, path, expected, got, hint}`, with paths into the component or the cooked file. The report adds supports at rest, islands, weak points, cooked hash, analysis work and preset budgets. Studio has a **Make destructible** button.
+    - **Render seam contract:** `engine_destruction::PieceKey { structure: u64, piece: u32 }` names a piece outside its structure, for Antigravity's debris input to match.
+    - **Tests:**
+      - `tests/cases/destruction.rs` (MCP stdio): read-only discovery and reads, a denied write, refused invalid values, dry run, apply, undo, redo and save. It covers every finding class (overloaded on one corner pillar, missing file, not cooked) and checks that export refuses honestly. Studio makes the same edits, gets an identical scene document, and gets the same report.
+      - A Studio panel test: the inspector check equals the shared check and follows undo.
+      - A preset test for the Multiplayer Safe caps and the stable names.
+      - Mutation: with load validation removed, both the MCP and the Studio tests fail.
+      - Full `engine_mcp` (63 stdio) and `engine_editor` suites pass, along with clippy for `engine_scene` (default, `destruction`, `wasm32`), `engine_destruction` (all feature sets, `wasm32`), Studio and MCP, plus the workspace check and the destruction-off gate.
+    - **Not done:** cooking, fracture, damage, bodies, debris, rendering, networking and export of destructibles. The `network class` field waits for Phase 4.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
@@ -485,6 +499,10 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
+7. **Parked by Peter (hub #2587): per-issue export error codes (#2585).** Only the audit was done, and nothing is written.
+   - **At `a79ee63`:** every refusal from `prepare`, `preflight_export` and `export_scene` (`crates/engine_sprite/src/project/export.rs`) is a `String`. MCP's `export_failure` (`crates/engine_mcp/src/session.rs`) gives all of them the single code `export_error` and recovers the entity by parsing `"Scene entity N"` from the message. Studio's Export window keeps the plain string.
+   - **Real refusal classes found:** painted tileset layer, starter-tile limits, prefab resolution, spot light, unsupported component, invalid component settings, asset missing, bad path or symlink, too large or unreadable (`files::read`), asset changed during export, invalid material, non-UTF-8 script, script compile, sprite document or missing clip, nothing to draw, more than 4096 files, reserved path, scene over 8 MiB, export over 768 MiB, unreadable project, and (export only) exports destination, previous export modified, write failure, player unreadable or invalid.
+   - **Planned shape:** one shared `ExportIssue { code, path, entity, component, asset, expected, got, message, hint }` returned by both functions and shown by Studio and MCP alike, with a `files::read` refusal kind so missing, too large and bad path stay distinct.
 
 **Slice C gap closed** (`279543a`): the browser WebSocket client now sheds stale datagrams under congestion.
 

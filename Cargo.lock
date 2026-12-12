@@ -1543,6 +1543,7 @@ version = "0.1.0"
 dependencies = [
  "engine_ai",
  "engine_core",
+ "engine_destruction",
  "engine_ecs",
  "engine_material",
  "engine_nav",

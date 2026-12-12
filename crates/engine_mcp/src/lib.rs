@@ -7,6 +7,7 @@ mod accessibility;
 mod ai;
 mod animator;
 mod debugger;
+mod destruction;
 mod material;
 mod navigation;
 mod net;

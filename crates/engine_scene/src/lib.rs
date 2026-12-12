@@ -13,6 +13,8 @@ pub mod brain;
 mod collider;
 pub mod command_bus;
 pub mod commands;
+#[cfg(feature = "destruction")]
+pub mod destruction;
 pub mod document;
 pub mod drafts;
 #[cfg(feature = "dynamic-physics")]

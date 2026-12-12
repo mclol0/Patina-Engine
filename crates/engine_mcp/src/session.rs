@@ -683,6 +683,14 @@ impl Session {
                 crate::timeline::sample(&self.doc, &self.registry, &self.prefabs, args)
             }
             "nav_path" => crate::navigation::path(&self.doc, args),
+            "destruction_validate" | "destruction_report" => crate::destruction::call(
+                name,
+                &self.root,
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+                args,
+            ),
             "tile_get" => {
                 let a: Tile = arguments(args)?;
                 let layer = self.doc.layer(&a.layer).ok_or_else(|| {

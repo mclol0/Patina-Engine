@@ -1,0 +1,223 @@
+{
+ "id": 0,
+ "gravity": [
+  0.0,
+  -9.81,
+  0.0
+ ],
+ "materials": [
+  {
+   "name": "concrete",
+   "density_kg_m3": 2400.0,
+   "compressive_pa": 30000000.0,
+   "tensile_pa": 3000000.0,
+   "shear_pa": 4000000.0
+  }
+ ],
+ "pieces": [
+  {
+   "id": 0,
+   "role": "anchor",
+   "material": 0,
+   "mass_kg": 0.0,
+   "centre_of_mass": [
+    0.0,
+    -0.5,
+    0.0
+   ]
+  },
+  {
+   "id": 1,
+   "role": "structural",
+   "material": 0,
+   "mass_kg": 17280.0,
+   "centre_of_mass": [
+    0.0,
+    3.1,
+    0.0
+   ]
+  },
+  {
+   "id": 2,
+   "role": "structural",
+   "material": 0,
+   "mass_kg": 648.0,
+   "centre_of_mass": [
+    -2.85,
+    1.5,
+    -2.85
+   ]
+  },
+  {
+   "id": 3,
+   "role": "structural",
+   "material": 0,
+   "mass_kg": 648.0,
+   "centre_of_mass": [
+    2.85,
+    1.5,
+    -2.85
+   ]
+  },
+  {
+   "id": 4,
+   "role": "structural",
+   "material": 0,
+   "mass_kg": 648.0,
+   "centre_of_mass": [
+    -2.85,
+    1.5,
+    2.85
+   ]
+  },
+  {
+   "id": 5,
+   "role": "structural",
+   "material": 0,
+   "mass_kg": 648.0,
+   "centre_of_mass": [
+    2.85,
+    1.5,
+    2.85
+   ]
+  }
+ ],
+ "bonds": [
+  {
+   "id": 1,
+   "a": 2,
+   "b": 0,
+   "contact": [
+    -2.85,
+    0.0,
+    -2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  },
+  {
+   "id": 2,
+   "a": 1,
+   "b": 2,
+   "contact": [
+    -2.85,
+    3.0,
+    -2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  },
+  {
+   "id": 3,
+   "a": 3,
+   "b": 0,
+   "contact": [
+    2.85,
+    0.0,
+    -2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  },
+  {
+   "id": 4,
+   "a": 1,
+   "b": 3,
+   "contact": [
+    2.85,
+    3.0,
+    -2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  },
+  {
+   "id": 5,
+   "a": 4,
+   "b": 0,
+   "contact": [
+    -2.85,
+    0.0,
+    2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  },
+  {
+   "id": 6,
+   "a": 1,
+   "b": 4,
+   "contact": [
+    -2.85,
+    3.0,
+    2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  },
+  {
+   "id": 7,
+   "a": 5,
+   "b": 0,
+   "contact": [
+    2.85,
+    0.0,
+    2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  },
+  {
+   "id": 8,
+   "a": 1,
+   "b": 5,
+   "contact": [
+    2.85,
+    3.0,
+    2.85
+   ],
+   "normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "area_m2": 0.09,
+   "material": 0
+  }
+ ]
+}

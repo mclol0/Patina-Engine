@@ -1,6 +1,17 @@
-# Structural destruction (optional): Phase 0 seams
+# Structural destruction (optional)
 
-Status: **Phase 0 (seams) only. There is no playable destruction feature yet.** This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the command shapes Studio and MCP will share, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574). The decisions in its section 11 are still open, and nothing here settles them.
+Status: **Phase 0 (seams) is done. Phase 1 has started; nothing breaks in a game yet.** Creators and agents can mark an entity destructible and check it (below), but no pieces fracture, fall or render. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
+
+**Section 11, decided** (Matthew approved the recommendations; Peter's ruling, hub #2587):
+1. Rapier 3D behind a Patina-owned rigid-body boundary, for loose pieces only. The support graph stays ours. Rapier 3D is added only after a pinned version, native/WASI/browser determinism and the wasm size pass their gates.
+2. The first proof is the Guerrilla-style house and tower.
+3. Multiplayer Safe caps are the default for networked games; raising them shows a bandwidth-cost warning.
+4. WebGL2 gets reduced budgets and correct behaviour. WebGPU is primary.
+5. Structures come before terrain.
+6. 2D A runs alongside the 3D seams, with convex polygon colliders added to the rapier2d seam.
+7. Settled rubble stays until reset by default; cleanup timers are opt-in.
+
+The 64-bond limit per piece stays; wide foundations use several anchor pieces.
 
 ## Optional, off by default, zero cost when unused
 
@@ -61,7 +72,8 @@ A quiet tick costs about 2 ns. These are under the 1.0 ms normal-tick gate on th
   - 3D: Cover 128, Structural 512, Full Collapse 1,024.
   - 2D: Structural 256, Full Collapse 512.
   - Weak devices get half.
-  - Caps the plan leaves to an open decision are `None`, not guesses: Multiplayer Safe (decision 3), the 2D Cover cap, and Custom.
+  - Multiplayer Safe: 64 in 2D and 3D (`MULTIPLAYER_SAFE_BODIES`). One quantized moving chunk is about 24 bytes at 20 Hz, so 64 of them fit the 256 kbit/s collapse gate. It is measured against the gate when networking lands.
+  - The 2D Cover cap is not set, and Custom is the creator's (`None`).
 - **Analysis units per tick** (4,096, or 2,048 on weak devices) are provisional until they are measured against the time gates.
 - **Gates:** `preset::gates` holds the plan's target gates (idle check, analysis normal and cap, physics share, draws, Multiplayer Safe bandwidth). Reference scenes are measured against these on named hardware. None of them is a claim about current Patina.
 
@@ -79,16 +91,43 @@ A quiet tick costs about 2 ns. These are under the 1.0 ms normal-tick gate on th
 
 The Phase 0 corner-pillar house is in the tests.
 
-## Command shapes (Studio and MCP), planned
+## Make Destructible (Phase 1, built)
 
-None of these exist yet. They will be shared, undoable commands on the scene command bus. Studio panels and MCP tools call the same commands, and each command declares a tier, an inverse, dry-run support and an audit actor. Reflected data goes through the generic reflected tools; domain verbs exist only where an agent needs a verb.
+- **Component:** `engine.destructible` is reflected and registered by `engine_scene`'s `destruction` feature, which Studio and MCP enable and games do not. It has three fields:
+  - `preset`: cosmetic, cover, structural (the default), full collapse, multiplayer safe or custom;
+  - `material`: concrete (the default), brick, rock, wood, metal or glass, for cooked pieces that do not name their own;
+  - `structure`: the project-relative cooked `*.structure.json` (a `StructureDef`), empty until cooked.
+
+  The structure is named by its owning entity's ID, whatever ID the file was cooked with. Discovery, `schema_describe`, `docs_search`, `entity_get`, `transaction_apply` (`component.set`, with dry run), validation, undo, redo and save come from the generic reflected tools, with no destruction-specific write tool.
+- **Checks:** `engine_scene::destruction::inspect` runs for every destructible entity, or for one. It reads the cooked file inside the project (bounded at `MAX_STRUCTURE_BYTES`), runs the data checks and, for structural presets, the load checks, then analyses the structure at rest. Findings are `{ severity, code, entity, path, expected, got, hint }`. `path` names the component field (`scene/entities/<id>/components/engine.destructible/structure`) or a value in the cooked file (`house.structure.json#bonds[3].area_m2`). Codes:
+  - `destruction.not_cooked`, a warning;
+  - `destruction.structure_path`, `destruction.structure_missing`, `destruction.structure_too_large`, `destruction.structure_invalid`, `destruction.no_project` and `destruction.component_invalid`;
+  - every `StructureDef` issue code (`destruction.no_anchor`, `destruction.overloaded_at_rest`, and so on).
+- **MCP:** `destruction_validate` returns `{ ok, destructibles, errors, warnings, findings }`. `destruction_report` returns the same per structure, plus the analysis:
+  - pieces, anchors, bonds and mass;
+  - unsupported pieces and islands, and overloaded bonds;
+  - up to 8 weak points, worst first;
+  - the cooked hash, analysis work units and ticks at the desktop budget;
+  - the preset's 2D and 3D budgets on desktop and on weak devices.
+
+  Both are read tools, so read-only sessions can use them. They take `{ entity? }` and refuse an unknown or non-destructible entity with `unknown_entity` or `not_destructible`.
+- **Studio:** the inspector has a **Make destructible** button, which uses the same `set_entity_property` path as any reflected field. For a destructible entity it shows a **Destruction check** section built from the same `inspect`. The check reruns on every scene revision, including undo, and **Check again** re-reads the file.
+- **Tests:**
+  - `crates/engine_mcp/tests/cases/destruction.rs`: discovery, read-only reads and denied writes, refused invalid values, dry run, apply, undo, redo and save, plus each finding class. Studio makes the same edits, gets the same scene document, and gets the same report bytes.
+  - `crates/engine_editor/src/destruction_panel.rs`: the inspector check equals the shared check and follows undo.
+  - Fixtures are in `testdata/destruction/`: the 6 m floor on four corner pillars (valid), and on one corner pillar (`destruction.overloaded_at_rest`).
+- **Export:** an exported game does not run destruction yet. Export refuses a scene with `engine.destructible` with the same unsupported-component message as any component the player does not run.
+
+## Command shapes (Studio and MCP)
+
+Rows marked built exist; the others are planned. They are shared, undoable commands on the scene command bus. Studio panels and MCP tools call the same commands, and each command declares a tier, an inverse, dry-run support and an audit actor. Reflected data goes through the generic reflected tools; domain verbs exist only where an agent needs a verb.
 
 | Shape | Tier | Inverse and notes |
 |---|---|---|
-| `engine.destructible` component: preset, material, cooked-structure reference, network class | write, via generic reflected tools | Removing the component is the inverse. "Make Destructible" adds it. |
+| `engine.destructible` component: preset, material, cooked-structure reference (built); network class (planned) | write, via generic reflected tools | Removing the component is the inverse. "Make Destructible" adds it. |
 | `destruction_cook` (cook a structure from its pieces; seeded, deterministic) | write (asset) | Restores the previous cooked data. |
-| `destruction_validate` (the issues above, for a structure or a scene) | read | |
-| `destruction_report` (supports, load paths, weak points, cost, budget use) | read | |
+| `destruction_validate` (the issues above, for a structure or a scene), built | read | |
+| `destruction_report` (supports, load paths, weak points, cost, budget use), built | read | |
 | `destruction_preview` (collapse preview in a sandbox copy) | read | Never dirties the scene. |
 | `destruction_damage` (typed damage at a fixed tick) | execute | Journaled; server-validated in multiplayer. |
 | `destruction_reset` (structure back to cooked state) | destructive | Journaled; the inverse restores the diff. |
@@ -122,7 +161,7 @@ None of these exist yet. They will be shared, undoable commands on the scene com
 
 Antigravity's instanced debris proof is on the `lean-graphics-first-slice` branch at `4cc21a4`, not on main. It takes `DebrisChunkInput3d { stable_piece_id: u64, class, material_slot: u16, position_world: [f64; 3], rotation_quat: [f32; 4], scale, tint, bounding_radius_local }`, with three classes kept apart (`StructuralPiece`, `SettledRubble`, `CosmeticShard`) and cosmetic shards shed first. These match the plan's debris lifecycle, with one correction:
 
-- A piece is named by the pair `(StructureId u64, PieceId u32)`, and that pair cannot be packed into one `u64` without loss. The render input should carry both IDs, for example `structure: u64, piece: u32`.
+- A piece is named by the pair `(StructureId u64, PieceId u32)`, and that pair cannot be packed into one `u64` without loss. The contract is `engine_destruction::PieceKey { structure: StructureId, piece: PieceId }`, which serialises as `{"structure": u64, "piece": u32}`. The render input should carry it, or the same two fields, `structure: u64, piece: u32`, in place of `stable_piece_id: u64`.
 - Cosmetic shards have no stable piece ID. They are seeded from the journal event and are never saved or sent.
 
 ## Seams at HEAD, reviewed

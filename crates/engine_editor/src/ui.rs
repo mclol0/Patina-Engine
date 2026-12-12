@@ -11,6 +11,8 @@
 mod ai_preview;
 #[path = "animator_panel.rs"]
 mod animator_panel;
+#[path = "destruction_panel.rs"]
+mod destruction_panel;
 #[path = "export_panel.rs"]
 mod export_panel;
 #[path = "material_editor.rs"]
@@ -78,6 +80,7 @@ pub struct StudioUiInteraction {
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
     export_panel: export_panel::Panel,
+    destruction: destruction_panel::Panel,
     new_project: new_project::Panel,
     ai_preview: ai_preview::Panel,
     animator_panel: animator_panel::Panel,
@@ -2876,6 +2879,27 @@ fn draw_inspector_panel(
         let definition = (desc.default_json)()["definition"].clone();
         studio.last_error_banner = studio
             .set_entity_property(entity_id, "engine.brain", "definition", definition, None)
+            .err()
+            .map(|e| e.to_string());
+    }
+
+    if resolved.contains_key(engine_scene::destruction::COMPONENT) {
+        ui_state.destruction.draw(ui, studio, entity_id);
+    } else if studio.pie.is_none()
+        && let Some(desc) = studio.registry.get(engine_scene::destruction::COMPONENT)
+        && ui
+            .button("Make destructible")
+            .on_hover_text("Add engine.destructible: a preset, a material and a cooked structure.")
+            .clicked()
+    {
+        studio.last_error_banner = studio
+            .set_entity_property(
+                entity_id,
+                engine_scene::destruction::COMPONENT,
+                "preset",
+                (desc.default_json)()["preset"].clone(),
+                None,
+            )
             .err()
             .map(|e| e.to_string());
     }

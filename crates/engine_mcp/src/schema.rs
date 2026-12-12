@@ -308,6 +308,7 @@ pub fn tools() -> Vec<Tool> {
     tools.push(crate::net::tool());
     tools.extend(crate::ai::tools());
     tools.extend(crate::debugger::tools());
+    tools.extend(crate::destruction::tools());
     tools.extend(crate::material::tools());
     tools.extend(crate::sprite::tools());
     tools

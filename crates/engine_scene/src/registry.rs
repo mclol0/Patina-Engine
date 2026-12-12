@@ -337,6 +337,8 @@ impl ComponentRegistry {
             reg.register(crate::dynamics::body());
             reg.register(crate::dynamics::joint());
         }
+        #[cfg(feature = "destruction")]
+        reg.register(crate::destruction::descriptor());
         reg.register(builtin_transform_descriptor());
         reg.register(builtin_visibility_descriptor());
         reg.register(crate::sorting_mask::render_layer_descriptor());
