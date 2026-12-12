@@ -30,7 +30,7 @@ pub mod preset;
 mod vector;
 
 pub use graph::{Analysis, Analyzer, BondLoad, LoadMode, Structure, StructureSet};
-pub use ids::{BondId, PieceId, StructureId};
+pub use ids::{BondId, PieceId, PieceKey, StructureId};
 pub use journal::{DamageKind, JournalEvent, SaveDiff};
 pub use material::{Material, MaterialPreset};
 pub use model::{BondDef, Issue, PieceDef, Role, StructureDef};

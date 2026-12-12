@@ -20,6 +20,17 @@ pub struct PieceId(pub u32);
 #[serde(transparent)]
 pub struct BondId(pub u32);
 
+/// One piece anywhere: its structure and its ID within it. This is how every seam outside a
+/// structure names a piece: render input for structural pieces and settled rubble, the
+/// journal, saves and network records. It is the pair, never one packed integer, because
+/// a `u64` structure plus a `u32` piece do not fit in one `u64` without loss. Cosmetic
+/// shards have no piece key; they are seeded from the journal event and never saved or sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PieceKey {
+    pub structure: StructureId,
+    pub piece: PieceId,
+}
+
 impl fmt::Display for StructureId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "structure #{}", self.0)

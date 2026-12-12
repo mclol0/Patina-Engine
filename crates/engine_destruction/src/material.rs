@@ -47,6 +47,19 @@ impl MaterialPreset {
         Self::Glass,
     ];
 
+    /// The preset's stable name, as stored in scenes and shown by tools.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Concrete => "concrete",
+            Self::Brick => "brick",
+            Self::Rock => "rock",
+            Self::Wood => "wood",
+            Self::Metal => "metal",
+            Self::Glass => "glass",
+        }
+    }
+
     /// The preset's material values.
     #[must_use]
     pub fn material(self) -> Material {
