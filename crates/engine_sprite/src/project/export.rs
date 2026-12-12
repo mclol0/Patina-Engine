@@ -642,8 +642,7 @@ fn prepare(
                     verified.insert(material.to_owned(), sha256_hex(&bytes));
                     source_paths.insert(material.to_owned());
                     // The shader and textures load by asset path when the game binds the material.
-                    source_paths.insert(def.shader.clone());
-                    source_paths.extend(def.textures.iter().map(|t| t.path.clone()));
+                    source_paths.extend(material_files(&def).into_iter().map(|(_, file)| file));
                 }
                 continue;
             }
@@ -962,13 +961,30 @@ pub fn material_definition(bytes: &[u8]) -> Result<engine_scene::material::Mater
     Ok(def)
 }
 
-/// Why the material file `material` names, as export reads it from the project at `root`, is
-/// not a material export accepts; `None` when it is, or when export cannot read the file at
-/// all (missing, outside the project, or over the size cap), which is reported elsewhere.
-pub fn material_fault(root: &Path, material: &str) -> Option<String> {
-    let root = root.canonicalize().ok()?;
-    let bytes = read_material(&root, material).ok()?;
-    material_definition(&bytes).err()
+/// The material file `material` as export reads it from the project at `root` and judges it
+/// ([`material_definition`]): its definition, `Err(Some(reason))` when export refuses the
+/// definition, or `Err(None)` when export cannot read the file at all (missing, outside the
+/// project, or over the size cap), which is reported elsewhere.
+pub fn read_material_definition(
+    root: &Path,
+    material: &str,
+) -> Result<engine_scene::material::MaterialDef, Option<String>> {
+    let root = root.canonicalize().map_err(|_| None)?;
+    let bytes = read_material(&root, material).map_err(|_| None)?;
+    material_definition(&bytes).map_err(Some)
+}
+
+/// A material's shader file.
+pub const SHADER_FILE: &str = "shader";
+/// One of a material's texture files.
+pub const TEXTURE_FILE: &str = "texture";
+
+/// The files a material definition names that export carries, and each one's kind
+/// ([`SHADER_FILE`] or [`TEXTURE_FILE`]): its shader, then its textures in order.
+pub fn material_files(def: &engine_scene::material::MaterialDef) -> Vec<(&'static str, String)> {
+    std::iter::once((SHADER_FILE, def.shader.clone()))
+        .chain(def.textures.iter().map(|t| (TEXTURE_FILE, t.path.clone())))
+        .collect()
 }
 
 /// A behavior script's bytes as export reads them: inside the project, at most

@@ -1,7 +1,8 @@
 //! Project checks for a scene's assets, shared by Studio's Problems list and MCP's
 //! `scene_validate`: imported sprites and tilemaps, LDtk entities' sprite references, and the
 //! materials, sounds and images components name that export reads ([`ASSET_MISSING`]), and
-//! material files that export refuses ([`MATERIAL_INVALID`]).
+//! material files that export refuses ([`MATERIAL_INVALID`]) or whose shader or texture is
+//! missing ([`MATERIAL_FILE_MISSING`]).
 //!
 //! An entity's `engine.sprite_source` / `engine.tile_source` names an Aseprite file or
 //! `.sprite.json` that is imported when drawn. A broken import (missing file, bad settings, a
@@ -10,8 +11,8 @@
 //! until one of the files it read changes, so validating again is cheap.
 use crate::project::export;
 use engine_scene::preview::{
-    ASSET_MISSING, MATERIAL_INVALID, ProblemDiagnostic, ProblemSeverity, SceneValidator,
-    ScriptCheck, ValidationProblem, validate_scene,
+    ASSET_MISSING, MATERIAL_FILE_MISSING, MATERIAL_INVALID, ProblemDiagnostic, ProblemSeverity,
+    SceneValidator, ScriptCheck, ValidationProblem, validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -285,6 +286,7 @@ pub fn asset_problems(
                 diagnostic: None,
                 asset_kind: None,
                 parameter: None,
+                material: None,
                 severity: ProblemSeverity::Warning,
                 message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
                 entity: Some(id),
@@ -312,6 +314,7 @@ pub fn asset_problems(
                     diagnostic: None,
                     asset_kind: None,
                     parameter: None,
+                    material: None,
                     severity: ProblemSeverity::Warning,
                     message: format!(
                         "{ident} (#{}) references missing {what} `{stem}.png` under `{}`.",
@@ -332,7 +335,11 @@ pub fn asset_problems(
 /// validation and export agree on what is missing. A component whose settings do not read, and
 /// a path outside the project, are left to the component's own validation, which reports them.
 /// A material file export would find but refuses, because it does not parse or validate
-/// ([`export::material_fault`], export's own judgement), is one [`MATERIAL_INVALID`] problem.
+/// ([`export::read_material_definition`], export's own judgement), is one
+/// [`MATERIAL_INVALID`] problem. A shader or texture a material export accepts names
+/// ([`export::material_files`]) that export would not find is one [`MATERIAL_FILE_MISSING`]
+/// problem, unless one of the entity's components names the same file and it is reported as
+/// such.
 fn missing_files(
     root: &Path,
     id: engine_scene::SceneEntityId,
@@ -340,6 +347,8 @@ fn missing_files(
     out: &mut Vec<ValidationProblem>,
 ) {
     let mut seen = BTreeSet::new();
+    // Files the entity's materials name, judged after the files its components name.
+    let mut named_by_materials = Vec::new();
     for (name, value) in resolved {
         let Ok(named) = export::component_files(name, value) else {
             continue;
@@ -351,22 +360,29 @@ fn missing_files(
                 continue;
             }
             if export::asset_is_file(root, &path) {
-                if kind == export::MATERIAL_ASSET
-                    && let Some(reason) = export::material_fault(root, &path)
-                {
-                    out.push(ValidationProblem {
-                        severity: ProblemSeverity::Error,
-                        message: format!(
-                            "Entity #{}'s material `{path}` is not a material export accepts ({reason}), so export refuses this map. Fix the file, or choose another material in the Inspector.",
-                            id.0
+                if kind == export::MATERIAL_ASSET {
+                    match export::read_material_definition(root, &path) {
+                        Ok(def) => named_by_materials.extend(
+                            export::material_files(&def)
+                                .into_iter()
+                                .map(|(kind, file)| (path.clone(), kind, file)),
                         ),
-                        entity: Some(id),
-                        asset_ref: Some(path),
-                        code: Some(MATERIAL_INVALID),
-                        diagnostic: None,
-                        asset_kind: Some(kind),
-                        parameter: None,
-                    });
+                        Err(Some(reason)) => out.push(ValidationProblem {
+                            severity: ProblemSeverity::Error,
+                            message: format!(
+                                "Entity #{}'s material `{path}` is not a material export accepts ({reason}), so export refuses this map. Fix the file, or choose another material in the Inspector.",
+                                id.0
+                            ),
+                            entity: Some(id),
+                            asset_ref: Some(path),
+                            code: Some(MATERIAL_INVALID),
+                            diagnostic: None,
+                            asset_kind: Some(kind),
+                            parameter: None,
+                            material: None,
+                        }),
+                        Err(None) => {}
+                    }
                 }
                 continue;
             }
@@ -387,8 +403,28 @@ fn missing_files(
                 diagnostic: None,
                 asset_kind: Some(kind),
                 parameter: None,
+                material: None,
             });
         }
+    }
+    for (material, kind, file) in named_by_materials {
+        if !seen.insert(file.clone()) || export::asset_is_file(root, &file) {
+            continue;
+        }
+        out.push(ValidationProblem {
+            severity: ProblemSeverity::Error,
+            message: format!(
+                "Entity #{}'s material `{material}` names a {kind} `{file}` that is missing, so export refuses this map. Restore the file, or fix the material.",
+                id.0
+            ),
+            entity: Some(id),
+            asset_ref: Some(file),
+            code: Some(MATERIAL_FILE_MISSING),
+            diagnostic: None,
+            asset_kind: Some(kind),
+            parameter: None,
+            material: Some(material),
+        });
     }
 }
 

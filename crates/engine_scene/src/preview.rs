@@ -109,10 +109,13 @@ pub struct ValidationProblem {
     /// For [`SCRIPT_UNCOMPILABLE`], the compiler's diagnostic.
     pub diagnostic: Option<ProblemDiagnostic>,
     /// For [`ASSET_MISSING`], the kind of file the entity names: `material`, `audio` or
-    /// `image`; `material` for [`MATERIAL_INVALID`].
+    /// `image`; `material` for [`MATERIAL_INVALID`]; `shader` or `texture` for
+    /// [`MATERIAL_FILE_MISSING`].
     pub asset_kind: Option<&'static str>,
     /// For [`SCRIPT_PARAM_UNKNOWN`] and [`SCRIPT_PARAM_INVALID`], the parameter override.
     pub parameter: Option<ProblemParameter>,
+    /// For [`MATERIAL_FILE_MISSING`], the material file that names the missing file.
+    pub material: Option<String>,
 }
 
 /// A behavior's parameter override that Play and export refuse, carried by a validation problem.
@@ -170,6 +173,12 @@ pub const ASSET_MISSING: &str = "scene.asset_missing";
 /// a material definition, or parses but does not validate, so export refuses the scene.
 /// `asset_ref` is the material's path and `asset_kind` is `material`.
 pub const MATERIAL_INVALID: &str = "scene.material_invalid";
+
+/// Problem code: a material file an entity's `engine.material2d` names, which export accepts,
+/// names a shader or texture the project does not have, so export refuses the scene.
+/// `asset_ref` is the missing file, `asset_kind` `shader` or `texture`, and `material` the
+/// material file that names it.
+pub const MATERIAL_FILE_MISSING: &str = "scene.material_file_missing";
 
 /// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
 /// declare, so Play and export refuse the scene. `asset_ref` is the script, `parameter` the
@@ -281,6 +290,7 @@ pub fn script_problems(
             diagnostic,
             asset_kind: None,
             parameter: None,
+            material: None,
         });
     }
 }
@@ -319,6 +329,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     diagnostic: None,
                     asset_kind: None,
                     parameter: None,
+                    material: None,
                     severity: ProblemSeverity::Error,
                     message: format!("Entity {} references missing prefab `{pid}`", id.0),
                     entity: Some(id),
@@ -343,6 +354,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                         diagnostic: None,
                                         asset_kind: None,
                                         parameter: None,
+                                        material: None,
                                         severity: ProblemSeverity::Error,
                                         message: err.to_string(),
                                         entity: Some(id),
@@ -358,6 +370,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                 diagnostic: None,
                                 asset_kind: None,
                                 parameter: None,
+                                material: None,
                                 severity: ProblemSeverity::Error,
                                 message: format!(
                                     "Entity {} uses unregistered component `{comp_id}`",
@@ -374,6 +387,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     diagnostic: None,
                     asset_kind: None,
                     parameter: None,
+                    material: None,
                     severity: ProblemSeverity::Error,
                     message: err.to_string(),
                     entity: Some(id),
