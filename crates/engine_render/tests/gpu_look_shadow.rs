@@ -1,5 +1,5 @@
 //! GPU readback suite for `World2d` cast shadows and contact ellipses (`T-135` M2).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
 use engine_core::{Color, RenderLayer, Resources, ScalingMode, ViewportConfig};

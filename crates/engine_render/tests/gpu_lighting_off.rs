@@ -4,7 +4,7 @@
 //! The suite drives the real extract systems (`extract_look`, `extract_lighting`,
 //! `extract_sprites`) from an ECS `World`, so archetype moves caused by the new components are
 //! covered too.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{

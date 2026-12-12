@@ -6,7 +6,7 @@
 //!
 //! Frames come from headless `App`s (no platform or render plugin; the extract systems are
 //! registered by hand) and are read back from an `Rgba8UnormSrgb` output with the look stack on.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use engine_assets::{AssetServer, ImageAsset};
 use engine_camera::{BoundsTransition, CameraCommand, CameraRigConfig};

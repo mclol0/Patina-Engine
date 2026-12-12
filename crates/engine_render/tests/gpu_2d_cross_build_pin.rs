@@ -7,7 +7,7 @@
 //!    `frac = (0.5, 0.75)` across `SceneTarget` `130×74`, exercising **both** `shift = (1, 2)`
 //!    (`256×144` `2×` integer texel upscale) and `sub_texel_frac = (0.5, 0.75)` (`192×108` `1.5×`
 //!    sharp-bilinear composite) across the `#[cfg]`-split `renderer.rs` 2D path.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 mod common;
 

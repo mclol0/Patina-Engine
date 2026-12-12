@@ -1,6 +1,6 @@
 //! Production GPU path: sprite-atlas UVs, bounded instanced bursts, analytic motion, the
 //! three lifetime keys and both blend modes. Internal scene pixels at a 1:1 logical viewport.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 mod common;
 
 use engine_assets::{AssetServer, ImageAsset};

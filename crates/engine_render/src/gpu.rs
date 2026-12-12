@@ -91,7 +91,7 @@ impl GpuContext {
     }
 
     /// Blocking [`new_headless`](Self::new_headless) for native tools and GPU tests.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn new_headless_blocking(settings: &RenderSettings) -> Result<Self, RenderInitError> {
         pollster::block_on(Self::new_headless(settings))
     }
@@ -141,14 +141,14 @@ impl GpuContext {
 /// WebGPU-only and adapter selection would fail instead of falling back. The detection asks for
 /// a real WebGPU adapter first and drops `BROWSER_WEBGPU` (leaving WebGL2) when there is none.
 async fn create_instance(window: Option<&Arc<WinitWindow>>) -> wgpu::Instance {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let desc = {
         let _ = window;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL;
         desc
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let desc = {
         // Default backends (`WGPU_BACKEND` may override). The display handle lets GL/Wayland
         // present; Vulkan, Metal and DX12 ignore it.

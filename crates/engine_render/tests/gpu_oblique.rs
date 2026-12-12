@@ -1,6 +1,6 @@
 //! Oblique World2d depth crosses the same sprite within a scanline. Exercises mesh-mask
 //! holes, partially transparent foregrounds, mesh/mesh depth and proxy reconstruction.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 mod common;
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::{Color, RenderLayer, Resources, Transform, ViewportConfig, World};

@@ -34,7 +34,7 @@
 //!    Cascade-1-exclusive (`c > 0`) `FrontFace::Cw` + `AlphaMode3d::Mask` on-demand variant
 //!    compilation pin (`shadow_pipeline_variants_compiled`), and `shadow_bind_group_uses_fallback_3d`
 //!    rebind pin.
-#![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
+#![cfg(all(not(target_family = "wasm"), feature = "mesh3d"))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

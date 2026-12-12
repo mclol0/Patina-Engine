@@ -120,7 +120,7 @@ mod post_registry;
 mod transitions;
 pub use post_registry::{GroundFocus, PostContact, PostEffects, RegisteredPostPass};
 pub use transitions::{ScreenTransition, TransitionDirection, TransitionKind};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod readback;
 mod renderer;
 pub mod rig2d;
@@ -198,7 +198,7 @@ pub use post::{
     post_texel_to_world, post_visible_rect, post_world_to_texel, vignette_alpha,
     vignette_width_for_zoom,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub use readback::{read_texture_r8, read_texture_rgba8};
 pub use renderer::{
     ExternalTarget, RenderFrameStats, RenderTarget, Renderer, SceneCacheStats,

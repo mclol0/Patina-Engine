@@ -15,7 +15,7 @@
 //!    `Band_s(wrap(N·L))` + `E_ref(+Y)` ratio) GPU lighting property pins (thresholds, no image
 //!    hash).
 //! 6. Dawn-to-dusk (`WorldClock`-driven showcase sun arc) 6-hour contact-sheet PNG proof.
-#![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
+#![cfg(all(not(target_family = "wasm"), feature = "mesh3d"))]
 
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::world_space::PixelsPerMeter;

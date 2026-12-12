@@ -250,7 +250,7 @@ impl SceneDocument {
     }
 
     /// Imports an LDtk level from disk (`desktop`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn import_ldtk_from_path(
         path: &std::path::Path,
         level_identifier: Option<&str>,

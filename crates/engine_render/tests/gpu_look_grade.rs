@@ -1,5 +1,5 @@
 //! GPU readback suite for `LightingAndGrade` 3D-LUT colour grading (`T-135` M3).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{Color, RenderLayer, Resources, ScalingMode, ViewportConfig};

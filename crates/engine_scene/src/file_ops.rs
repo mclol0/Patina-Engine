@@ -140,7 +140,7 @@ pub fn check_create_script<H: ProjectFileHost + ?Sized>(
             format!("A project file already exists at `{norm}`."),
         ));
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     if let Some(root) = host.files().project_root.clone() {
         let full = crate::project_path::confined_join(&root, norm)
             .map_err(|reason| path_error(host, reason))?;
@@ -163,9 +163,9 @@ pub fn create_script<H: ProjectFileHost + ?Sized>(
 ) -> Result<String, SceneSdkError> {
     let norm = new_script_path(rel_path)?;
     check_create_script(host, &norm)?;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let wrote_disk = false;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let wrote_disk = if let Some(root) = host.files().project_root.clone() {
         let full = crate::project_path::confined_join(&root, &norm)
             .map_err(|reason| path_error(host, reason))?;
@@ -252,9 +252,9 @@ fn relocate_entry<H: ProjectFileHost + ?Sized>(
     old_entry: &ProjectFileEntry,
     restrict: Option<&[u64]>,
 ) -> Result<(bool, Vec<u64>), SceneSdkError> {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let moved_disk = false;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let moved_disk = if let Some(root) = host.files().project_root.clone() {
         crate::file_relocation::relocate(&root, old_norm, new_norm, old_entry.kind)
             .inspect_err(|error| host.refused(error.to_string()))?
@@ -303,7 +303,7 @@ pub fn check_trash<H: ProjectFileHost + ?Sized>(
             "Cannot delete the currently active map scene.".to_owned(),
         ));
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     if let Some(root) = host.files().project_root.clone() {
         crate::project_path::confined_join(&root, norm)
             .map_err(|reason| path_error(host, reason))?;
@@ -316,9 +316,9 @@ pub fn check_trash<H: ProjectFileHost + ?Sized>(
 pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(), SceneSdkError> {
     let norm = rel.trim().replace('\\', "/");
     let entry = check_trash(host, &norm)?;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let trashed: Vec<(String, std::path::PathBuf)> = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let trashed = if let Some(root) = host.files().project_root.clone() {
         crate::file_relocation::move_to_trash(&root, &norm, entry.kind)
             .inspect_err(|error| host.refused(error.to_string()))?
@@ -378,7 +378,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
             let edited = host
                 .script_source(&rel_path)
                 .is_some_and(|open| open != source);
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             let removed = if edited {
                 Err(SceneSdkError::Io(format!(
                     "Not undoing the creation of `{rel_path}`: it has been edited. Move it to Trash instead."
@@ -399,7 +399,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
             } else {
                 Ok(())
             };
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             let removed: Result<(), SceneSdkError> = if edited {
                 Err(SceneSdkError::Io(format!(
                     "Not undoing the creation of `{rel_path}`: it has been edited."
@@ -467,7 +467,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
                 .entries
                 .get(&rel)
                 .is_some_and(|e| !e.is_missing);
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             let restored = if occupied {
                 Err(SceneSdkError::Io(format!(
                     "Cannot restore `{rel}` from Trash: the project has a file there again. Rename or move it, then Undo again."
@@ -477,7 +477,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
             } else {
                 Ok(())
             };
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             let restored: Result<(), SceneSdkError> = if occupied {
                 Err(SceneSdkError::Io(format!(
                     "Cannot restore `{rel}`: the project has a file there again."

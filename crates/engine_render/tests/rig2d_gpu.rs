@@ -1,7 +1,7 @@
 //! Production GPU readback test for 2D skeletal rigging (`Rig2dPlugin` + `ObliqueMesh2d`):
 //! verifies bone FK, analytic 2-bone IK arm reach, 4-bone linear-blend skinned cloak deformation,
 //! and live sprite swapping (`lantern` -> `banner`) on Mesa Vulkan and Mesa GL.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 mod common;
 
 use engine_assets::AssetServer;

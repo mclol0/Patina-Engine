@@ -6,7 +6,7 @@
 //! Frames come from hand-built `RenderWorld`s, where `ExtractedViewZoom` is the zoom input, and
 //! are read back from external targets. Ignored unless `ENGINE_GPU_TESTS=1` (see `build.rs`);
 //! the GPU CI job runs them on lavapipe (Vulkan) and llvmpipe (GL).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use std::collections::BTreeMap;
 use std::time::Instant;

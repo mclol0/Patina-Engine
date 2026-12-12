@@ -18,7 +18,7 @@ pub mod document;
 mod dynamics;
 #[cfg(feature = "project-files")]
 pub mod file_ops;
-#[cfg(all(feature = "project-files", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "project-files", not(target_family = "wasm")))]
 pub mod file_relocation;
 pub mod ldtk;
 pub mod lights2d;

@@ -37,7 +37,7 @@
 //!    strip (`M6_PROOF_PNG`), 2D (`PostLights` + `PostBloom` + `PostFog`) -> 3D (`M6`) -> 2D
 //!    post-stack bit-identical recovery, and 5-digest two-frame `canonical_d1` / `frac_d2` 2D
 //!    round-trip byte-identity.
-#![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
+#![cfg(all(not(target_family = "wasm"), feature = "mesh3d"))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

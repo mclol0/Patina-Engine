@@ -3,9 +3,9 @@
 //! (`EDITOR_DESIGN.md` `S2`–`S4`).
 
 use std::collections::{BTreeMap, HashMap};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::io::{self, Write};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
 use engine_core::{Entity, World};
@@ -75,7 +75,7 @@ impl PrefabDocument {
     }
 
     /// Atomically writes an authored prefab to disk.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
         let text = serde_json::to_string_pretty(self)?;
         write_replacement(path, |file| file.write_all(text.as_bytes()))
@@ -586,7 +586,7 @@ impl SceneDocument {
     }
 
     /// Writes `*.scene.json` to disk and clears any stale `.autosave` recovery sibling (desktop).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
         self.write_snapshot_to(path)?;
         let autosave = autosave_path_for(path);
@@ -597,7 +597,7 @@ impl SceneDocument {
     }
 
     /// Writes this scene atomically, preserving a separate recovery revision at its sidecar path.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn write_snapshot_to(&self, path: &Path) -> Result<(), SceneSdkError> {
         let text = self.to_json_pretty()?;
         write_replacement(path, |file| file.write_all(text.as_bytes()))
@@ -605,7 +605,7 @@ impl SceneDocument {
     }
 
     /// Writes a crash-recovery sidecar `<scene>.autosave.json` without touching the saved file (desktop).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn write_autosave(&self, target_scene_path: &Path) -> Result<PathBuf, SceneSdkError> {
         let autosave = autosave_path_for(target_scene_path);
         self.write_snapshot_to(&autosave)?;
@@ -613,7 +613,7 @@ impl SceneDocument {
     }
 
     /// Loads a `SceneDocument` from disk (desktop).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_from_path(path: &Path) -> Result<Self, SceneSdkError> {
         let text = std::fs::read_to_string(path).map_err(|e| SceneSdkError::Io(e.to_string()))?;
         Self::from_json(&text)
@@ -667,7 +667,7 @@ impl SceneDocument {
 }
 
 /// Flush a complete sibling file before replacing a saved scene or its recovery copy.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub fn write_replacement(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
@@ -739,14 +739,14 @@ pub struct InstantiatedScene {
 }
 
 /// Computes the `<scene>.autosave.json` recovery file path for `path`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub fn autosave_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".autosave.json");
     PathBuf::from(os)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod disk_tests {
     use super::*;
 

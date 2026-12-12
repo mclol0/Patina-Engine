@@ -11,7 +11,7 @@
 //! 5. GPU minified trilinear mipmap sampling pins (`Rgba8UnormSrgb` base-colour vs linear
 //!    `Rgba8Unorm` ambient-occlusion map).
 //! 6. 2D byte-identity off-pin round-trip recovery + `M3` 3-panel visual proof strip PNG.
-#![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
+#![cfg(all(not(target_family = "wasm"), feature = "mesh3d"))]
 
 use std::time::Duration;
 

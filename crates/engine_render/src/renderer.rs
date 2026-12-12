@@ -1216,9 +1216,9 @@ fn spawn_init<F>(future: F)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pollster::block_on(future);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     wasm_bindgen_futures::spawn_local(future);
 }
 

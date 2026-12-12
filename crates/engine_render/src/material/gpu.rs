@@ -95,9 +95,9 @@ impl PipelineUpdates {
                     result,
                 });
             };
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             pollster::block_on(finish);
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             wasm_bindgen_futures::spawn_local(finish);
         }
         for done in self.complete.lock().unwrap().drain(..) {

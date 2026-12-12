@@ -3,7 +3,7 @@
 //! Ignored by default because CI may have no GPU. Run with:
 //! `ENGINE_GPU_TESTS=1 cargo test -p engine_render --test gpu_readback`
 //! (add `WGPU_BACKEND=gl` to exercise the GL / WebGL2-style path on desktop).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use std::collections::HashMap;
 

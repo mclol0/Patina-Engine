@@ -1,6 +1,6 @@
 //! GPU readback suite for the native-resolution post stack (`T-135` M5: `PostTarget`, `PostLights`,
 //! `PostBloom`, fused `PostFog` resolve, and `Ui` ordering).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use std::collections::HashMap;
 use std::time::Instant;

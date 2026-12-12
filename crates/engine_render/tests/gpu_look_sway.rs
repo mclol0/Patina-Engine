@@ -1,5 +1,5 @@
 //! GPU readback test for foliage sway whole-texel row shear (`T-135` M4).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::{Color, Resources, ScalingMode, Transform, ViewportConfig, World};

@@ -1,6 +1,6 @@
 //! Read production World2d masks, packed height maps, and shaded sprite bytes
 //! against the CPU mirror on the authored L0 reference objects and lighting rigs.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 mod common;
 mod lighting_fixture;

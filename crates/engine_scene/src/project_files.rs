@@ -12,7 +12,7 @@
 //!   supporting side-by-side `Map + Script` split view, and guarding dirty tab closes (`Save / Discard / Cancel`).
 
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
 /// Left navigation rail mode in `Simple` & `Compact` layouts (`Map` tools vs `Files` tree).
@@ -217,7 +217,7 @@ pub struct ProjectExplorerState {
     /// Project display title (`"Meadowbrook Starter"` or directory name).
     pub project_name: String,
     /// Optional project root directory on desktop (`None` until opened from/saved to disk).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub project_root: Option<PathBuf>,
     /// Active left rail mode in `Simple` & `Compact` layouts.
     pub rail_mode: LeftRailMode,
@@ -279,7 +279,7 @@ pub const MAX_PROJECT_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// A project's `patina.project.json`, if it is a regular file of at most
 /// [`MAX_PROJECT_MANIFEST_BYTES`]. Anything else (missing, a pipe that would block the open, a
 /// link, too large) reads as no manifest.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub fn read_project_manifest(root: &Path) -> Option<String> {
     use std::io::Read;
     let path = root.join("patina.project.json");
@@ -440,7 +440,7 @@ impl ProjectExplorerState {
         let initial_map = "scenes/meadowbrook_sample.scene.json".to_owned();
         Self {
             project_name: "Meadowbrook".to_owned(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             project_root: None,
             rail_mode: LeftRailMode::MapTools,
             folders,
@@ -781,7 +781,7 @@ impl ProjectExplorerState {
     }
 
     /// Scans a real project directory on disk, preserving user-created folders inside `Maps`, `Scripts`, etc.!
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn scan_project_directory(&mut self, root: &Path, active_scene_rel: &str) {
         self.project_root = Some(root.to_path_buf());
         if let Some(name) = root.file_name().and_then(|s| s.to_str())
@@ -855,7 +855,7 @@ impl ProjectExplorerState {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn note(&mut self, code: &'static str, root: &Path, path: &Path, detail: String) {
         let rel_path = path
             .strip_prefix(root)
@@ -869,7 +869,7 @@ impl ProjectExplorerState {
         });
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn note_skipped_link(&mut self, root: &Path, path: &Path) {
         self.note(
             "project.scan.symlink_skipped",
@@ -883,7 +883,7 @@ impl ProjectExplorerState {
 
     /// A prefab's display name from its file, read only if it is a regular file of at most
     /// [`MAX_PREFAB_SCAN_BYTES`].
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn prefab_name_from(&mut self, root: &Path, path: &Path) -> Option<String> {
         let len = match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => meta.len(),
@@ -932,7 +932,7 @@ impl ProjectExplorerState {
             })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn scan_subdir_recursive(&mut self, root: &Path, dir: &Path, depth: u32) {
         if depth >= MAX_PROJECT_SCAN_DEPTH {
             self.note(
