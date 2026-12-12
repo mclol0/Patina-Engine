@@ -41,6 +41,7 @@ pub mod debug_lines;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
+pub mod picking;
 pub mod renderer3d;
 pub mod skinning;
 pub mod ssao;
@@ -77,6 +78,11 @@ pub use ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
     ShIrradianceL2, decode_hdr_reinhard_f32, encode_hdr_reinhard_u8, oct_decode_dir,
     oct_encode_dir,
+};
+pub use picking::{
+    ANALYTIC_TRIANGLE_INDEX, Aabb3d, MeshCollider3d, PickTarget3d, Ray3d, RayHit3d, ScenePickHit3d,
+    pick_scene_3d, pick_scene_all_3d, ray_intersect_aabb_local, ray_intersect_mesh,
+    ray_intersect_plane, ray_intersect_sphere, ray_intersect_triangle_local,
 };
 pub use renderer3d::{
     AlphaMode3d, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL,

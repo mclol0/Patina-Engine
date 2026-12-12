@@ -25,14 +25,14 @@ use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
     CullObjectGpu3d, CullObjectTable3d, DebugLines3d, DebugView3d, DirectionalLight3d, DrawItem3d,
     Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput, IndirectBatch3d,
-    InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshData3d, MeshHandle3d,
-    MeshInstance3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d,
-    Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d, SkinPalette3d,
-    SpotLight3d, TonemapMode, TwoBoneIk3d, Vertex3d, assign_clusters_cpu, cull_objects_cpu,
-    encode_glb_scene, encode_glb_with_textures, generate_articulated_pillar, generate_box,
-    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
-    generate_riveted_metal_textures, generate_uv_sphere, parse_glb, solve_two_bone_ik,
-    world_bounding_sphere_from_model,
+    InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshCollider3d, MeshData3d,
+    MeshHandle3d, MeshInstance3d, PickTarget3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d,
+    Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
+    SkinPalette3d, SpotLight3d, TonemapMode, TwoBoneIk3d, Vertex3d, assign_clusters_cpu,
+    cull_objects_cpu, encode_glb_scene, encode_glb_with_textures, generate_articulated_pillar,
+    generate_box, generate_brushed_stone_textures, generate_ground_plane,
+    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    pick_scene_3d, pick_scene_all_3d, solve_two_bone_ik, world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -2146,6 +2146,263 @@ fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_remo
     );
 
     no_ssr_renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invariance() {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live picking 3D proof (set ENGINE_GPU_TESTS=1 to run)");
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            shadow_map_size: 256,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let box_data = generate_box([0.65, 0.75, 0.55]);
+    let sphere_data = generate_uv_sphere(0.70, 20, 14);
+    let box_mesh = renderer
+        .upload_mesh(&mut gpu, "pick_box", &box_data)
+        .unwrap();
+    let sphere_mesh = renderer
+        .upload_mesh(&mut gpu, "pick_sphere", &sphere_data)
+        .unwrap();
+    let box_col = MeshCollider3d::from_mesh(&box_data);
+    let sphere_col = MeshCollider3d::from_mesh(&sphere_data);
+    let lookup = |m: MeshHandle3d| -> Option<&MeshCollider3d> {
+        if m == box_mesh {
+            Some(&box_col)
+        } else if m == sphere_mesh {
+            Some(&sphere_col)
+        } else {
+            None
+        }
+    };
+
+    let build_scene = |offset: [f64; 3], debug_view: DebugView3d| -> Scene3d {
+        Scene3d {
+            camera: Camera3d {
+                position_world: [offset[0], offset[1] + 1.4, offset[2] + 6.5],
+                target_world: [offset[0], offset[1] + 0.6, offset[2]],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 44.0_f32.to_radians(),
+                near: 0.2,
+                far: 60.0,
+            },
+            debug_view,
+            items: vec![DrawItem3d {
+                mesh: box_mesh,
+                position_world: [offset[0] - 1.9, offset[1] + 0.75, offset[2] + 0.2],
+                rotation_y_radians: 0.42,
+                scale: [1.15, 1.0, 0.9],
+                material: Material3d::pbr([0.92, 0.08, 0.08], 0.0, 0.6),
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            instanced_batches: vec![InstancedBatch3d {
+                mesh: sphere_mesh,
+                material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.6),
+                casts_shadow: false,
+                instances: vec![
+                    MeshInstance3d::new(
+                        [offset[0] + 0.1, offset[1] + 0.7, offset[2] + 0.4],
+                        0.0,
+                        [1.0, 1.0, 1.0],
+                        [0.08, 0.92, 0.14],
+                    ),
+                    MeshInstance3d::new(
+                        [offset[0] + 2.1, offset[1] + 0.7, offset[2] - 0.3],
+                        0.0,
+                        [1.0, 1.0, 1.0],
+                        [0.10, 0.22, 0.95],
+                    ),
+                ],
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    let scene_origin = build_scene([0.0, 0.0, 0.0], DebugView3d::Albedo);
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_origin, None)
+        .unwrap();
+    let albedo_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let sample_px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * w + x) * 4).unwrap_or(0);
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    };
+
+    let probes: [([f64; 3], PickTarget3d, &str); 3] = [
+        (
+            [-1.9, 0.75, 0.2],
+            PickTarget3d::Item { item_index: 0 },
+            "red_box",
+        ),
+        (
+            [0.1, 0.7, 0.4],
+            PickTarget3d::Instance {
+                batch_index: 0,
+                instance_index: 0,
+            },
+            "green_inst",
+        ),
+        (
+            [2.1, 0.7, -0.3],
+            PickTarget3d::Instance {
+                batch_index: 0,
+                instance_index: 1,
+            },
+            "blue_inst",
+        ),
+    ];
+
+    let mut box_hit_origin = None;
+    for (world_center, expected_target, label) in probes {
+        let proj = scene_origin
+            .camera
+            .project_world_to_screen(world_center, w, h)
+            .expect("target must project on screen");
+        let ray = scene_origin
+            .camera
+            .screen_pixel_to_ray(proj[0], proj[1], w, h);
+        let picked = pick_scene_3d(&ray, &scene_origin, lookup, 100.0)
+            .unwrap_or_else(|| panic!("ray through {label} missed"));
+        assert_eq!(picked.target, expected_target, "wrong target for {label}");
+        assert!(
+            !pick_scene_all_3d(&ray, &scene_origin, lookup, 100.0).is_empty(),
+            "pick_scene_all_3d must include {label}"
+        );
+        // Project the picked surface hit point back to screen pixels and verify the ACTUAL GPU color!
+        let hit_screen = scene_origin
+            .camera
+            .project_world_to_screen(picked.hit.point_world, w, h)
+            .expect("hit point projects on screen");
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let hx = (hit_screen[0].clamp(0.0, 319.0)) as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let hy = (hit_screen[1].clamp(0.0, 179.0)) as u32;
+        let px = sample_px(&albedo_rgba, hx, hy);
+        match label {
+            "red_box" => {
+                assert!(
+                    px[0] > 180 && px[1] < 100 && px[2] < 100,
+                    "expected red GPU pixel at ({hx},{hy}), got {px:?}"
+                );
+                box_hit_origin = Some((picked.hit, hx, hy));
+            }
+            "green_inst" => {
+                assert!(
+                    px[1] > 180 && px[0] < 100 && px[2] < 120,
+                    "expected green GPU pixel at ({hx},{hy}), got {px:?}"
+                );
+            }
+            "blue_inst" => {
+                assert!(
+                    px[2] > 180 && px[0] < 120 && px[1] < 140,
+                    "expected blue GPU pixel at ({hx},{hy}), got {px:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Draw an X-ray yellow ray_hit_gizmo at the picked point and verify both rendered gizmo pixels
+    // AND bit-exact +100 km world-offset invariance!
+    let (hit0, hx, hy) = box_hit_origin.expect("box hit present");
+    let mut gizmo_origin = build_scene([0.0, 0.0, 0.0], DebugView3d::Lit);
+    gizmo_origin.debug_lines.ray_hit_gizmo(
+        &hit0,
+        0.35,
+        [1.0, 1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0, 1.0],
+        true,
+    );
+    let (gizmo_stats, _) = renderer
+        .render_frame(&mut gpu, &gizmo_origin, None)
+        .unwrap();
+    assert_eq!(gizmo_stats.debug_line_segments_drawn, 4);
+    let gizmo_origin_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let mut yellow_near_hit = 0u32;
+    for dy in hy.saturating_sub(8)..=(hy + 8).min(h - 1) {
+        for dx in hx.saturating_sub(8)..=(hx + 8).min(w - 1) {
+            let p = sample_px(&gizmo_origin_rgba, dx, dy);
+            if p[0] > 170 && p[1] > 170 && p[2] < 120 {
+                yellow_near_hit += 1;
+            }
+        }
+    }
+    assert!(
+        yellow_near_hit >= 5,
+        "expected yellow ray_hit_gizmo pixels near ({hx},{hy}), got {yellow_near_hit}"
+    );
+
+    // Repeat at (+100 km, -5 km, +100 km): BOTH picked RayHit3d AND rendered gizmo frame must be bit-identical!
+    let shift = [100_000.0, -5_000.0, 100_000.0];
+    let mut gizmo_far = build_scene(shift, DebugView3d::Lit);
+    let proj_far = gizmo_far
+        .camera
+        .project_world_to_screen([shift[0] - 1.9, shift[1] + 0.75, shift[2] + 0.2], w, h)
+        .expect("far projection");
+    let ray_far = gizmo_far
+        .camera
+        .screen_pixel_to_ray(proj_far[0], proj_far[1], w, h);
+    let picked_far = pick_scene_3d(&ray_far, &gizmo_far, lookup, 100.0).expect("far box pick");
+    assert_eq!(picked_far.target, PickTarget3d::Item { item_index: 0 });
+    assert_eq!(picked_far.hit.distance.to_bits(), hit0.distance.to_bits());
+    assert_eq!(picked_far.hit.normal_world, hit0.normal_world);
+    assert_eq!(picked_far.hit.triangle_index, hit0.triangle_index);
+    gizmo_far.debug_lines.ray_hit_gizmo(
+        &picked_far.hit,
+        0.35,
+        [1.0, 1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0, 1.0],
+        true,
+    );
+    let _ = renderer.render_frame(&mut gpu, &gizmo_far, None).unwrap();
+    let gizmo_far_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_far_diff = gizmo_origin_rgba
+        .iter()
+        .zip(gizmo_far_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_far_diff, 0,
+        "picked gizmo frame at +100 km must be bit-identical to origin, got max_diff={max_far_diff}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] picking_ok: backend={:?} targets=3 gizmo_yellow_px={yellow_near_hit} hit_dist={:.3} 100km_exact=true",
+        gpu.capabilities().backend,
+        hit0.distance,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");

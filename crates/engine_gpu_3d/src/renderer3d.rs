@@ -510,8 +510,8 @@ impl Material3d {
 }
 
 /// Stable index handle to an uploaded 3D mesh in [`Renderer3d`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MeshHandle3d(u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeshHandle3d(pub(crate) u32);
 
 impl MeshHandle3d {
     /// Zero-based mesh slot index.

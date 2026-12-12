@@ -463,6 +463,29 @@ impl DebugLines3d {
         }
     }
 
+    /// Appends a 3D hit crosshair and surface-normal arrow at a raycast [`crate::RayHit3d`] point.
+    pub fn ray_hit_gizmo(
+        &mut self,
+        hit: &crate::picking::RayHit3d,
+        radius: f64,
+        cross_color: [f32; 4],
+        normal_color: [f32; 4],
+        overlay: bool,
+    ) {
+        let r = radius.abs().max(0.02);
+        let [px, py, pz] = hit.point_world;
+        self.push_segment([px - r, py, pz], [px + r, py, pz], cross_color, overlay);
+        self.push_segment([px, py - r, pz], [px, py + r, pz], cross_color, overlay);
+        self.push_segment([px, py, pz - r], [px, py, pz + r], cross_color, overlay);
+        let n_len = r * 2.2;
+        let tip = [
+            px + f64::from(hit.normal_world[0]) * n_len,
+            py + f64::from(hit.normal_world[1]) * n_len,
+            pz + f64::from(hit.normal_world[2]) * n_len,
+        ];
+        self.push_segment([px, py, pz], tip, normal_color, overlay);
+    }
+
     /// Converts a slice of `f64` world-space line segments into camera-relative GPU vertices
     /// (up to `max_segments`), guaranteeing bit-exact stability at arbitrary world coordinates.
     #[must_use]

@@ -1,0 +1,962 @@
+//! Camera-relative `f64` 3D raycasting, viewport projection/unprojection, and scene picking.
+//!
+//! Designed for both Patina Studio / MCP viewport selection & drag gizmos and gameplay raycasts:
+//! - **Camera-relative `f64` precision:** ray-to-object translations are subtracted in `f64`
+//!   before narrowing to `f32` local-space math, so picking at `+100_000.0` m from the world
+//!   origin produces bit-identical distances, normals, and triangle hits to picking near origin.
+//! - **Droppable CPU colliders:** [`MeshCollider3d`] is built on demand from [`MeshData3d`] and
+//!   kept separate from GPU vertex/index buffers so runtime games can drop CPU copies when memory
+//!   is tight (especially on `wasm32`).
+//! - **Full scene coverage:** [`pick_scene_3d`] and [`pick_scene_all_3d`] intersect both
+//!   [`crate::DrawItem3d`] entries and [`crate::InstancedBatch3d`] instances while honoring
+//!   [`crate::Material3d::double_sided`] backface culling.
+
+use glam::{Mat3, Mat4, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
+
+use crate::camera3d::{Camera3d, f64_to_f32_camera_rel, normal_matrix_from_model};
+use crate::geometry::MeshData3d;
+use crate::renderer3d::{MeshHandle3d, Scene3d};
+
+/// Sentinel [`RayHit3d::triangle_index`] used for analytic hits (spheres, AABBs, planes).
+pub const ANALYTIC_TRIANGLE_INDEX: u32 = u32::MAX;
+
+/// World-space 3D ray with double-precision origin and normalized single-precision direction.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Ray3d {
+    /// Ray origin in double-precision world coordinates.
+    pub origin_world: [f64; 3],
+    /// Unit direction vector in world space.
+    pub direction: [f32; 3],
+}
+
+impl Ray3d {
+    /// Constructs a [`Ray3d`] and normalizes `direction` (falling back to `-Z` if degenerate).
+    #[must_use]
+    pub fn new(origin_world: [f64; 3], direction: [f32; 3]) -> Self {
+        let dir = Vec3::from_array(direction).normalize_or(Vec3::NEG_Z);
+        Self {
+            origin_world,
+            direction: dir.to_array(),
+        }
+    }
+
+    /// Evaluates `origin_world + direction * t` in double precision.
+    #[must_use]
+    pub fn point_at(&self, t: f64) -> [f64; 3] {
+        [
+            self.origin_world[0] + f64::from(self.direction[0]) * t,
+            self.origin_world[1] + f64::from(self.direction[1]) * t,
+            self.origin_world[2] + f64::from(self.direction[2]) * t,
+        ]
+    }
+
+    /// Converts this ray into single-precision coordinates relative to `camera.position_world`.
+    #[must_use]
+    pub fn to_camera_relative(&self, camera: &Camera3d) -> (Vec3, Vec3) {
+        (
+            camera.relative_position(self.origin_world),
+            Vec3::from_array(self.direction).normalize_or(Vec3::NEG_Z),
+        )
+    }
+}
+
+/// Local-space axis-aligned bounding box (`min <= max` on all axes).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Aabb3d {
+    /// Minimum corner `[x, y, z]`.
+    pub min: [f32; 3],
+    /// Maximum corner `[x, y, z]`.
+    pub max: [f32; 3],
+}
+
+impl Aabb3d {
+    /// Builds an [`Aabb3d`] enclosing `points`, or `None` if `points` is empty.
+    #[must_use]
+    pub fn from_points(points: &[[f32; 3]]) -> Option<Self> {
+        let first = *points.first()?;
+        let mut min = Vec3::from_array(first);
+        let mut max = min;
+        for &p in &points[1..] {
+            let v = Vec3::from_array(p);
+            min = min.min(v);
+            max = max.max(v);
+        }
+        Some(Self {
+            min: min.to_array(),
+            max: max.to_array(),
+        })
+    }
+
+    /// Builds an [`Aabb3d`] enclosing all vertices of `mesh`, or `None` if empty.
+    #[must_use]
+    pub fn from_mesh(mesh: &MeshData3d) -> Option<Self> {
+        let first = mesh.vertices.first()?;
+        let mut min = Vec3::from_array(first.position);
+        let mut max = min;
+        for v in &mesh.vertices[1..] {
+            let p = Vec3::from_array(v.position);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        Some(Self {
+            min: min.to_array(),
+            max: max.to_array(),
+        })
+    }
+
+    /// Center point `(min + max) * 0.5`.
+    #[must_use]
+    pub fn center(&self) -> [f32; 3] {
+        [
+            0.5 * (self.min[0] + self.max[0]),
+            0.5 * (self.min[1] + self.max[1]),
+            0.5 * (self.min[2] + self.max[2]),
+        ]
+    }
+
+    /// Non-negative half-extents `(max - min) * 0.5`.
+    #[must_use]
+    pub fn half_extents(&self) -> [f32; 3] {
+        [
+            0.5 * (self.max[0] - self.min[0]).max(0.0),
+            0.5 * (self.max[1] - self.min[1]).max(0.0),
+            0.5 * (self.max[2] - self.min[2]).max(0.0),
+        ]
+    }
+}
+
+/// Droppable CPU-side triangle collider for exact mesh raycasting and viewport picking.
+///
+/// Built from [`MeshData3d`] with precomputed local AABB and bounding sphere for fast
+/// broad-phase rejection before Möller–Trumbore triangle intersection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshCollider3d {
+    local_aabb: Aabb3d,
+    local_bound_center: [f32; 3],
+    local_bound_radius: f32,
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+}
+
+impl MeshCollider3d {
+    /// Builds a [`MeshCollider3d`] from CPU mesh geometry.
+    #[must_use]
+    pub fn from_mesh(mesh: &MeshData3d) -> Self {
+        let local_aabb = Aabb3d::from_mesh(mesh).unwrap_or(Aabb3d {
+            min: [0.0; 3],
+            max: [0.0; 3],
+        });
+        let (local_bound_center, local_bound_radius) = mesh.bounding_sphere();
+        let positions = mesh.vertices.iter().map(|v| v.position).collect();
+        let indices = mesh.indices.clone();
+        Self {
+            local_aabb,
+            local_bound_center,
+            local_bound_radius,
+            positions,
+            indices,
+        }
+    }
+
+    /// Precomputed local-space bounding box.
+    #[must_use]
+    pub const fn local_aabb(&self) -> Aabb3d {
+        self.local_aabb
+    }
+
+    /// Precomputed local-space bounding sphere `(center, radius)`.
+    #[must_use]
+    pub const fn local_bounding_sphere(&self) -> ([f32; 3], f32) {
+        (self.local_bound_center, self.local_bound_radius)
+    }
+
+    /// Number of triangles stored in this collider.
+    #[must_use]
+    pub fn triangle_count(&self) -> u32 {
+        u32::try_from(self.indices.len() / 3).unwrap_or(u32::MAX)
+    }
+}
+
+/// Geometric ray intersection result in camera-relative-safe `f64` world coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RayHit3d {
+    /// Non-negative hit distance along the ray in world meters.
+    pub distance: f32,
+    /// Double-precision world-space intersection point (`ray.point_at(distance)`).
+    pub point_world: [f64; 3],
+    /// Unit surface normal in world space (oriented to face the incoming ray on back-face hits).
+    pub normal_world: [f32; 3],
+    /// Zero-based triangle index in the mesh, or [`ANALYTIC_TRIANGLE_INDEX`] for analytic shapes.
+    pub triangle_index: u32,
+    /// Barycentric `(u, v)` coordinates inside the hit triangle (`w = 1 - u - v`), or `[0, 0]`.
+    pub barycentric: [f32; 2],
+    /// `true` when the ray struck the back face of a `double_sided` surface.
+    pub back_face: bool,
+}
+
+/// Identifies which entry in [`Scene3d`] was picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PickTarget3d {
+    /// Regular item at `Scene3d::items[item_index]`.
+    Item {
+        /// Zero-based index into [`Scene3d::items`].
+        item_index: u32,
+    },
+    /// Hardware-instanced item at `Scene3d::instanced_batches[batch_index].instances[instance_index]`.
+    Instance {
+        /// Zero-based index into [`Scene3d::instanced_batches`].
+        batch_index: u32,
+        /// Zero-based index into [`crate::InstancedBatch3d::instances`].
+        instance_index: u32,
+    },
+}
+
+/// Result of picking a [`Scene3d`] object with a world-space [`Ray3d`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScenePickHit3d {
+    /// Which scene item or instanced batch element was struck.
+    pub target: PickTarget3d,
+    /// Mesh handle belonging to the struck item/batch.
+    pub mesh: MeshHandle3d,
+    /// Exact surface intersection details (`f64` world point, normal, distance, triangle).
+    pub hit: RayHit3d,
+}
+
+impl Camera3d {
+    /// Builds a world-space picking [`Ray3d`] from normalized device coordinates
+    /// (`ndc_x in [-1, 1]` left-to-right, `ndc_y in [-1, 1]` bottom-to-top) and viewport `aspect`.
+    #[must_use]
+    pub fn ndc_to_ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Ray3d {
+        let (right, up, forward) = self.basis_vectors();
+        let (tan_x, tan_y) = self.frustum_tangents(aspect);
+        let dir = (forward + right * (ndc_x * tan_x) + up * (ndc_y * tan_y)).normalize_or(forward);
+        Ray3d {
+            origin_world: self.position_world,
+            direction: dir.to_array(),
+        }
+    }
+
+    /// Builds a world-space picking [`Ray3d`] from top-left screen pixel coordinates
+    /// (`pixel_x in [0, viewport_width]`, `pixel_y in [0, viewport_height]`).
+    ///
+    /// Follows WebGPU/Vulkan/GL fragment convention where pixel `(x, y)` has center
+    /// `(x + 0.5, y + 0.5)`.
+    #[must_use]
+    pub fn screen_pixel_to_ray(
+        &self,
+        pixel_x: f32,
+        pixel_y: f32,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> Ray3d {
+        let w = f32::from(u16::try_from(viewport_width.max(1)).unwrap_or(u16::MAX));
+        let h = f32::from(u16::try_from(viewport_height.max(1)).unwrap_or(u16::MAX));
+        let ndc_x = (pixel_x / w) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (pixel_y / h) * 2.0;
+        self.ndc_to_ray(ndc_x, ndc_y, w / h)
+    }
+
+    /// Projects an `f64` world-space point into top-left viewport pixel coordinates and WebGPU
+    /// `[0, 1]` NDC depth: `Some([pixel_x, pixel_y, ndc_z])`, or `None` if behind the camera.
+    ///
+    /// Exact camera-relative inverse of [`Camera3d::screen_pixel_to_ray`].
+    #[must_use]
+    pub fn project_world_to_screen(
+        &self,
+        world_pos: [f64; 3],
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> Option<[f32; 3]> {
+        let w = f32::from(u16::try_from(viewport_width.max(1)).unwrap_or(u16::MAX));
+        let h = f32::from(u16::try_from(viewport_height.max(1)).unwrap_or(u16::MAX));
+        let rel = self.relative_position(world_pos);
+        let clip: Vec4 = self.view_proj_camera_relative(w / h) * rel.extend(1.0);
+        if clip.w <= 1e-6 || !clip.w.is_finite() {
+            return None;
+        }
+        let inv_w = 1.0 / clip.w;
+        let ndc_x = clip.x * inv_w;
+        let ndc_y = clip.y * inv_w;
+        let ndc_z = clip.z * inv_w;
+        let pixel_x = (ndc_x * 0.5 + 0.5) * w;
+        let pixel_y = (0.5 - ndc_y * 0.5) * h;
+        Some([pixel_x, pixel_y, ndc_z])
+    }
+}
+
+/// Slab-method ray-AABB intersection in local space.
+///
+/// Returns `Some((t_enter, t_exit))` clamped to `[0.0, max_t]` when the ray intersects `aabb`,
+/// safely handling rays parallel to any slab axis without producing `NaN`.
+#[must_use]
+pub fn ray_intersect_aabb_local(
+    origin: Vec3,
+    dir: Vec3,
+    aabb: Aabb3d,
+    max_t: f32,
+) -> Option<(f32, f32)> {
+    let mut t_min = 0.0_f32;
+    let mut t_max = max_t.max(0.0);
+    let o = origin.to_array();
+    let d = dir.to_array();
+    for axis in 0..3 {
+        let da = d[axis];
+        if da.abs() < 1e-12 {
+            if o[axis] < aabb.min[axis] || o[axis] > aabb.max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / da;
+            let mut t0 = (aabb.min[axis] - o[axis]) * inv;
+            let mut t1 = (aabb.max[axis] - o[axis]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_max < t_min {
+                return None;
+            }
+        }
+    }
+    Some((t_min, t_max))
+}
+
+/// Intersects a world-space [`Ray3d`] with a world-space sphere in camera-relative-safe `f64` math.
+#[must_use]
+pub fn ray_intersect_sphere(
+    ray: &Ray3d,
+    center_world: [f64; 3],
+    radius: f32,
+    max_distance: f32,
+) -> Option<RayHit3d> {
+    let r = radius.max(0.0);
+    if r <= 0.0 || max_distance <= 0.0 {
+        return None;
+    }
+    let dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
+    // Subtract in f64 before narrowing to f32 for bit-exact +100 km invariance.
+    let oc = Vec3::new(
+        f64_to_f32_camera_rel(ray.origin_world[0] - center_world[0]),
+        f64_to_f32_camera_rel(ray.origin_world[1] - center_world[1]),
+        f64_to_f32_camera_rel(ray.origin_world[2] - center_world[2]),
+    );
+    let b = oc.dot(dir);
+    let c = oc.length_squared() - r * r;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sqrt_d = disc.sqrt();
+    let t_near = -b - sqrt_d;
+    let t_far = -b + sqrt_d;
+    let (t, back_face) = if t_near >= 0.0 {
+        (t_near, false)
+    } else if t_far >= 0.0 {
+        (t_far, true)
+    } else {
+        return None;
+    };
+    if t > max_distance {
+        return None;
+    }
+    let rel_hit = oc + dir * t;
+    let mut normal = rel_hit.normalize_or(-dir);
+    if back_face {
+        normal = -normal;
+    }
+    Some(RayHit3d {
+        distance: t,
+        point_world: ray.point_at(f64::from(t)),
+        normal_world: normal.to_array(),
+        triangle_index: ANALYTIC_TRIANGLE_INDEX,
+        barycentric: [0.0, 0.0],
+        back_face,
+    })
+}
+
+/// Intersects a world-space [`Ray3d`] with an infinite plane defined by `plane_point_world` and
+/// `plane_normal` (essential for Studio XZ/XY/YZ translation & rotation gizmos).
+#[must_use]
+pub fn ray_intersect_plane(
+    ray: &Ray3d,
+    plane_point_world: [f64; 3],
+    plane_normal: [f32; 3],
+    double_sided: bool,
+    max_distance: f32,
+) -> Option<RayHit3d> {
+    if max_distance <= 0.0 {
+        return None;
+    }
+    let dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
+    let n = Vec3::from_array(plane_normal).normalize_or(Vec3::Y);
+    let denom = dir.dot(n);
+    if denom.abs() < 1e-7 {
+        return None;
+    }
+    let back_face = denom > 0.0;
+    if back_face && !double_sided {
+        return None;
+    }
+    let diff = Vec3::new(
+        f64_to_f32_camera_rel(plane_point_world[0] - ray.origin_world[0]),
+        f64_to_f32_camera_rel(plane_point_world[1] - ray.origin_world[1]),
+        f64_to_f32_camera_rel(plane_point_world[2] - ray.origin_world[2]),
+    );
+    let t = diff.dot(n) / denom;
+    if !(0.0..=max_distance).contains(&t) {
+        return None;
+    }
+    let oriented_n = if back_face { -n } else { n };
+    Some(RayHit3d {
+        distance: t,
+        point_world: ray.point_at(f64::from(t)),
+        normal_world: oriented_n.to_array(),
+        triangle_index: ANALYTIC_TRIANGLE_INDEX,
+        barycentric: [0.0, 0.0],
+        back_face,
+    })
+}
+
+/// Exact Möller–Trumbore ray-triangle intersection in local mesh space.
+///
+/// Returns `Some((t_local, [u, v], geometric_normal, back_face))` for hits in `[0.0, max_t]`.
+/// Front faces follow counter-clockwise `(v0, v1, v2)` winding matching WebGPU `FrontFace::Ccw`.
+#[must_use]
+pub fn ray_intersect_triangle_local(
+    origin: Vec3,
+    dir: Vec3,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    double_sided: bool,
+    max_t: f32,
+) -> Option<(f32, [f32; 2], Vec3, bool)> {
+    const EPS: f32 = 1e-7;
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    // In RH CCW coordinates, det > 0 means ray approaches the front (+normal) side.
+    if !double_sided && det < EPS {
+        return None;
+    }
+    if det.abs() < EPS {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - v0;
+    let u = tvec.dot(pvec) * inv_det;
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if !(0.0..=max_t).contains(&t) {
+        return None;
+    }
+    let back_face = det < 0.0;
+    let geo_n = e1.cross(e2).normalize_or(Vec3::Y);
+    let oriented_n = if back_face { -geo_n } else { geo_n };
+    Some((
+        t,
+        [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)],
+        oriented_n,
+        back_face,
+    ))
+}
+
+/// Exact ray-vs-transformed-mesh intersection using `f64` relative translation, local AABB
+/// broad-phase culling, and Möller–Trumbore triangle narrow-phase intersection.
+#[must_use]
+pub fn ray_intersect_mesh(
+    ray: &Ray3d,
+    collider: &MeshCollider3d,
+    position_world: [f64; 3],
+    rotation_y_radians: f32,
+    scale: [f32; 3],
+    double_sided: bool,
+    max_distance: f32,
+) -> Option<RayHit3d> {
+    if max_distance <= 0.0 || collider.indices.len() < 3 {
+        return None;
+    }
+    let world_dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
+    // Subtract ray origin and object position in f64 before entering local f32 space.
+    let rel_origin = Vec3::new(
+        f64_to_f32_camera_rel(ray.origin_world[0] - position_world[0]),
+        f64_to_f32_camera_rel(ray.origin_world[1] - position_world[1]),
+        f64_to_f32_camera_rel(ray.origin_world[2] - position_world[2]),
+    );
+    let rot_scale =
+        Mat4::from_rotation_y(rotation_y_radians) * Mat4::from_scale(Vec3::from_array(scale));
+    let upper = Mat3::from_mat4(rot_scale);
+    let det = upper.determinant();
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let inv_upper = upper.inverse();
+    let local_origin = inv_upper * rel_origin;
+    let local_dir_raw = inv_upper * world_dir;
+    let local_dir_len = local_dir_raw.length();
+    if local_dir_len < 1e-9 {
+        return None;
+    }
+    let local_dir = local_dir_raw / local_dir_len;
+    // Distance conversion: world_t = local_t / local_dir_len, so max_local_t = max_distance * local_dir_len.
+    let mut best_local_t = max_distance * local_dir_len;
+
+    // Fast broad-phase local AABB rejection.
+    let (aabb_enter, _) =
+        ray_intersect_aabb_local(local_origin, local_dir, collider.local_aabb, best_local_t)?;
+    if aabb_enter > best_local_t {
+        return None;
+    }
+
+    // Negative determinant (mirrored scale) flips triangle winding; handle cleanly when single-sided.
+    let flipped_winding = det < 0.0;
+    let mut best: Option<(f32, [f32; 2], Vec3, u32, bool)> = None;
+    for (tri_i, tri) in collider.indices.as_chunks::<3>().0.iter().enumerate() {
+        let Some(&p0) = collider
+            .positions
+            .get(usize::try_from(tri[0]).unwrap_or(usize::MAX))
+        else {
+            continue;
+        };
+        let Some(&p1) = collider
+            .positions
+            .get(usize::try_from(tri[1]).unwrap_or(usize::MAX))
+        else {
+            continue;
+        };
+        let Some(&p2) = collider
+            .positions
+            .get(usize::try_from(tri[2]).unwrap_or(usize::MAX))
+        else {
+            continue;
+        };
+        let (v0, v1, v2) = if flipped_winding {
+            (
+                Vec3::from_array(p0),
+                Vec3::from_array(p2),
+                Vec3::from_array(p1),
+            )
+        } else {
+            (
+                Vec3::from_array(p0),
+                Vec3::from_array(p1),
+                Vec3::from_array(p2),
+            )
+        };
+        if let Some((t_local, bary, local_n, back_face)) = ray_intersect_triangle_local(
+            local_origin,
+            local_dir,
+            v0,
+            v1,
+            v2,
+            double_sided,
+            best_local_t,
+        ) && t_local < best_local_t
+        {
+            best_local_t = t_local;
+            let tri_u32 = u32::try_from(tri_i).unwrap_or(u32::MAX);
+            best = Some((t_local, bary, local_n, tri_u32, back_face));
+        }
+    }
+
+    let (t_local, barycentric, local_n, triangle_index, back_face) = best?;
+    let world_t = t_local / local_dir_len;
+    if !(0.0..=max_distance).contains(&world_t) {
+        return None;
+    }
+    let nmat_cols = normal_matrix_from_model(rot_scale);
+    let nmat = Mat3::from_cols_array_2d(&nmat_cols);
+    let mut world_n = (nmat * local_n).normalize_or(-world_dir);
+    // Ensure normal faces the incoming ray even under mirrored scales.
+    if world_n.dot(world_dir) > 0.0 {
+        world_n = -world_n;
+    }
+    Some(RayHit3d {
+        distance: world_t,
+        point_world: ray.point_at(f64::from(world_t)),
+        normal_world: world_n.to_array(),
+        triangle_index,
+        barycentric,
+        back_face,
+    })
+}
+
+/// Picks the closest struck [`Scene3d`] item or instanced batch element along `ray`.
+///
+/// Honors [`crate::Material3d::double_sided`] and resolves ties deterministically by
+/// [`PickTarget3d`] ordering.
+#[must_use]
+pub fn pick_scene_3d<'a>(
+    ray: &Ray3d,
+    scene: &Scene3d,
+    colliders: impl Fn(MeshHandle3d) -> Option<&'a MeshCollider3d>,
+    max_distance: f32,
+) -> Option<ScenePickHit3d> {
+    let mut best: Option<ScenePickHit3d> = None;
+    let mut best_dist = max_distance.max(0.0);
+
+    for (item_i, item) in scene.items.iter().enumerate() {
+        let Some(collider) = colliders(item.mesh) else {
+            continue;
+        };
+        if let Some(hit) = ray_intersect_mesh(
+            ray,
+            collider,
+            item.position_world,
+            item.rotation_y_radians,
+            item.scale,
+            item.material.double_sided,
+            best_dist,
+        ) && hit.distance < best_dist
+        {
+            best_dist = hit.distance;
+            best = Some(ScenePickHit3d {
+                target: PickTarget3d::Item {
+                    item_index: u32::try_from(item_i).unwrap_or(u32::MAX),
+                },
+                mesh: item.mesh,
+                hit,
+            });
+        }
+    }
+
+    for (batch_i, batch) in scene.instanced_batches.iter().enumerate() {
+        let Some(collider) = colliders(batch.mesh) else {
+            continue;
+        };
+        let batch_u32 = u32::try_from(batch_i).unwrap_or(u32::MAX);
+        for (inst_i, inst) in batch.instances.iter().enumerate() {
+            if let Some(hit) = ray_intersect_mesh(
+                ray,
+                collider,
+                inst.position_world,
+                inst.rotation_y_radians,
+                inst.scale,
+                batch.material.double_sided,
+                best_dist,
+            ) && hit.distance < best_dist
+            {
+                best_dist = hit.distance;
+                best = Some(ScenePickHit3d {
+                    target: PickTarget3d::Instance {
+                        batch_index: batch_u32,
+                        instance_index: u32::try_from(inst_i).unwrap_or(u32::MAX),
+                    },
+                    mesh: batch.mesh,
+                    hit,
+                });
+            }
+        }
+    }
+
+    best
+}
+
+/// Returns **all** struck [`Scene3d`] items and instanced batch elements along `ray`, sorted
+/// deterministically nearest-first (`distance`, then [`PickTarget3d`]).
+///
+/// Useful for cycle-picking through overlapping or transparent objects in Studio and MCP tools.
+#[must_use]
+pub fn pick_scene_all_3d<'a>(
+    ray: &Ray3d,
+    scene: &Scene3d,
+    colliders: impl Fn(MeshHandle3d) -> Option<&'a MeshCollider3d>,
+    max_distance: f32,
+) -> Vec<ScenePickHit3d> {
+    let limit = max_distance.max(0.0);
+    let mut hits = Vec::new();
+
+    for (item_i, item) in scene.items.iter().enumerate() {
+        let Some(collider) = colliders(item.mesh) else {
+            continue;
+        };
+        if let Some(hit) = ray_intersect_mesh(
+            ray,
+            collider,
+            item.position_world,
+            item.rotation_y_radians,
+            item.scale,
+            item.material.double_sided,
+            limit,
+        ) {
+            hits.push(ScenePickHit3d {
+                target: PickTarget3d::Item {
+                    item_index: u32::try_from(item_i).unwrap_or(u32::MAX),
+                },
+                mesh: item.mesh,
+                hit,
+            });
+        }
+    }
+
+    for (batch_i, batch) in scene.instanced_batches.iter().enumerate() {
+        let Some(collider) = colliders(batch.mesh) else {
+            continue;
+        };
+        let batch_u32 = u32::try_from(batch_i).unwrap_or(u32::MAX);
+        for (inst_i, inst) in batch.instances.iter().enumerate() {
+            if let Some(hit) = ray_intersect_mesh(
+                ray,
+                collider,
+                inst.position_world,
+                inst.rotation_y_radians,
+                inst.scale,
+                batch.material.double_sided,
+                limit,
+            ) {
+                hits.push(ScenePickHit3d {
+                    target: PickTarget3d::Instance {
+                        batch_index: batch_u32,
+                        instance_index: u32::try_from(inst_i).unwrap_or(u32::MAX),
+                    },
+                    mesh: batch.mesh,
+                    hit,
+                });
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        a.hit
+            .distance
+            .total_cmp(&b.hit.distance)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::{generate_box, generate_ground_plane, generate_uv_sphere};
+    use crate::renderer3d::{DrawItem3d, InstancedBatch3d, Material3d, MeshInstance3d};
+
+    #[test]
+    fn screen_pixel_to_ray_and_project_world_to_screen_are_exact_inverses() {
+        let cam = Camera3d {
+            position_world: [2.5, 3.0, 8.0],
+            target_world: [-1.0, 0.75, -2.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 48.0_f32.to_radians(),
+            near: 0.1,
+            far: 200.0,
+        };
+        let (w, h) = (640u32, 360u32);
+        for &(px, py) in &[
+            (320.0, 180.0),
+            (64.5, 42.5),
+            (590.25, 310.75),
+            (180.0, 290.0),
+        ] {
+            let ray = cam.screen_pixel_to_ray(px, py, w, h);
+            let p_world = ray.point_at(12.5);
+            let proj = cam
+                .project_world_to_screen(p_world, w, h)
+                .expect("point along forward ray must project in front of camera");
+            assert!(
+                (proj[0] - px).abs() < 1e-3 && (proj[1] - py).abs() < 1e-3,
+                "roundtrip mismatch at ({px},{py}): got {proj:?}"
+            );
+            assert!(
+                (0.0..=1.0).contains(&proj[2]),
+                "ndc z out of range: {}",
+                proj[2]
+            );
+        }
+        // Point directly behind camera returns None.
+        let behind = [2.5, 3.0, 20.0];
+        assert!(cam.project_world_to_screen(behind, w, h).is_none());
+    }
+
+    #[test]
+    fn analytic_sphere_plane_and_aabb_intersections_and_100km_invariance() {
+        let shift = [100_000.0, -25_000.0, 100_000.0];
+        let ray0 = Ray3d::new([0.0, 2.0, 6.0], [0.0, -0.25, -1.0]);
+        let ray_far = Ray3d::new(
+            [shift[0], 2.0 + shift[1], 6.0 + shift[2]],
+            [0.0, -0.25, -1.0],
+        );
+
+        let s0 = ray_intersect_sphere(&ray0, [0.0, 0.5, 0.0], 1.0, 50.0).expect("sphere hit");
+        let sf = ray_intersect_sphere(&ray_far, [shift[0], 0.5 + shift[1], shift[2]], 1.0, 50.0)
+            .expect("far sphere hit");
+        assert_eq!(s0.distance.to_bits(), sf.distance.to_bits());
+        assert_eq!(s0.normal_world, sf.normal_world);
+        assert_eq!(s0.triangle_index, ANALYTIC_TRIANGLE_INDEX);
+
+        let p0 = ray_intersect_plane(&ray0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], false, 50.0)
+            .expect("ground plane hit");
+        let pf = ray_intersect_plane(&ray_far, shift, [0.0, 1.0, 0.0], false, 50.0)
+            .expect("far ground plane hit");
+        assert_eq!(p0.distance.to_bits(), pf.distance.to_bits());
+        assert!((p0.point_world[1]).abs() < 1e-5);
+        assert!((pf.point_world[1] - shift[1]).abs() < 1e-5);
+
+        // Single-sided plane viewed from underneath misses; double-sided hits with flipped normal.
+        let up_ray = Ray3d::new([0.0, -2.0, 0.0], [0.0, 1.0, 0.0]);
+        assert!(
+            ray_intersect_plane(&up_ray, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], false, 10.0).is_none()
+        );
+        let ds_hit = ray_intersect_plane(&up_ray, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true, 10.0)
+            .expect("double-sided underside hit");
+        assert!(ds_hit.back_face);
+        assert_eq!(ds_hit.normal_world, [0.0, -1.0, 0.0]);
+
+        // Axis-aligned ray parallel to two AABB faces still intersects cleanly with no NaN.
+        let aabb = Aabb3d {
+            min: [-1.0, -1.0, -1.0],
+            max: [1.0, 1.0, 1.0],
+        };
+        let (t0, t1) = ray_intersect_aabb_local(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, aabb, 20.0)
+            .expect("axis-parallel AABB hit");
+        assert!((t0 - 4.0).abs() < 1e-5 && (t1 - 6.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pick_scene_handles_items_instances_double_sided_and_100km_invariance() {
+        let box_mesh = generate_box([0.5, 0.5, 0.5]);
+        let sphere_mesh = generate_uv_sphere(0.6, 16, 12);
+        let plane_mesh = generate_ground_plane(2.0, 2.0);
+        let box_col = MeshCollider3d::from_mesh(&box_mesh);
+        let sphere_col = MeshCollider3d::from_mesh(&sphere_mesh);
+        let plane_col = MeshCollider3d::from_mesh(&plane_mesh);
+
+        let build_scene = |offset: [f64; 3], plane_ds: bool| -> Scene3d {
+            let mut plane_mat = Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5);
+            plane_mat.double_sided = plane_ds;
+            Scene3d {
+                camera: Camera3d {
+                    position_world: [offset[0], offset[1] + 1.5, offset[2] + 6.0],
+                    target_world: [offset[0], offset[1] + 0.5, offset[2]],
+                    ..Camera3d::default()
+                },
+                items: vec![
+                    DrawItem3d {
+                        mesh: MeshHandle3d(0),
+                        position_world: [offset[0], offset[1] + 0.5, offset[2] + 1.0],
+                        rotation_y_radians: 0.45,
+                        scale: [1.4, 1.0, 0.8],
+                        material: Material3d::pbr([0.9, 0.2, 0.2], 0.1, 0.4),
+                        casts_shadow: true,
+                        skin_joint_base: None,
+                    },
+                    DrawItem3d {
+                        mesh: MeshHandle3d(2),
+                        position_world: [offset[0], offset[1] - 0.5, offset[2]],
+                        rotation_y_radians: 0.0,
+                        scale: [1.0, 1.0, 1.0],
+                        material: plane_mat,
+                        casts_shadow: false,
+                        skin_joint_base: None,
+                    },
+                ],
+                instanced_batches: vec![InstancedBatch3d {
+                    mesh: MeshHandle3d(1),
+                    material: Material3d::pbr([0.2, 0.9, 0.3], 0.1, 0.4),
+                    casts_shadow: true,
+                    instances: vec![
+                        MeshInstance3d::new(
+                            [offset[0] - 2.5, offset[1] + 0.5, offset[2]],
+                            0.0,
+                            [1.0, 1.0, 1.0],
+                            [1.0, 1.0, 1.0],
+                        ),
+                        MeshInstance3d::new(
+                            [offset[0], offset[1] + 0.5, offset[2] - 2.0],
+                            0.0,
+                            [1.0, 1.0, 1.0],
+                            [1.0, 1.0, 1.0],
+                        ),
+                    ],
+                }],
+                ..Scene3d::default()
+            }
+        };
+
+        let lookup = |h: MeshHandle3d| match h.0 {
+            0 => Some(&box_col),
+            1 => Some(&sphere_col),
+            2 => Some(&plane_col),
+            _ => None,
+        };
+
+        let near_scene = build_scene([0.0, 0.0, 0.0], false);
+        let far_scene = build_scene([100_000.0, 0.0, 100_000.0], false);
+
+        // Center ray hits rotated/scaled Item(0) first, and behind it Instance(0, 1)!
+        let ray_near = near_scene.camera.screen_pixel_to_ray(160.0, 90.0, 320, 180);
+        let ray_far = far_scene.camera.screen_pixel_to_ray(160.0, 90.0, 320, 180);
+
+        let hit_near = pick_scene_3d(&ray_near, &near_scene, lookup, 100.0).expect("near hit");
+        let hit_far = pick_scene_3d(&ray_far, &far_scene, lookup, 100.0).expect("far hit");
+        assert_eq!(hit_near.target, PickTarget3d::Item { item_index: 0 });
+        assert_eq!(hit_near.target, hit_far.target);
+        assert_eq!(
+            hit_near.hit.distance.to_bits(),
+            hit_far.hit.distance.to_bits()
+        );
+        assert_eq!(hit_near.hit.normal_world, hit_far.hit.normal_world);
+        assert_eq!(hit_near.hit.triangle_index, hit_far.hit.triangle_index);
+
+        // pick_scene_all_3d returns both foreground box AND background instanced sphere in sorted order.
+        let all_hits = pick_scene_all_3d(&ray_near, &near_scene, lookup, 100.0);
+        assert!(
+            all_hits.len() >= 2,
+            "expected >= 2 collinear hits, got {}",
+            all_hits.len()
+        );
+        assert_eq!(all_hits[0].target, PickTarget3d::Item { item_index: 0 });
+        assert_eq!(
+            all_hits[1].target,
+            PickTarget3d::Instance {
+                batch_index: 0,
+                instance_index: 1,
+            }
+        );
+        assert!(all_hits[0].hit.distance < all_hits[1].hit.distance);
+
+        // Ray aimed directly at left instanced sphere hits Instance(0, 0).
+        let proj_inst = near_scene
+            .camera
+            .project_world_to_screen([-2.5, 0.5, 0.0], 320, 180)
+            .expect("instance projects on screen");
+        let inst_ray = near_scene
+            .camera
+            .screen_pixel_to_ray(proj_inst[0], proj_inst[1], 320, 180);
+        let inst_hit = pick_scene_3d(&inst_ray, &near_scene, lookup, 100.0).expect("inst hit");
+        assert_eq!(
+            inst_hit.target,
+            PickTarget3d::Instance {
+                batch_index: 0,
+                instance_index: 0,
+            }
+        );
+
+        // Underside ray against single-sided plane misses; double-sided plane hits with back_face=true.
+        let under_ray = Ray3d::new([0.0, -2.0, 0.0], [0.0, 1.0, 0.0]);
+        let ds_scene = build_scene([0.0, 0.0, 0.0], true);
+        let single_under = pick_scene_3d(&under_ray, &near_scene, lookup, 10.0);
+        assert!(
+            !matches!(
+                single_under.map(|h| h.target),
+                Some(PickTarget3d::Item { item_index: 1 })
+            ),
+            "single-sided plane must cull underside ray"
+        );
+        let ds_under =
+            pick_scene_3d(&under_ray, &ds_scene, lookup, 10.0).expect("ds underside hit");
+        assert_eq!(ds_under.target, PickTarget3d::Item { item_index: 1 });
+        assert!(ds_under.hit.back_face);
+        assert!(ds_under.hit.normal_world[1] < -0.99);
+    }
+}
