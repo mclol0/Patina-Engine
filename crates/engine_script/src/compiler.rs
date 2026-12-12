@@ -727,7 +727,23 @@ fn compile_one_object(
                 }
             }
             MemberDecl::Handler(h) => raw_handlers.push(h),
-            MemberDecl::Proc(p) => raw_procs.push(p),
+            MemberDecl::Proc(p) => {
+                // The second `proc` with a name would silently replace the first.
+                if raw_procs.iter().any(|seen| seen.name == p.name) {
+                    diags.push(ScriptDiagnostic {
+                        code: "PS0101".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!("Duplicate proc `{}`", p.name),
+                        message: "An object can declare each procedure once. Rename one, or \
+                                  merge their bodies."
+                            .to_owned(),
+                        span: p.name_span,
+                        quick_fix: None,
+                    });
+                } else {
+                    raw_procs.push(p);
+                }
+            }
             MemberDecl::Verb(v) => raw_verbs.push(v),
         }
     }

@@ -663,37 +663,49 @@ impl BehaviorRegistry {
 
     /// Deterministic 64-bit schema fingerprint covering all registered triggers, queries, and actions.
     pub fn schema_hash(&self) -> u64 {
+        // FNV-1a over a framed encoding: every string is preceded by its byte length and every
+        // list by its count, both as little-endian `u64` (pointer-width hard rule 6), so
+        // `x`,`Int` and `xInt` cannot hash alike.
         let mut h = 0xcbf29ce484222325u64;
-        let mut feed = |s: &str| {
-            for &b in s.as_bytes() {
+        let mut bytes = |data: &[u8]| {
+            for &b in data {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x100000001b3);
             }
         };
-        for t in self.triggers.values() {
-            feed("T:");
-            feed(&t.id);
-            for p in &t.params {
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes();
+        let mut feed = |s: &str| {
+            bytes(&count(s.len()));
+            bytes(s.as_bytes());
+        };
+        let access = |a: AccessFootprint| match a {
+            AccessFootprint::InstanceOnly => "instance",
+            AccessFootprint::SharedWorld => "shared",
+        };
+        let params = |feed: &mut dyn FnMut(&str), list: &[ParamSpec]| {
+            feed(&list.len().to_string());
+            for p in list {
                 feed(&p.name);
                 feed(&p.ty.display_name());
             }
+        };
+        for t in self.triggers.values() {
+            feed("T");
+            feed(&t.id);
+            params(&mut feed, &t.params);
         }
         for q in self.queries.values() {
-            feed("Q:");
+            feed("Q");
             feed(&q.id);
             feed(&q.return_type.display_name());
-            for p in &q.params {
-                feed(&p.name);
-                feed(&p.ty.display_name());
-            }
+            feed(access(q.access));
+            params(&mut feed, &q.params);
         }
         for a in self.actions.values() {
-            feed("A:");
+            feed("A");
             feed(&a.id);
-            for p in &a.params {
-                feed(&p.name);
-                feed(&p.ty.display_name());
-            }
+            feed(access(a.access));
+            params(&mut feed, &a.params);
         }
         h
     }

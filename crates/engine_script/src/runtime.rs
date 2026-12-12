@@ -1883,9 +1883,23 @@ impl<'a> InvocationVm<'a> {
                     map.insert(k.clone(), self.eval_expr(ex, locals)?);
                 }
                 if let Some(qfn) = self.host_queries.get(query_id) {
-                    qfn(self.self_id, &map).map_err(|msg| {
+                    let value = qfn(self.self_id, &map).map_err(|msg| {
                         self.rt_err(expr.span, format!("Query `{query_id}` failed"), msg)
-                    })
+                    })?;
+                    // The compiler typed this expression from the query's declared return type;
+                    // a host that returns anything else would put an ill-typed value in state.
+                    if value.script_type() != expr.ty {
+                        return Err(self.rt_err(
+                            expr.span,
+                            format!("Query `{query_id}` returned the wrong type"),
+                            format!(
+                                "Expected `{}`, got `{}`. Fix the host's query handler.",
+                                expr.ty.display_name(),
+                                value.script_type().display_name()
+                            ),
+                        ));
+                    }
+                    Ok(value)
                 } else {
                     Ok(match &expr.ty {
                         crate::types::ScriptType::Bool => ScriptValue::Bool(false),
@@ -1902,7 +1916,19 @@ impl<'a> InvocationVm<'a> {
                 }
             }
             IrExprKind::PureProc { proc_key, args } => {
-                self.call_proc(proc_key, args, expr.span, locals)
+                let value = self.call_proc(proc_key, args, expr.span, locals)?;
+                if value.script_type() != expr.ty {
+                    return Err(self.rt_err(
+                        expr.span,
+                        format!("Procedure `{proc_key}` returned the wrong type"),
+                        format!(
+                            "Expected `{}`, got `{}`.",
+                            expr.ty.display_name(),
+                            value.script_type().display_name()
+                        ),
+                    ));
+                }
+                Ok(value)
             }
         }
     }
@@ -1949,6 +1975,18 @@ static PATINA_BEHAVIOR_FIELDS: &[FieldSpec] = &[FieldSpec {
 }];
 
 /// Returns the `ComponentDescriptor` for `"patina.behavior"` to register in `engine_scene::ComponentRegistry`.
+/// A JSON value's kind, for error messages.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a bool",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
 pub fn patina_behavior_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         stable_id: "patina.behavior",
@@ -1961,18 +1999,31 @@ pub fn patina_behavior_descriptor() -> ComponentDescriptor {
             serde_json::to_value(&*c).ok()
         },
         apply_to_entity: |world: &mut World, entity: Entity, val: &Value| {
-            let asset = val
-                .get("asset")
-                .and_then(Value::as_str)
-                .unwrap_or("behaviors/guide.pscript")
-                .to_owned();
-            let params = val
-                .get("params")
-                .and_then(Value::as_object)
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                .unwrap_or_default();
-            let _ = world.insert_one(entity, PatinaBehavior { asset, params });
-            Ok(())
+            // A missing field keeps its default; a present one of the wrong kind is an error
+            // naming the field, never a silent fallback.
+            let asset = match val.get("asset") {
+                None => "behaviors/guide.pscript".to_owned(),
+                Some(Value::String(asset)) => asset.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "patina.behavior.asset: expected a string, got {}",
+                        json_kind(other)
+                    ));
+                }
+            };
+            let params = match val.get("params") {
+                None | Some(Value::Null) => BTreeMap::new(),
+                Some(Value::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                Some(other) => {
+                    return Err(format!(
+                        "patina.behavior.params: expected an object, got {}",
+                        json_kind(other)
+                    ));
+                }
+            };
+            world
+                .insert_one(entity, PatinaBehavior { asset, params })
+                .map_err(|e| format!("patina.behavior: {e}"))
         },
     }
 }

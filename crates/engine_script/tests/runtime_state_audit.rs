@@ -212,3 +212,66 @@ fn recursive_procedures_still_get_a_shared_world_answer() {
     assert!(artifact.handlers["patina.interact"].uses_shared_world);
     assert!(artifact.procs["Loop::a"].uses_shared_world);
 }
+
+#[test]
+fn host_query_returning_the_wrong_type_is_rejected() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use engine_script::{
+        AccessFootprint, BehaviorRegistry, InteractionIntent, QueryDescriptor, ScriptRuntime,
+        ScriptType, ScriptValue, compile_pscript,
+    };
+
+    let mut registry = BehaviorRegistry::with_patina_defaults();
+    registry.register_query(QueryDescriptor {
+        id: "game.is_lit".to_owned(),
+        params: Vec::new(),
+        return_type: ScriptType::Bool,
+        label: "Is lit".to_owned(),
+        help: "Whether the shrine is lit.".to_owned(),
+        provider: "test.world 0.1".to_owned(),
+        access: AccessFootprint::InstanceOnly,
+        registered_by: "runtime_state_audit".to_owned(),
+    });
+    let src = "object Shrine\n  state lit: Bool = false\n\n  on interact(player)\n    set lit = game.is_lit()\n  end\nend\n";
+    let compiled = compile_pscript("behaviors/shrine.pscript", src, &registry);
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    let artifact = compiled.artifact.expect("compiled Shrine");
+
+    let mut rt = ScriptRuntime::new();
+    rt.register_behavior(artifact.clone());
+    rt.register_query_handler(
+        "game.is_lit",
+        Arc::new(
+            |_id: u64, _args: &BTreeMap<String, ScriptValue>| -> Result<ScriptValue, String> {
+                Ok(ScriptValue::Int(1))
+            },
+        ),
+    );
+    rt.register_session("alice", 3);
+    rt.spawn_instance(5, "behaviors/shrine.pscript", BTreeMap::new())
+        .expect("spawn Shrine");
+    let out = rt.step_tick(
+        1,
+        &[InteractionIntent {
+            session: "alice".to_owned(),
+            sequence: 1,
+            target: 5,
+        }],
+        None,
+    );
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        ["PS0201"],
+        "ill-typed query result must fail the invocation"
+    );
+    assert_eq!(rt.instance_state(5, "lit"), Some(&ScriptValue::Bool(false)));
+
+    let mut fresh = ScriptRuntime::new();
+    fresh.register_behavior(artifact);
+    fresh
+        .restore(rt.checkpoint())
+        .expect("the runtime's own checkpoint must restore");
+}

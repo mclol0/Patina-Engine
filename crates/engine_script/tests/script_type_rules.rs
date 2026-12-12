@@ -1,0 +1,91 @@
+//! Compiler and registry rules from the scripting audit (P1-3a duplicate procs, P1-4a schema
+//! hash boundaries, P1-6a `patina.behavior` apply errors).
+
+use engine_core::World;
+use engine_script::{
+    AccessFootprint, ActionDescriptor, BehaviorRegistry, ParamSpec, PatinaBehavior, ScriptType,
+    compile_pscript, patina_behavior_descriptor,
+};
+use serde_json::json;
+
+#[test]
+fn duplicate_proc_is_rejected() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let src = "object Helper\n  proc greet()\n  end\n  proc greet()\n  end\nend\n";
+    let res = compile_pscript("behaviors/helper.pscript", src, &registry);
+    assert!(
+        res.diagnostics.iter().any(|d| d.code == "PS0101"),
+        "{:?}",
+        res.diagnostics
+    );
+    assert!(!res.is_ok());
+}
+
+fn reg_with_params(params: &[(&str, ScriptType)]) -> BehaviorRegistry {
+    let mut r = BehaviorRegistry::new();
+    r.register_action(ActionDescriptor {
+        id: "test.p".to_owned(),
+        params: params
+            .iter()
+            .map(|(n, t)| ParamSpec {
+                name: (*n).to_owned(),
+                ty: t.clone(),
+                default_value: None,
+                help: String::new(),
+            })
+            .collect(),
+        label: "P".to_owned(),
+        help: String::new(),
+        example_pscript: String::new(),
+        provider: "test 0.1".to_owned(),
+        access: AccessFootprint::InstanceOnly,
+        registered_by: "test".to_owned(),
+    });
+    r
+}
+
+#[test]
+fn schema_hash_separates_field_boundaries() {
+    let a = reg_with_params(&[("x", ScriptType::Int), ("y", ScriptType::Bool)]);
+    let b = reg_with_params(&[("xInty", ScriptType::Bool)]);
+    assert_ne!(a.schema_hash(), b.schema_hash());
+}
+
+#[test]
+fn behavior_apply_reports_bad_asset_and_dead_entity() {
+    let desc = patina_behavior_descriptor();
+    let mut world = World::new();
+    let e = world.spawn(());
+    assert!((desc.apply_to_entity)(&mut world, e, &json!({"asset": 7})).is_err());
+    assert!(
+        world.get::<&PatinaBehavior>(e).is_err(),
+        "nothing attached on a rejected apply"
+    );
+    let dead = world.spawn(());
+    world.despawn(dead).expect("despawn");
+    assert!(
+        (desc.apply_to_entity)(&mut world, dead, &json!({"asset": "behaviors/a.pscript"})).is_err()
+    );
+}
+
+#[test]
+fn schema_hash_covers_access_and_is_the_same_at_every_pointer_width() {
+    let a = reg_with_params(&[("x", ScriptType::Int)]);
+    let mut b = BehaviorRegistry::new();
+    b.register_action(ActionDescriptor {
+        access: AccessFootprint::SharedWorld,
+        ..a.actions().next().expect("one action").clone()
+    });
+    // Whether an action touches the shared world decides how compiled handlers are scheduled,
+    // so changing it must invalidate cached artifacts.
+    assert_ne!(a.schema_hash(), b.schema_hash());
+    // Golden: the same bytes are hashed on 64-bit native and wasm32.
+    assert_eq!(
+        a.schema_hash(),
+        GOLDEN_SCHEMA_HASH,
+        "{:#018x}",
+        a.schema_hash()
+    );
+}
+
+const GOLDEN_SCHEMA_HASH: u64 = 0xc200_1d9f_8b5b_24ad;
