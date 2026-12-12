@@ -472,6 +472,29 @@ impl StructureDef {
             h.u64(b.area_m2.to_bits());
             h.bytes(&b.material.to_le_bytes());
         }
+        // Shapes come last, and only when there are any, so structures cooked before pieces
+        // had shapes keep their hash. The section is tagged and counted.
+        let mut shaped: Vec<_> = self
+            .pieces
+            .iter()
+            .filter_map(|p| Some((p.id, p.shape.as_ref()?)))
+            .collect();
+        if !shaped.is_empty() {
+            shaped.sort_by_key(|(id, _)| *id);
+            h.bytes(b"shapes");
+            h.len(shaped.len());
+            for (id, shape) in shaped {
+                h.u32(id.0);
+                match shape {
+                    crate::model::PieceShape::Box { half_m } => {
+                        h.bytes(&[0]);
+                        for v in half_m {
+                            h.u64(v.to_bits());
+                        }
+                    }
+                }
+            }
+        }
         h.finish()
     }
 

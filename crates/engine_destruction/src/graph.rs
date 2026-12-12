@@ -419,6 +419,36 @@ impl Structure {
         Some(events)
     }
 
+    /// Progressive failure: break the single worst overloaded bond `analysis` found (ties
+    /// go to the lower bond ID) and return its journal event, or no events when every bond
+    /// holds. Breaking one bond per analysis lets loads re-solve after each failure, so a cut
+    /// support makes the structure fail one joint at a time over a few ticks instead of
+    /// shattering at once. `analysis` must be of the current revision; otherwise `None`.
+    pub fn fail_overloaded(&mut self, tick: u64, analysis: &Analysis) -> Option<Vec<JournalEvent>> {
+        if analysis.structure != self.id || analysis.revision != self.revision {
+            return None;
+        }
+        let Some(worst) = analysis
+            .overloaded()
+            .filter(|l| self.is_intact(l.bond) == Some(true))
+            .max_by(|a, b| {
+                a.utilisation
+                    .total_cmp(&b.utilisation)
+                    .then(b.bond.cmp(&a.bond))
+            })
+        else {
+            return Some(Vec::new());
+        };
+        let bond = worst.bond;
+        // The bond exists and is intact, so this breaks it and bumps the revision.
+        let _ = self.break_bond(bond);
+        Some(vec![JournalEvent::BondBroken {
+            tick,
+            structure: self.id,
+            bond,
+        }])
+    }
+
     /// Damage energy `bond` has taken and can take, joules; `None` if there is no such bond.
     #[must_use]
     pub fn bond_damage(&self, bond: BondId) -> Option<(f64, f64)> {
@@ -872,6 +902,8 @@ struct Entry {
     structure: Structure,
     analyzer: Option<Analyzer>,
     latest: Option<Analysis>,
+    /// Whether [`StructureSet::settle`] has acted on `latest`.
+    settled: bool,
 }
 
 impl StructureSet {
@@ -884,9 +916,72 @@ impl StructureSet {
                 structure,
                 analyzer: None,
                 latest: None,
+                settled: false,
             },
         );
         self.dirty.insert(id);
+    }
+
+    /// Apply a hit to structure `id` at `tick` (see [`Structure::damage`]) and mark it dirty
+    /// if a bond broke.
+    pub fn damage(
+        &mut self,
+        id: StructureId,
+        tick: u64,
+        hit: &Hit,
+    ) -> Result<Vec<JournalEvent>, Issue> {
+        let e = self.entry(id)?;
+        let events = e.structure.damage(tick, hit)?;
+        if events
+            .iter()
+            .any(|e| matches!(e, JournalEvent::BondBroken { .. }))
+        {
+            self.dirty.insert(id);
+        }
+        Ok(events)
+    }
+
+    /// Act on each finished analysis once, lowest structure ID first: report the islands
+    /// that came loose ([`Structure::detach`]), then break the worst overloaded bond
+    /// ([`Structure::fail_overloaded`]), which marks the structure dirty for the next
+    /// analysis. A structure whose analysis has been acted on costs nothing here.
+    pub fn settle(&mut self, tick: u64) -> Vec<JournalEvent> {
+        let mut out = Vec::new();
+        for (id, e) in &mut self.structures {
+            if e.settled {
+                continue;
+            }
+            let Some(analysis) = e
+                .latest
+                .as_ref()
+                .filter(|a| a.revision == e.structure.revision())
+            else {
+                continue;
+            };
+            e.settled = true;
+            out.extend(e.structure.detach(tick, analysis).unwrap_or_default());
+            let failed = e
+                .structure
+                .fail_overloaded(tick, analysis)
+                .unwrap_or_default();
+            if !failed.is_empty() {
+                self.dirty.insert(*id);
+            }
+            out.extend(failed);
+        }
+        out
+    }
+
+    fn entry(&mut self, id: StructureId) -> Result<&mut Entry, Issue> {
+        self.structures.get_mut(&id).ok_or_else(|| {
+            Issue::new(
+                "destruction.unknown_structure",
+                format!("structures[{}]", id.0),
+                "a structure in this world",
+                "no such structure",
+                "Mark the entity destructible first.",
+            )
+        })
     }
 
     #[must_use]
@@ -948,6 +1043,7 @@ impl StructureSet {
             spent = spent.saturating_add(analyzer.work().saturating_sub(before));
             if let Some(analysis) = done {
                 e.latest = Some(analysis);
+                e.settled = false;
                 e.analyzer = None;
                 self.dirty.remove(&id);
             } else {

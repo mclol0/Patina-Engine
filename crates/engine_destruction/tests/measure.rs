@@ -16,6 +16,7 @@ fn wall(w: u32, h: u32) -> StructureDef {
         material: 0,
         mass_kg: 0.0,
         centre_of_mass: [0.0, -0.5, 0.0],
+        shape: None,
     }];
     let mut bonds = Vec::new();
     let id = |x: u32, y: u32| 1 + y * w + x;
@@ -41,6 +42,7 @@ fn wall(w: u32, h: u32) -> StructureDef {
                 material: 0,
                 mass_kg: 4.0,
                 centre_of_mass: [cx, cy, 0.0],
+                shape: None,
             });
             let below = if y == 0 { 0 } else { id(x, y - 1) };
             bond(id(x, y), below, [cx, cy - 0.05, 0.0], [0.0, -1.0, 0.0]);

@@ -23,6 +23,7 @@ fn piece(id: u32, role: Role, material: u16, mass_kg: f64, at: [f64; 3]) -> Piec
         material,
         mass_kg,
         centre_of_mass: at,
+        shape: None,
     }
 }
 

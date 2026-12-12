@@ -12,7 +12,8 @@ use crate::{
     ids::{BondId, PieceId, StructureId},
     material::MaterialPreset,
     model::{
-        BondDef, Issue, MAX_BONDS, MAX_BONDS_PER_PIECE, MAX_PIECES, PieceDef, Role, StructureDef,
+        BondDef, Issue, MAX_BONDS, MAX_BONDS_PER_PIECE, MAX_PIECES, PieceDef, PieceShape, Role,
+        StructureDef,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,9 @@ impl Builder {
             material: 0,
             mass_kg: self.density * cell.volume(),
             centre_of_mass: self.at(cell.centre()),
+            shape: Some(PieceShape::Box {
+                half_m: [0, 1, 2].map(|a| (cell.max[a] - cell.min[a]) / 2.0),
+            }),
         });
         id
     }
@@ -372,6 +376,7 @@ impl Builder {
                 material: 0,
                 mass_kg: 0.0,
                 centre_of_mass: self.at([0.0, -0.5, 0.0]),
+                shape: None,
             });
         }
     }

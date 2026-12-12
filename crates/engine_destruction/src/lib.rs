@@ -37,5 +37,5 @@ pub use graph::{Analysis, Analyzer, BondLoad, Hit, LoadMode, Structure, Structur
 pub use ids::{BondId, PieceId, PieceKey, StructureId};
 pub use journal::{DamageKind, JournalEvent, SaveDiff};
 pub use material::{Material, MaterialPreset};
-pub use model::{BondDef, Issue, PieceDef, Role, StructureDef};
+pub use model::{BondDef, Issue, PieceDef, PieceShape, Role, StructureDef};
 pub use preset::{Budgets, Preset};

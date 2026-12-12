@@ -59,6 +59,22 @@ pub struct PieceDef {
     /// Ignored for anchors.
     pub mass_kg: f64,
     pub centre_of_mass: [f64; 3],
+    /// The piece's collision and render shape, centred on `centre_of_mass` in structure
+    /// space. `None` for anchors and for structures cooked before pieces had shapes; such
+    /// pieces cannot come loose as bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<PieceShape>,
+}
+
+/// Largest half extent of a piece, in metres.
+pub const MAX_PIECE_HALF_M: f64 = 500.0;
+
+/// A piece's shape. Dimension-agnostic: a side view uses `x` and `y` and keeps `z` as depth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PieceShape {
+    /// An axis-aligned box with these half extents.
+    Box { half_m: [f64; 3] },
 }
 
 /// One bond between two pieces.
@@ -191,6 +207,19 @@ impl StructureDef {
                     format!("pieces[{i}].centre_of_mass"),
                     "finite coordinates",
                     format!("{:?}", p.centre_of_mass),
+                    "Recook the piece.",
+                ));
+            }
+            if let Some(PieceShape::Box { half_m }) = &p.shape
+                && !half_m
+                    .iter()
+                    .all(|h| h.is_finite() && *h > 0.0 && *h <= MAX_PIECE_HALF_M)
+            {
+                out.push(Issue::new(
+                    "destruction.bad_shape",
+                    format!("pieces[{i}].shape.half_m"),
+                    format!("three half extents above 0 and at most {MAX_PIECE_HALF_M} m"),
+                    format!("{half_m:?}"),
                     "Recook the piece.",
                 ));
             }

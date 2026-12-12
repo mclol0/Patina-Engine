@@ -108,6 +108,7 @@ fn bridge() -> StructureDef {
         material: 0,
         mass_kg,
         centre_of_mass: [x, y, 0.0],
+        shape: None,
     };
     let bond = |id, a, b, x: f64, y| BondDef {
         id: BondId(id),

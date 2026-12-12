@@ -1,8 +1,8 @@
 //! Breakable pieces: cooked walls and crates take typed damage, break where they are hit, and
 //! report what comes loose from a budgeted analysis.
 use engine_destruction::{
-    BondId, CookSpec, Hit, JournalEvent, MaterialPreset, PieceId, Recipe, Structure, StructureDef,
-    StructureId, StructureSet,
+    BondId, CookSpec, Hit, JournalEvent, MaterialPreset, PieceId, PieceShape, Recipe, Structure,
+    StructureDef, StructureId, StructureSet,
     journal::{DamageKind, encode_journal},
     model::MAX_BONDS_PER_PIECE,
 };
@@ -66,6 +66,37 @@ fn a_cooked_brick_wall_is_valid_deterministic_and_respects_the_anchor_cap() {
     assert_eq!(def.pieces.len(), 1 + 10 * 10 + 11 * 10);
     assert_eq!(wall(), def, "cooking is deterministic");
     assert_eq!(def.content_hash(), WALL_HASH);
+    // Every brick has a box shape whose volume is its mass, and anchors have none.
+    for p in &def.pieces {
+        match (&p.shape, p.mass_kg == 0.0) {
+            (None, true) => {}
+            (Some(PieceShape::Box { half_m }), false) => {
+                let volume = 8.0 * half_m[0] * half_m[1] * half_m[2];
+                let density = def.materials[0].density_kg_m3;
+                assert!((volume * density - p.mass_kg).abs() < 1e-9, "{p:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A shape is checked like any other number, and a shapeless copy hashes as before shapes.
+    let mut bad = def.clone();
+    bad.pieces[5].shape = Some(PieceShape::Box {
+        half_m: [0.2, f64::NAN, 0.1],
+    });
+    let issues = bad.check();
+    assert_eq!(issues[0].code, "destruction.bad_shape");
+    assert_eq!(issues[0].path, "pieces[5].shape.half_m");
+    let mut bare = def.clone();
+    for p in &mut bare.pieces {
+        p.shape = None;
+    }
+    assert_eq!(
+        bare.content_hash(),
+        0xfd4d_24f9_012a_c52d,
+        "the pre-shape hash"
+    );
+    let text = serde_json::to_string(&bare).unwrap();
+    assert!(!text.contains("shape"), "no shape key when there is none");
     // A 40 m wall has 100 bricks on the ground, so it gets two anchors.
     let wide = CookSpec {
         recipe: Recipe::BrickWall {
@@ -85,7 +116,7 @@ fn a_cooked_brick_wall_is_valid_deterministic_and_respects_the_anchor_cap() {
     let cap = usize::try_from(MAX_BONDS_PER_PIECE).unwrap();
     assert!(ground.iter().all(|n| *n <= cap));
 }
-const WALL_HASH: u64 = 0xfd4d24f9012ac52d;
+const WALL_HASH: u64 = 0x454d1f4ca6fc868e;
 
 #[test]
 fn recipes_out_of_range_are_refused_before_allocating() {
@@ -249,3 +280,89 @@ fn the_same_hits_give_the_same_journal_on_every_target() {
 }
 /// Pinned from native x86_64; `wasm32-wasip1` must give the same.
 const JOURNAL_PIN: (usize, u64, u64) = (773, 0x821b5fe98fb3f11b, 0x50754e7d3e5d732f);
+
+#[test]
+fn a_floor_on_one_corner_pillar_fails_at_that_joint_and_comes_loose_as_one_section() {
+    let def: StructureDef = serde_json::from_str(include_str!(
+        "../../../testdata/destruction/one_pillar.structure.json"
+    ))
+    .unwrap();
+    let mut set = StructureSet::default();
+    set.insert(Structure::new(&def).unwrap());
+    let id = def.id;
+    let mut journal = Vec::new();
+    for tick in 1..10u64 {
+        set.tick(4096);
+        journal.extend(set.settle(tick));
+    }
+    // One failure per analysis: the overloaded joint, then the section comes loose once.
+    let broken: Vec<_> = journal
+        .iter()
+        .filter(|e| matches!(e, JournalEvent::BondBroken { .. }))
+        .collect();
+    let detached: Vec<_> = journal
+        .iter()
+        .filter_map(|e| match e {
+            JournalEvent::Detached { island, .. } => Some(island.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!broken.is_empty(), "{journal:?}");
+    assert_eq!(detached.len(), 1, "{journal:?}");
+    let analysis = set.analysis(id).unwrap().clone();
+    assert_eq!(analysis.overloaded().count(), 0, "what stands now holds");
+    // A settled world does nothing more, and a stale analysis is refused.
+    assert!(set.settle(10).is_empty());
+    let mut s = set.get(id).unwrap().clone();
+    let stale = analysis;
+    let first = def.bonds[0].id;
+    let _ = s.break_bond(first);
+    assert!(s.fail_overloaded(11, &stale).is_none());
+    // The four-pillar floor never fails.
+    let four: StructureDef = serde_json::from_str(include_str!(
+        "../../../testdata/destruction/four_pillars.structure.json"
+    ))
+    .unwrap();
+    let mut set = StructureSet::default();
+    set.insert(Structure::new(&four).unwrap());
+    for tick in 1..10u64 {
+        set.tick(4096);
+        assert!(set.settle(tick).is_empty());
+    }
+}
+
+#[test]
+fn hits_through_the_set_mark_only_what_broke_dirty() {
+    let mut set = StructureSet::default();
+    set.insert(Structure::new(&wall()).unwrap());
+    set.tick(4096);
+    assert_eq!(set.dirty(), 0);
+    let tap = set
+        .damage(
+            StructureId(7),
+            1,
+            &hit(DamageKind::Melee, 1.0, [0.0, 1.0, 0.1]),
+        )
+        .unwrap();
+    assert_eq!(broken(&tap), 0);
+    assert_eq!(
+        set.dirty(),
+        0,
+        "a tap that breaks nothing costs no analysis"
+    );
+    let blow = set
+        .damage(
+            StructureId(7),
+            2,
+            &hit(DamageKind::Melee, 400.0, [0.0, 1.0, 0.1]),
+        )
+        .unwrap();
+    assert!(broken(&blow) > 0);
+    assert_eq!(set.dirty(), 1);
+    assert_eq!(
+        set.damage(StructureId(99), 3, &hit(DamageKind::Melee, 1.0, [0.0; 3]))
+            .unwrap_err()
+            .code,
+        "destruction.unknown_structure"
+    );
+}
