@@ -2,7 +2,8 @@
 //! `scene_validate`: imported sprites and tilemaps, LDtk entities' sprite references, and the
 //! materials, sounds and images components name that export reads ([`ASSET_MISSING`]), and
 //! material files that export refuses ([`MATERIAL_INVALID`]) or whose shader or texture is
-//! missing ([`MATERIAL_FILE_MISSING`]).
+//! missing ([`MATERIAL_FILE_MISSING`]), and files larger than export reads
+//! ([`ASSET_TOO_LARGE`]).
 //!
 //! An entity's `engine.sprite_source` / `engine.tile_source` names an Aseprite file or
 //! `.sprite.json` that is imported when drawn. A broken import (missing file, bad settings, a
@@ -11,8 +12,8 @@
 //! until one of the files it read changes, so validating again is cheap.
 use crate::project::export;
 use engine_scene::preview::{
-    ASSET_MISSING, MATERIAL_FILE_MISSING, MATERIAL_INVALID, ProblemDiagnostic, ProblemSeverity,
-    SceneValidator, ScriptCheck, ValidationProblem, validate_scene,
+    ASSET_MISSING, ASSET_TOO_LARGE, MATERIAL_FILE_MISSING, MATERIAL_INVALID, ProblemDiagnostic,
+    ProblemSeverity, ProblemSize, SceneValidator, ScriptCheck, ValidationProblem, validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -287,6 +288,7 @@ pub fn asset_problems(
                 asset_kind: None,
                 parameter: None,
                 material: None,
+                size: None,
                 severity: ProblemSeverity::Warning,
                 message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
                 entity: Some(id),
@@ -315,6 +317,7 @@ pub fn asset_problems(
                     asset_kind: None,
                     parameter: None,
                     material: None,
+                    size: None,
                     severity: ProblemSeverity::Warning,
                     message: format!(
                         "{ident} (#{}) references missing {what} `{stem}.png` under `{}`.",
@@ -339,7 +342,9 @@ pub fn asset_problems(
 /// [`MATERIAL_INVALID`] problem. A shader or texture a material export accepts names
 /// ([`export::material_files`]) that export would not find is one [`MATERIAL_FILE_MISSING`]
 /// problem, unless one of the entity's components names the same file and it is reported as
-/// such.
+/// such. A file export would find but refuses as larger than it reads for that kind
+/// ([`export::over_cap`], export's own limits, from the file's metadata) is one
+/// [`ASSET_TOO_LARGE`] problem instead.
 fn missing_files(
     root: &Path,
     id: engine_scene::SceneEntityId,
@@ -360,6 +365,10 @@ fn missing_files(
                 continue;
             }
             if export::asset_is_file(root, &path) {
+                if let Some(size) = export::over_cap(root, &path, kind) {
+                    out.push(too_large(id, &path, kind, size, None));
+                    continue;
+                }
                 if kind == export::MATERIAL_ASSET {
                     match export::read_material_definition(root, &path) {
                         Ok(def) => named_by_materials.extend(
@@ -380,6 +389,7 @@ fn missing_files(
                             asset_kind: Some(kind),
                             parameter: None,
                             material: None,
+                            size: None,
                         }),
                         Err(None) => {}
                     }
@@ -404,11 +414,18 @@ fn missing_files(
                 asset_kind: Some(kind),
                 parameter: None,
                 material: None,
+                size: None,
             });
         }
     }
     for (material, kind, file) in named_by_materials {
-        if !seen.insert(file.clone()) || export::asset_is_file(root, &file) {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        if export::asset_is_file(root, &file) {
+            if let Some(size) = export::over_cap(root, &file, kind) {
+                out.push(too_large(id, &file, kind, size, Some(material)));
+            }
             continue;
         }
         out.push(ValidationProblem {
@@ -424,7 +441,49 @@ fn missing_files(
             asset_kind: Some(kind),
             parameter: None,
             material: Some(material),
+            size: None,
         });
+    }
+}
+
+/// One [`ASSET_TOO_LARGE`] problem: entity `id`'s `kind` file `path`, named by `material`
+/// when a material names it, is `size` = (bytes, export's limit).
+fn too_large(
+    id: engine_scene::SceneEntityId,
+    path: &str,
+    kind: &'static str,
+    (bytes, cap): (u64, u64),
+    material: Option<String>,
+) -> ValidationProblem {
+    let what = if kind == export::AUDIO_ASSET {
+        "sound"
+    } else {
+        kind
+    };
+    let (subject, fix) = match &material {
+        Some(m) => (
+            format!("material `{m}` names a {what} `{path}` that"),
+            "fix the material",
+        ),
+        None => (
+            format!("{what} `{path}`"),
+            "choose another in the Inspector",
+        ),
+    };
+    ValidationProblem {
+        severity: ProblemSeverity::Error,
+        message: format!(
+            "Entity #{}'s {subject} is {bytes} bytes, over export's {cap}-byte limit, so export refuses this map. Use a smaller file, or {fix}.",
+            id.0
+        ),
+        entity: Some(id),
+        asset_ref: Some(path.to_owned()),
+        code: Some(ASSET_TOO_LARGE),
+        diagnostic: None,
+        asset_kind: Some(kind),
+        parameter: None,
+        material,
+        size: Some(ProblemSize { bytes, cap }),
     }
 }
 

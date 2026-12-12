@@ -110,12 +110,24 @@ pub struct ValidationProblem {
     pub diagnostic: Option<ProblemDiagnostic>,
     /// For [`ASSET_MISSING`], the kind of file the entity names: `material`, `audio` or
     /// `image`; `material` for [`MATERIAL_INVALID`]; `shader` or `texture` for
-    /// [`MATERIAL_FILE_MISSING`].
+    /// [`MATERIAL_FILE_MISSING`]; any of these for [`ASSET_TOO_LARGE`].
     pub asset_kind: Option<&'static str>,
     /// For [`SCRIPT_PARAM_UNKNOWN`] and [`SCRIPT_PARAM_INVALID`], the parameter override.
     pub parameter: Option<ProblemParameter>,
-    /// For [`MATERIAL_FILE_MISSING`], the material file that names the missing file.
+    /// For [`MATERIAL_FILE_MISSING`], the material file that names the missing file; for
+    /// [`ASSET_TOO_LARGE`], the material that names the file, when a material does.
     pub material: Option<String>,
+    /// For [`ASSET_TOO_LARGE`], the file's size and export's limit for it.
+    pub size: Option<ProblemSize>,
+}
+
+/// A file's size and the most export reads for it, carried by a validation problem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProblemSize {
+    /// The file's length in bytes.
+    pub bytes: u64,
+    /// Export's limit for the file, in bytes.
+    pub cap: u64,
 }
 
 /// A behavior's parameter override that Play and export refuse, carried by a validation problem.
@@ -179,6 +191,12 @@ pub const MATERIAL_INVALID: &str = "scene.material_invalid";
 /// `asset_ref` is the missing file, `asset_kind` `shader` or `texture`, and `material` the
 /// material file that names it.
 pub const MATERIAL_FILE_MISSING: &str = "scene.material_file_missing";
+
+/// Problem code: a file one of an entity's components names, or that a material it names
+/// names, is larger than export reads for it, so export refuses the scene. `asset_ref` is the
+/// file, `asset_kind` its kind, `size` its size and export's limit, and `material` the
+/// material that names it, when one does.
+pub const ASSET_TOO_LARGE: &str = "scene.asset_too_large";
 
 /// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
 /// declare, so Play and export refuse the scene. `asset_ref` is the script, `parameter` the
@@ -291,6 +309,7 @@ pub fn script_problems(
             asset_kind: None,
             parameter: None,
             material: None,
+            size: None,
         });
     }
 }
@@ -330,6 +349,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     asset_kind: None,
                     parameter: None,
                     material: None,
+                    size: None,
                     severity: ProblemSeverity::Error,
                     message: format!("Entity {} references missing prefab `{pid}`", id.0),
                     entity: Some(id),
@@ -355,6 +375,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                         asset_kind: None,
                                         parameter: None,
                                         material: None,
+                                        size: None,
                                         severity: ProblemSeverity::Error,
                                         message: err.to_string(),
                                         entity: Some(id),
@@ -371,6 +392,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                 asset_kind: None,
                                 parameter: None,
                                 material: None,
+                                size: None,
                                 severity: ProblemSeverity::Error,
                                 message: format!(
                                     "Entity {} uses unregistered component `{comp_id}`",
@@ -388,6 +410,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     asset_kind: None,
                     parameter: None,
                     material: None,
+                    size: None,
                     severity: ProblemSeverity::Error,
                     message: err.to_string(),
                     entity: Some(id),

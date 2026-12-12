@@ -974,6 +974,30 @@ pub fn read_material_definition(
     material_definition(&bytes).map_err(Some)
 }
 
+/// The most export reads of a project file of `kind` (a [`component_files`] or
+/// [`material_files`] kind): [`MAX_MATERIAL_BYTES`] for a material definition, else
+/// [`MAX_ASSET_FILE_BYTES`], the limit export's reads and its final copy apply.
+pub fn file_cap(kind: &str) -> u64 {
+    if kind == MATERIAL_ASSET {
+        MAX_MATERIAL_BYTES
+    } else {
+        MAX_ASSET_FILE_BYTES
+    }
+}
+
+/// The size of `asset` in the project at `root` when it is larger than export reads for a
+/// file of `kind` ([`file_cap`]), with that limit; `None` when it is not, or when export
+/// would not find it. Reads only the file's metadata: export refuses a regular file whose
+/// length is over the limit, and resolution admits only regular files.
+pub fn over_cap(root: &Path, asset: &str, kind: &str) -> Option<(u64, u64)> {
+    let root = root.canonicalize().ok()?;
+    let len = fs::metadata(files::resolve(&root, asset, false).ok()?)
+        .ok()?
+        .len();
+    let cap = file_cap(kind);
+    (len > cap).then_some((len, cap))
+}
+
 /// A material's shader file.
 pub const SHADER_FILE: &str = "shader";
 /// One of a material's texture files.
