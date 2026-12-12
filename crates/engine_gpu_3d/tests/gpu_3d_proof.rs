@@ -22,14 +22,16 @@
 
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
-    AlphaMode3d, AnimationBlender3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
+    AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
+    BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
     CullObjectGpu3d, CullObjectTable3d, DebugLines3d, DebugView3d, DirectionalLight3d, DrawItem3d,
     Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput, IndirectBatch3d,
     InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshCollider3d, MeshData3d,
     MeshHandle3d, MeshInstance3d, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
-    PickTarget3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig,
-    Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d, SkinPalette3d, SpotLight3d,
-    TonemapMode, TwoBoneIk3d, Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
+    ParticleEmitter3dConfig, ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d,
+    PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2,
+    Skeleton3d, SkeletonDebugStyle3d, SkinPalette3d, SpotLight3d, TonemapMode, TrailPoint3d,
+    TwoBoneIk3d, Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
     encode_glb_with_morph_targets, encode_glb_with_textures, generate_articulated_pillar,
     generate_box, generate_brushed_stone_textures, generate_ground_plane,
     generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
@@ -273,6 +275,7 @@ fn build_showcase_scene(
         spot_lights: Vec::new(),
         fog: Fog3dSettings::default(),
         debug_lines: DebugLines3d::default(),
+        billboards: engine_gpu_3d::BillboardBatch3d::default(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -2637,6 +2640,222 @@ fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss()
     eprintln!(
         "[gpu_3d_proof] morph_targets_ok: backend={:?} lit_diff={lit_diff} shadow_diff={shadow_diff} normal_diff={normal_diff} recovery_exact=true",
         gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live 3D billboards/particles proof (set ENGINE_GPU_TESTS=1 to run)");
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 256,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: true,
+            msaa_samples: 4,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let wall_mesh = renderer
+        .upload_mesh(&mut gpu, "bb_wall", &generate_box([1.8, 1.8, 0.25]))
+        .unwrap();
+
+    let build_scene =
+        |offset: [f64; 3], include_front_fx: bool, include_hidden_bb: bool| -> Scene3d {
+            let mut scene = Scene3d {
+                camera: Camera3d {
+                    position_world: [offset[0], offset[1] + 0.5, offset[2] + 6.5],
+                    target_world: [offset[0], offset[1] + 0.5, offset[2]],
+                    up: [0.0, 1.0, 0.0],
+                    fov_y_radians: 44.0_f32.to_radians(),
+                    near: 0.2,
+                    far: 60.0,
+                },
+                sky_horizon: [0.04, 0.05, 0.08],
+                sky_zenith: [0.02, 0.03, 0.06],
+                bloom_threshold: 0.9,
+                bloom_intensity: 0.45,
+                items: vec![DrawItem3d {
+                    mesh: wall_mesh,
+                    position_world: [offset[0], offset[1] + 0.5, offset[2]],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.08, 0.09, 0.12], 0.0, 0.9),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                }],
+                ..Scene3d::default()
+            };
+            if include_hidden_bb {
+                // Bright green billboard placed BEHIND the opaque wall at z = -1.5 must be occluded!
+                scene.billboards.push_billboard(Billboard3d {
+                    position_world: [offset[0], offset[1] + 0.5, offset[2] - 1.5],
+                    size: [1.4, 1.4],
+                    rotation_rad: 0.0,
+                    color_hdr: [0.05, 3.0, 0.10, 1.0],
+                    orientation: BillboardOrientation3d::Spherical,
+                    shape: BillboardShape3d::SoftDisk,
+                    blend: BillboardBlend3d::Additive,
+                });
+            }
+            if include_front_fx {
+                // 1. Deterministic fixed-tick 3D fire/spark particle fountain in front-left of wall.
+                let mut pool = ParticlePool3d::new(
+                    ParticleEmitter3dConfig {
+                        origin_world: [offset[0] - 1.2, offset[1] + 0.1, offset[2] + 1.4],
+                        spawn_radius: 0.15,
+                        direction: [0.0, 1.0, 0.0],
+                        cone_half_angle_rad: 0.35,
+                        speed_range: [1.2, 2.0],
+                        gravity: [0.0, -1.2, 0.0],
+                        drag: 0.2,
+                        lifetime_range_s: [0.8, 1.2],
+                        size_range: [0.42, 0.22],
+                        start_color_hdr: [2.8, 0.9, 0.15, 0.95],
+                        end_color_hdr: [1.4, 0.25, 0.05, 0.4],
+                        shape: BillboardShape3d::SparkStar,
+                        blend: BillboardBlend3d::Additive,
+                    },
+                    48,
+                    0x51A2_3400_BEEF_1234,
+                );
+                for _ in 0..25 {
+                    pool.step_tick(1.0 / 60.0, 2);
+                }
+                pool.emit_billboards(&mut scene.billboards);
+
+                // 2. Cylindrical alpha-blended cyan shockwave ring on the right.
+                scene.billboards.push_billboard(Billboard3d {
+                    position_world: [offset[0] + 1.15, offset[1] + 0.65, offset[2] + 1.4],
+                    size: [1.25, 1.25],
+                    rotation_rad: 0.0,
+                    color_hdr: [0.10, 1.25, 1.80, 0.92],
+                    orientation: BillboardOrientation3d::CylindricalY,
+                    shape: BillboardShape3d::Ring,
+                    blend: BillboardBlend3d::Alpha,
+                });
+
+                // 3. View-aligned HDR magenta ribbon trail sweeping across center-front.
+                scene.billboards.push_trail(RibbonTrail3d {
+                    points: vec![
+                        TrailPoint3d {
+                            position_world: [offset[0] - 0.8, offset[1] - 0.4, offset[2] + 1.6],
+                            width: 0.28,
+                            color_hdr: [2.2, 0.15, 2.0, 0.95],
+                        },
+                        TrailPoint3d {
+                            position_world: [offset[0], offset[1] + 0.35, offset[2] + 1.6],
+                            width: 0.34,
+                            color_hdr: [2.5, 0.20, 2.3, 0.95],
+                        },
+                        TrailPoint3d {
+                            position_world: [offset[0] + 0.9, offset[1] - 0.2, offset[2] + 1.6],
+                            width: 0.20,
+                            color_hdr: [2.0, 0.15, 1.8, 0.85],
+                        },
+                    ],
+                    blend: BillboardBlend3d::Additive,
+                    soft_edges: true,
+                });
+            }
+            scene
+        };
+
+    // 1. Billboard behind opaque wall must produce ZERO bright green pixels (depth-tested!).
+    let (hidden_stats, _) = renderer
+        .render_frame(&mut gpu, &build_scene([0.0, 0.0, 0.0], false, true), None)
+        .unwrap();
+    assert_eq!(hidden_stats.billboard_quads_drawn, 1);
+    let hidden_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let occluded_green_px = hidden_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > 120 && px[1] > px[0].saturating_add(50))
+        .count();
+    assert_eq!(
+        occluded_green_px, 0,
+        "billboard behind opaque wall must be occluded by depth buffer, got {occluded_green_px}"
+    );
+
+    // 2. Visible particle fountain + cylindrical ring + magenta ribbon trail render cleanly!
+    let (fx_stats, _) = renderer
+        .render_frame(&mut gpu, &build_scene([0.0, 0.0, 0.0], true, false), None)
+        .unwrap();
+    assert!(
+        fx_stats.billboard_quads_drawn >= 20,
+        "expected >= 20 billboard/trail quads, got {}",
+        fx_stats.billboard_quads_drawn
+    );
+    let fx_origin_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let warm_spark_px = fx_origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 160 && px[0] > px[2].saturating_add(60))
+        .count();
+    let cyan_ring_px = fx_origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[2] > 140 && px[1] > 110 && px[2] > px[0].saturating_add(60))
+        .count();
+    let magenta_trail_px = fx_origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 140 && px[2] > 130 && px[0] > px[1].saturating_add(50))
+        .count();
+    assert!(
+        warm_spark_px > 200 && cyan_ring_px > 120 && magenta_trail_px > 120,
+        "expected bright sparks ({warm_spark_px}), cyan ring ({cyan_ring_px}), and magenta trail ({magenta_trail_px})"
+    );
+
+    // 3. +100 km world shift renders 100% bit-identically (max_diff == 0)!
+    let shift = [100_000.0, -5_000.0, 100_000.0];
+    let _ = renderer
+        .render_frame(&mut gpu, &build_scene(shift, true, false), None)
+        .unwrap();
+    let fx_far_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_far_diff = fx_origin_rgba
+        .iter()
+        .zip(fx_far_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_far_diff, 0,
+        "3D billboards/particles/trails at +100 km must be bit-identical to origin, got max_diff={max_far_diff}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] particles_trails_ok: backend={:?} quads={} occluded_green_px=0 sparks={warm_spark_px} ring={cyan_ring_px} trail={magenta_trail_px} 100km_exact=true",
+        gpu.capabilities().backend,
+        fx_stats.billboard_quads_drawn,
     );
 
     renderer.destroy(&mut gpu).unwrap();

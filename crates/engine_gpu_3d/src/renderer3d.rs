@@ -42,6 +42,9 @@ use crate::ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
     ShIrradianceL2,
 };
+use crate::particles3d::{
+    BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
+};
 use crate::skinning::SkinPalette3d;
 use crate::ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
@@ -647,6 +650,8 @@ pub struct Scene3d {
     pub fog: Fog3dSettings,
     /// Optional camera-relative `f64` 3D debug lines, wireframes, skeletons, and gizmos.
     pub debug_lines: DebugLines3d,
+    /// Optional camera-relative `f64` 3D billboards, particles, and view-aligned ribbon trails.
+    pub billboards: BillboardBatch3d,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -678,6 +683,7 @@ impl Default for Scene3d {
             spot_lights: Vec::new(),
             fog: Fog3dSettings::default(),
             debug_lines: DebugLines3d::default(),
+            billboards: BillboardBatch3d::default(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -783,6 +789,8 @@ pub struct Frame3dStats {
     pub instanced_instances_culled: u32,
     /// Total 3D debug line segments rendered across depth-tested and X-ray overlay batches.
     pub debug_line_segments_drawn: u32,
+    /// Total 3D billboard & ribbon trail quads rendered across alpha and additive batches.
+    pub billboard_quads_drawn: u32,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -2396,6 +2404,7 @@ pub struct Renderer3d {
     tonemap_uniform_buf: BufferHandle,
     instance_ring: DynamicBufferRing,
     debug_line_ring: DynamicBufferRing,
+    billboard_ring: DynamicBufferRing,
 
     // Pipelines & Bind Groups
     shadow_bgl_frame: engine_gpu::BindGroupLayoutHandle,
@@ -2430,6 +2439,9 @@ pub struct Renderer3d {
     debug_line_shader: ShaderHandle,
     debug_line_depth_pipeline: RenderPipelineHandle,
     debug_line_overlay_pipeline: RenderPipelineHandle,
+    billboard_shader: ShaderHandle,
+    billboard_alpha_pipeline: RenderPipelineHandle,
+    billboard_additive_pipeline: RenderPipelineHandle,
 
     tonemap_bgl: engine_gpu::BindGroupLayoutHandle,
     tonemap_bg: BindGroupHandle,
@@ -2839,6 +2851,15 @@ impl Renderer3d {
             gpu,
             &BufferRingDesc {
                 label: "renderer3d_debug_line_ring".to_owned(),
+                bytes_per_frame: 256 * 1024,
+                frames_in_flight: 3,
+                usage: BufferUsage::VERTEX,
+            },
+        )?;
+        let billboard_ring = DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "renderer3d_billboard_ring".to_owned(),
                 bytes_per_frame: 256 * 1024,
                 frames_in_flight: 3,
                 usage: BufferUsage::VERTEX,
@@ -4431,6 +4452,52 @@ impl Renderer3d {
             cull_mode: CullMode::None,
             sample_count: active_msaa_samples,
         })?;
+        let billboard_shader = gpu.create_shader(&ShaderDesc {
+            label: "billboards_3d".to_owned(),
+            wgsl: BILLBOARD_3D_WGSL.to_owned(),
+        })?;
+        let billboard_alpha_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "billboard_alpha_pipeline_3d".to_owned(),
+            shader: billboard_shader,
+            vertex_entry: "vs_billboard_3d".to_owned(),
+            fragment_entry: Some("fs_billboard_3d".to_owned()),
+            bind_group_layouts: vec![debug_line_bgl],
+            vertex_buffers: vec![BillboardVertex3d::layout()],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::PremultipliedAlpha,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: false,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: active_msaa_samples,
+        })?;
+        let billboard_additive_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "billboard_additive_pipeline_3d".to_owned(),
+            shader: billboard_shader,
+            vertex_entry: "vs_billboard_3d".to_owned(),
+            fragment_entry: Some("fs_billboard_3d".to_owned()),
+            bind_group_layouts: vec![debug_line_bgl],
+            vertex_buffers: vec![BillboardVertex3d::layout()],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::Additive,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: false,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: active_msaa_samples,
+        })?;
 
         // 9. Declared TonemapPass pipelines (HDR + optional bloom -> LDR offscreen + swapchain)
         let tonemap_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -4579,6 +4646,7 @@ impl Renderer3d {
             tonemap_uniform_buf,
             instance_ring,
             debug_line_ring,
+            billboard_ring,
             shadow_bgl_frame,
             shadow_bg_c0,
             shadow_bg_c1,
@@ -4607,6 +4675,9 @@ impl Renderer3d {
             debug_line_shader,
             debug_line_depth_pipeline,
             debug_line_overlay_pipeline,
+            billboard_shader,
+            billboard_alpha_pipeline,
+            billboard_additive_pipeline,
             tonemap_bgl,
             tonemap_bg,
             tonemap_shader,
@@ -5757,6 +5828,36 @@ impl Renderer3d {
         )
         .unwrap_or(0);
 
+        // 2c. Upload camera-relative f64 3D billboards & ribbon trails (alpha + additive).
+        self.billboard_ring.begin_frame();
+        let max_bb_quads = usize::try_from(MAX_BILLBOARD_QUADS_3D).unwrap_or(1024);
+        let (bb_alpha_verts, bb_add_verts) = if scene.billboards.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            scene.billboards.build_vertices(&scene.camera, max_bb_quads)
+        };
+        let bb_alpha_slice = if !bb_alpha_verts.is_empty() {
+            Some((
+                self.billboard_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&bb_alpha_verts))?,
+                u32::try_from(bb_alpha_verts.len()).unwrap_or(0),
+            ))
+        } else {
+            None
+        };
+        let bb_add_slice = if !bb_add_verts.is_empty() {
+            Some((
+                self.billboard_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&bb_add_verts))?,
+                u32::try_from(bb_add_verts.len()).unwrap_or(0),
+            ))
+        } else {
+            None
+        };
+        let billboard_quads_drawn =
+            u32::try_from((bb_alpha_verts.len() / 6).saturating_add(bb_add_verts.len() / 6))
+                .unwrap_or(0);
+
         // 3. Upload FrameUniform3d, SkyUniform3d, BloomUniform3d, TonemapUniform3d
         let shadows_enabled = self.config.enable_shadows
             && matches!(
@@ -6636,6 +6737,32 @@ impl Renderer3d {
                 }
             }
 
+            // Camera-relative f64 3D billboards, particles & ribbon trails (depth-tested HDR MSAA)
+            if !scene.debug_view.is_diagnostic() {
+                if let Some((slice, vert_count)) = bb_alpha_slice {
+                    pass.set_pipeline(self.billboard_alpha_pipeline)?;
+                    pass.set_bind_group(0, self.debug_line_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        slice.buffer,
+                        slice.offset,
+                        Some(slice.size_bytes),
+                    )?;
+                    pass.draw(0..vert_count, 0..1);
+                }
+                if let Some((slice, vert_count)) = bb_add_slice {
+                    pass.set_pipeline(self.billboard_additive_pipeline)?;
+                    pass.set_bind_group(0, self.debug_line_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        slice.buffer,
+                        slice.offset,
+                        Some(slice.size_bytes),
+                    )?;
+                    pass.draw(0..vert_count, 0..1);
+                }
+            }
+
             // Camera-relative f64 3D debug lines, wireframes, skeletons & X-ray gizmo overlays
             if let Some((slice, vert_count)) = debug_depth_slice {
                 pass.set_pipeline(self.debug_line_depth_pipeline)?;
@@ -6917,6 +7044,7 @@ impl Renderer3d {
                 instanced_instances_drawn,
                 instanced_instances_culled,
                 debug_line_segments_drawn,
+                billboard_quads_drawn,
                 material_bind_group_switches,
                 active_features,
             },
@@ -7007,6 +7135,9 @@ impl Renderer3d {
             gpu.destroy_texture(s.prepass_tex)?;
             gpu.destroy_sampler(s.nearest_sampler)?;
         }
+        gpu.destroy_render_pipeline(self.billboard_additive_pipeline)?;
+        gpu.destroy_render_pipeline(self.billboard_alpha_pipeline)?;
+        gpu.destroy_shader(self.billboard_shader)?;
         gpu.destroy_render_pipeline(self.debug_line_overlay_pipeline)?;
         gpu.destroy_render_pipeline(self.debug_line_depth_pipeline)?;
         gpu.destroy_shader(self.debug_line_shader)?;
@@ -7044,6 +7175,7 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.object_bg)?;
         gpu.destroy_bind_group_layout(self.object_bgl)?;
 
+        self.billboard_ring.destroy(gpu)?;
         self.debug_line_ring.destroy(gpu)?;
         self.instance_ring.destroy(gpu)?;
         gpu.destroy_buffer(self.tonemap_uniform_buf)?;
@@ -7348,6 +7480,21 @@ mod shader_contract_tests {
         })
         .expect("debug_lines_3d must validate for GLSL ES 3.00");
         debug_line_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+
+        let billboard_val = validate_contract(&ShaderContract {
+            name: "billboards_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: BILLBOARD_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_billboard_3d"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_billboard_3d"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("billboards_3d must validate for GLSL ES 3.00");
+        billboard_val
             .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
             .unwrap();
 

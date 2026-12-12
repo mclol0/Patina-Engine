@@ -42,6 +42,7 @@ pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
 pub mod morph;
+pub mod particles3d;
 pub mod picking;
 pub mod renderer3d;
 pub mod skinning;
@@ -82,6 +83,11 @@ pub use ibl::{
 };
 pub use morph::{
     MAX_MORPH_TARGETS_3D, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
+};
+pub use particles3d::{
+    BILLBOARD_3D_WGSL, Billboard3d, BillboardBatch3d, BillboardBlend3d, BillboardOrientation3d,
+    BillboardShape3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D, Particle3d,
+    ParticleEmitter3dConfig, ParticlePool3d, RibbonTrail3d, TrailPoint3d,
 };
 pub use picking::{
     ANALYTIC_TRIANGLE_INDEX, Aabb3d, MeshCollider3d, PickTarget3d, Ray3d, RayHit3d, ScenePickHit3d,

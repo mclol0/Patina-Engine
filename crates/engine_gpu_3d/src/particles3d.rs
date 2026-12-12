@@ -1,0 +1,826 @@
+//! Camera-relative `f64` 3D billboards, view-aligned ribbon trails, and deterministic fixed-tick
+//! 3D particle pools rendered inside the Forward+ HDR MSAA pass.
+//!
+//! - **Camera-relative `f64` world positions:** billboards, trails, and particle emitters are
+//!   authored in double-precision world space and translated relative to [`Camera3d::position_world`]
+//!   before building `f32` quad vertices, preserving bit-exact rendering at `+100_000.0` m.
+//! - **Depth-tested HDR MSAA compositing:** renders directly inside `forward_plus_hdr_3d` with
+//!   `depth_write: false` and `CompareOp::LessEqual`, so particles occlude properly behind 3D
+//!   geometry, inherit MSAA 4×/1×, and drive HDR Bloom when `color_hdr` exceeds `1.0`.
+//! - **Zero-allocation fixed-tick determinism:** [`ParticlePool3d`] uses a fixed-width `u64`
+//!   Xorshift64* PRNG and exposes [`ParticlePool3d::state_digest_u64`] matching bit-for-bit
+//!   across 32-bit Wasm and 64-bit native targets.
+
+use bytemuck::{Pod, Zeroable};
+use engine_gpu::{VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode};
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+use crate::camera3d::Camera3d;
+
+/// Maximum billboard/trail quads emitted per frame into the per-frame `DynamicBufferRing`
+/// (`1024` quads × `6` verts × `40` bytes = `245,760` bytes `<= 256 KiB`).
+pub const MAX_BILLBOARD_QUADS_3D: u32 = 1024;
+
+/// Blend mode for 3D billboards, particles, and ribbon trails.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BillboardBlend3d {
+    /// Premultiplied alpha blending sorted back-to-front (smoke, dust, foliage, water, decals).
+    #[default]
+    Alpha,
+    /// Additive HDR light/glow blending (fire, sparks, magic, trails; naturally triggers Bloom).
+    Additive,
+}
+
+/// Camera-facing axis alignment for a [`Billboard3d`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BillboardOrientation3d {
+    /// Full spherical billboard aligned to camera right and camera up axes.
+    #[default]
+    Spherical,
+    /// Cylindrical Y-locked billboard facing the camera horizontally while staying upright (`+Y`).
+    CylindricalY,
+}
+
+/// Procedural fragment shape evaluated by [`BILLBOARD_3D_WGSL`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BillboardShape3d {
+    /// Crisp full quad (ideal for solid UI tags or hard-edged ribbons).
+    SolidQuad,
+    /// Smooth radial Gaussian-like soft disk (smoke, fire, orbs, soft aura).
+    #[default]
+    SoftDisk,
+    /// Bright circular core with 4-point star flare (sparks, stars, hit flashes).
+    SparkStar,
+    /// Smooth hollow radial shockwave ring.
+    Ring,
+}
+
+impl BillboardShape3d {
+    #[must_use]
+    const fn as_f32(self) -> f32 {
+        match self {
+            Self::SolidQuad => 0.0,
+            Self::SoftDisk => 1.0,
+            Self::SparkStar => 2.0,
+            Self::Ring => 3.0,
+        }
+    }
+}
+
+/// One camera-facing 3D billboard quad in double-precision world coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Billboard3d {
+    /// World-space center in `f64` meters.
+    pub position_world: [f64; 3],
+    /// World-space `[width, height]` in meters.
+    pub size: [f32; 2],
+    /// In-plane roll rotation in radians around the view axis.
+    pub rotation_rad: f32,
+    /// Linear HDR RGB color (`> 1.0` blooms) and opacity alpha (`0.0..=1.0`).
+    pub color_hdr: [f32; 4],
+    /// Spherical or cylindrical Y-axis camera alignment.
+    pub orientation: BillboardOrientation3d,
+    /// Procedural alpha/glow falloff profile.
+    pub shape: BillboardShape3d,
+    /// Alpha or additive HDR blending.
+    pub blend: BillboardBlend3d,
+}
+
+impl Default for Billboard3d {
+    fn default() -> Self {
+        Self {
+            position_world: [0.0, 0.0, 0.0],
+            size: [0.5, 0.5],
+            rotation_rad: 0.0,
+            color_hdr: [1.0, 1.0, 1.0, 1.0],
+            orientation: BillboardOrientation3d::Spherical,
+            shape: BillboardShape3d::SoftDisk,
+            blend: BillboardBlend3d::Alpha,
+        }
+    }
+}
+
+/// One control vertex along a view-aligned 3D [`RibbonTrail3d`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TrailPoint3d {
+    /// World-space sample position in `f64` meters.
+    pub position_world: [f64; 3],
+    /// Full ribbon width in world meters at this point.
+    pub width: f32,
+    /// Linear HDR RGB color and opacity alpha at this point.
+    pub color_hdr: [f32; 4],
+}
+
+/// View-aligned extruded 3D ribbon trail (weapon arcs, projectiles, vehicle contrails).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RibbonTrail3d {
+    /// Ordered trail spine points (oldest to newest; requires `>= 2` points to emit quads).
+    pub points: Vec<TrailPoint3d>,
+    /// Alpha or additive HDR blending.
+    pub blend: BillboardBlend3d,
+    /// When `true`, softens cross-width ribbon edges with a smooth sine profile.
+    pub soft_edges: bool,
+}
+
+/// Per-frame container of 3D billboards and ribbon trails submitted on [`crate::Scene3d::billboards`].
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct BillboardBatch3d {
+    /// Individual camera-facing billboards / particle quads.
+    pub quads: Vec<Billboard3d>,
+    /// View-aligned extruded 3D ribbon trails.
+    pub trails: Vec<RibbonTrail3d>,
+}
+
+impl BillboardBatch3d {
+    /// Removes all queued billboards and trails.
+    pub fn clear(&mut self) {
+        self.quads.clear();
+        self.trails.clear();
+    }
+
+    /// Returns `true` when no billboards or ribbon trails are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.quads.is_empty() && self.trails.is_empty()
+    }
+
+    /// Appends a single [`Billboard3d`] to the frame batch.
+    pub fn push_billboard(&mut self, billboard: Billboard3d) {
+        self.quads.push(billboard);
+    }
+
+    /// Appends a [`RibbonTrail3d`] to the frame batch.
+    pub fn push_trail(&mut self, trail: RibbonTrail3d) {
+        self.trails.push(trail);
+    }
+
+    /// Builds camera-relative GPU vertices `(alpha_verts, additive_verts)` up to `max_quads`.
+    ///
+    /// Alpha billboards are deterministically sorted back-to-front by camera-relative squared
+    /// distance; additive billboards preserve submission order.
+    #[must_use]
+    pub fn build_vertices(
+        &self,
+        camera: &Camera3d,
+        max_quads: usize,
+    ) -> (Vec<BillboardVertex3d>, Vec<BillboardVertex3d>) {
+        let (cam_right, cam_up, cam_fwd) = camera.basis_vectors();
+        let mut alpha_order: Vec<(usize, f32)> = Vec::new();
+        let mut additive_indices: Vec<usize> = Vec::new();
+        for (i, bb) in self.quads.iter().enumerate() {
+            match bb.blend {
+                BillboardBlend3d::Alpha => {
+                    let rel = camera.relative_position(bb.position_world);
+                    alpha_order.push((i, rel.length_squared()));
+                }
+                BillboardBlend3d::Additive => additive_indices.push(i),
+            }
+        }
+        // Back-to-front deterministic sort for alpha quads.
+        alpha_order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut alpha_verts = Vec::new();
+        let mut additive_verts = Vec::new();
+        let mut emitted_quads = 0usize;
+
+        let push_billboard_quad = |bb: &Billboard3d, out: &mut Vec<BillboardVertex3d>| {
+            let center = camera.relative_position(bb.position_world);
+            let (base_r, base_u) = match bb.orientation {
+                BillboardOrientation3d::Spherical => (cam_right, cam_up),
+                BillboardOrientation3d::CylindricalY => {
+                    let to_cam_xz = Vec3::new(-center.x, 0.0, -center.z);
+                    let fwd_xz = if to_cam_xz.length_squared() > 1e-6 {
+                        to_cam_xz.normalize()
+                    } else {
+                        Vec3::new(-cam_fwd.x, 0.0, -cam_fwd.z).normalize_or(Vec3::Z)
+                    };
+                    let right_xz = Vec3::Y.cross(fwd_xz).normalize_or(cam_right);
+                    (right_xz, Vec3::Y)
+                }
+            };
+            let (s, c) = bb.rotation_rad.sin_cos();
+            let axis_r = (base_r * c + base_u * s) * (bb.size[0].max(0.001) * 0.5);
+            let axis_u = (-base_r * s + base_u * c) * (bb.size[1].max(0.001) * 0.5);
+
+            let p00 = center - axis_r - axis_u;
+            let p10 = center + axis_r - axis_u;
+            let p11 = center + axis_r + axis_u;
+            let p01 = center - axis_r + axis_u;
+            let shape = bb.shape.as_f32();
+            let col = bb.color_hdr;
+
+            let v00 = BillboardVertex3d {
+                position: p00.to_array(),
+                uv_shape: [0.0, 1.0, shape],
+                color_hdr: col,
+            };
+            let v10 = BillboardVertex3d {
+                position: p10.to_array(),
+                uv_shape: [1.0, 1.0, shape],
+                color_hdr: col,
+            };
+            let v11 = BillboardVertex3d {
+                position: p11.to_array(),
+                uv_shape: [1.0, 0.0, shape],
+                color_hdr: col,
+            };
+            let v01 = BillboardVertex3d {
+                position: p01.to_array(),
+                uv_shape: [0.0, 0.0, shape],
+                color_hdr: col,
+            };
+            out.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+        };
+
+        for (i, _) in alpha_order {
+            if emitted_quads >= max_quads {
+                break;
+            }
+            push_billboard_quad(&self.quads[i], &mut alpha_verts);
+            emitted_quads += 1;
+        }
+        for i in additive_indices {
+            if emitted_quads >= max_quads {
+                break;
+            }
+            push_billboard_quad(&self.quads[i], &mut additive_verts);
+            emitted_quads += 1;
+        }
+
+        // Extrude view-aligned ribbon trails.
+        for trail in &self.trails {
+            if trail.points.len() < 2 || emitted_quads >= max_quads {
+                continue;
+            }
+            let out = match trail.blend {
+                BillboardBlend3d::Alpha => &mut alpha_verts,
+                BillboardBlend3d::Additive => &mut additive_verts,
+            };
+            let shape = if trail.soft_edges { 4.0 } else { 0.0 };
+            let rel_pts: Vec<Vec3> = trail
+                .points
+                .iter()
+                .map(|p| camera.relative_position(p.position_world))
+                .collect();
+            let seg_total = trail.points.len() - 1;
+            let inv_segs = 1.0 / f32::from(u16::try_from(seg_total).unwrap_or(1)).max(1.0);
+            let mut side_offsets = Vec::with_capacity(rel_pts.len());
+            for i in 0..rel_pts.len() {
+                let tangent = if i == 0 {
+                    rel_pts[1] - rel_pts[0]
+                } else if i + 1 == rel_pts.len() {
+                    rel_pts[i] - rel_pts[i - 1]
+                } else {
+                    rel_pts[i + 1] - rel_pts[i - 1]
+                };
+                let t_dir = tangent.normalize_or(cam_right);
+                let to_cam = (-rel_pts[i]).normalize_or(-cam_fwd);
+                let side = t_dir
+                    .cross(to_cam)
+                    .try_normalize()
+                    .unwrap_or_else(|| t_dir.cross(cam_up).normalize_or(cam_right));
+                side_offsets.push(side * (trail.points[i].width.max(0.002) * 0.5));
+            }
+
+            for i in 0..seg_total {
+                if emitted_quads >= max_quads {
+                    break;
+                }
+                let u0 = f32::from(u16::try_from(i).unwrap_or(0)) * inv_segs;
+                let u1 = f32::from(u16::try_from(i + 1).unwrap_or(1)) * inv_segs;
+                let p0_l = rel_pts[i] - side_offsets[i];
+                let p0_r = rel_pts[i] + side_offsets[i];
+                let p1_l = rel_pts[i + 1] - side_offsets[i + 1];
+                let p1_r = rel_pts[i + 1] + side_offsets[i + 1];
+                let c0 = trail.points[i].color_hdr;
+                let c1 = trail.points[i + 1].color_hdr;
+
+                let v0l = BillboardVertex3d {
+                    position: p0_l.to_array(),
+                    uv_shape: [u0, 0.0, shape],
+                    color_hdr: c0,
+                };
+                let v0r = BillboardVertex3d {
+                    position: p0_r.to_array(),
+                    uv_shape: [u0, 1.0, shape],
+                    color_hdr: c0,
+                };
+                let v1r = BillboardVertex3d {
+                    position: p1_r.to_array(),
+                    uv_shape: [u1, 1.0, shape],
+                    color_hdr: c1,
+                };
+                let v1l = BillboardVertex3d {
+                    position: p1_l.to_array(),
+                    uv_shape: [u1, 0.0, shape],
+                    color_hdr: c1,
+                };
+                out.extend_from_slice(&[v0l, v0r, v1r, v0l, v1r, v1l]);
+                emitted_quads += 1;
+            }
+        }
+
+        (alpha_verts, additive_verts)
+    }
+}
+
+/// GPU vertex for 3D billboards and ribbon trails (`40` bytes, `Pod`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+pub struct BillboardVertex3d {
+    /// Camera-relative 3D world position.
+    pub position: [f32; 3],
+    /// `[u, v, shape_id]` (`0`=SolidQuad, `1`=SoftDisk, `2`=SparkStar, `3`=Ring, `4`=SoftRibbonEdge).
+    pub uv_shape: [f32; 3],
+    /// Linear HDR RGB color and opacity alpha.
+    pub color_hdr: [f32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<BillboardVertex3d>() == 40);
+};
+
+impl BillboardVertex3d {
+    /// Vertex buffer layout matching [`BILLBOARD_3D_WGSL`] `@location(0..=2)`.
+    #[must_use]
+    pub fn layout() -> VertexBufferLayout {
+        VertexBufferLayout {
+            array_stride: 40,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        }
+    }
+}
+
+/// Configuration for a deterministic fixed-tick 3D [`ParticlePool3d`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParticleEmitter3dConfig {
+    /// Emitter origin in double-precision world coordinates.
+    pub origin_world: [f64; 3],
+    /// Spawn radius around `origin_world` in meters.
+    pub spawn_radius: f32,
+    /// Primary emission cone axis (normalized automatically).
+    pub direction: [f32; 3],
+    /// Half-angle of the emission cone in radians (`0.0..=PI`).
+    pub cone_half_angle_rad: f32,
+    /// `[min_speed, max_speed]` in meters/second.
+    pub speed_range: [f32; 2],
+    /// Constant world-space acceleration (e.g. `[0.0, -9.81, 0.0]` or buoyant `[0.0, 2.5, 0.0]`).
+    pub gravity: [f32; 3],
+    /// Linear velocity damping factor per second (`>= 0.0`).
+    pub drag: f32,
+    /// `[min_lifetime_s, max_lifetime_s]` in seconds.
+    pub lifetime_range_s: [f32; 2],
+    /// `[start_size, end_size]` in world meters.
+    pub size_range: [f32; 2],
+    /// Starting linear HDR RGBA color.
+    pub start_color_hdr: [f32; 4],
+    /// Ending linear HDR RGBA color.
+    pub end_color_hdr: [f32; 4],
+    /// Procedural particle shape.
+    pub shape: BillboardShape3d,
+    /// Particle blend mode (`Alpha` or `Additive`).
+    pub blend: BillboardBlend3d,
+}
+
+impl Default for ParticleEmitter3dConfig {
+    fn default() -> Self {
+        Self {
+            origin_world: [0.0, 0.0, 0.0],
+            spawn_radius: 0.15,
+            direction: [0.0, 1.0, 0.0],
+            cone_half_angle_rad: 0.45,
+            speed_range: [1.5, 3.2],
+            gravity: [0.0, -3.5, 0.0],
+            drag: 0.4,
+            lifetime_range_s: [0.6, 1.3],
+            size_range: [0.22, 0.04],
+            start_color_hdr: [2.4, 1.1, 0.25, 0.95],
+            end_color_hdr: [0.9, 0.18, 0.04, 0.0],
+            shape: BillboardShape3d::SoftDisk,
+            blend: BillboardBlend3d::Additive,
+        }
+    }
+}
+
+/// One live simulated 3D particle inside [`ParticlePool3d`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Particle3d {
+    /// Current double-precision world position.
+    pub position_world: [f64; 3],
+    /// Current velocity in meters/second.
+    pub velocity: [f32; 3],
+    /// Elapsed age in seconds.
+    pub age_s: f32,
+    /// Total lifetime in seconds.
+    pub lifetime_s: f32,
+    /// Current in-plane roll angle in radians.
+    pub rotation_rad: f32,
+    /// Angular spin velocity in radians/second.
+    pub spin_rad_s: f32,
+}
+
+/// Deterministic fixed-tick 3D particle emitter & pool using a fixed-width `u64` Xorshift64* PRNG.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParticlePool3d {
+    /// Emitter configuration.
+    pub config: ParticleEmitter3dConfig,
+    max_particles: u32,
+    rng_state: u64,
+    tick: u64,
+    particles: Vec<Particle3d>,
+}
+
+impl ParticlePool3d {
+    /// Creates a bounded deterministic [`ParticlePool3d`] with `seed` and `max_particles` cap.
+    #[must_use]
+    pub fn new(config: ParticleEmitter3dConfig, max_particles: u32, seed: u64) -> Self {
+        let cap = max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D);
+        let safe_seed = if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        };
+        Self {
+            config,
+            max_particles: cap,
+            rng_state: safe_seed,
+            tick: 0,
+            particles: Vec::with_capacity(usize::try_from(cap).unwrap_or(64)),
+        }
+    }
+
+    /// Number of currently active particles.
+    #[must_use]
+    pub fn active_count(&self) -> u32 {
+        u32::try_from(self.particles.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Total fixed simulation ticks stepped so far.
+    #[must_use]
+    pub const fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Read-only slice of live particles.
+    #[must_use]
+    pub fn particles(&self) -> &[Particle3d] {
+        &self.particles
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn next_unit_f32(&mut self) -> f32 {
+        // Upper 24 bits -> exact uniform [0.0, 1.0) IEEE-754 mantissa across 32/64-bit targets.
+        let top24 = u32::try_from(self.next_u64() >> 40).unwrap_or(0);
+        #[allow(clippy::cast_precision_loss)]
+        let val = (top24 as f32) * (1.0 / 16_777_216.0);
+        val
+    }
+
+    fn next_range(&mut self, lo: f32, hi: f32) -> f32 {
+        let a = lo.min(hi);
+        let b = lo.max(hi);
+        a + (b - a) * self.next_unit_f32()
+    }
+
+    /// Advances all live particles by `dt_s` seconds and spawns up to `emit_count` new particles.
+    pub fn step_tick(&mut self, dt_s: f32, emit_count: u32) {
+        let dt = dt_s.clamp(0.0, 0.25);
+        self.tick = self.tick.wrapping_add(1);
+        let damp = (1.0 - self.config.drag.max(0.0) * dt).clamp(0.0, 1.0);
+        let grav = self.config.gravity;
+
+        let mut write = 0usize;
+        for read in 0..self.particles.len() {
+            let mut p = self.particles[read];
+            p.age_s += dt;
+            if p.age_s >= p.lifetime_s {
+                continue;
+            }
+            p.velocity[0] = (p.velocity[0] + grav[0] * dt) * damp;
+            p.velocity[1] = (p.velocity[1] + grav[1] * dt) * damp;
+            p.velocity[2] = (p.velocity[2] + grav[2] * dt) * damp;
+            p.position_world[0] += f64::from(p.velocity[0] * dt);
+            p.position_world[1] += f64::from(p.velocity[1] * dt);
+            p.position_world[2] += f64::from(p.velocity[2] * dt);
+            p.rotation_rad += p.spin_rad_s * dt;
+            self.particles[write] = p;
+            write += 1;
+        }
+        self.particles.truncate(write);
+
+        let cap = usize::try_from(self.max_particles).unwrap_or(64);
+        let axis = Vec3::from_array(self.config.direction).normalize_or(Vec3::Y);
+        let helper = if axis.y.abs() < 0.99 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        let tangent = helper.cross(axis).normalize_or(Vec3::X);
+        let bitangent = axis.cross(tangent).normalize_or(Vec3::Z);
+        let max_cone = self
+            .config
+            .cone_half_angle_rad
+            .clamp(0.0, std::f32::consts::PI);
+
+        for _ in 0..emit_count {
+            if self.particles.len() >= cap {
+                break;
+            }
+            let az = self.next_unit_f32() * std::f32::consts::TAU;
+            let tilt = self.next_unit_f32().sqrt() * max_cone;
+            let (st, ct) = tilt.sin_cos();
+            let (sa, ca) = az.sin_cos();
+            let dir = (axis * ct + (tangent * ca + bitangent * sa) * st).normalize_or(axis);
+            let speed = self.next_range(self.config.speed_range[0], self.config.speed_range[1]);
+            let r_off = self.next_unit_f32() * self.config.spawn_radius.max(0.0);
+            let off_az = self.next_unit_f32() * std::f32::consts::TAU;
+            let (os, oc) = off_az.sin_cos();
+            let spawn_off = (tangent * oc + bitangent * os) * r_off;
+            let lifetime_s = self
+                .next_range(
+                    self.config.lifetime_range_s[0],
+                    self.config.lifetime_range_s[1],
+                )
+                .max(0.05);
+            let rot = self.next_unit_f32() * std::f32::consts::TAU;
+            let spin = self.next_range(-2.5, 2.5);
+            self.particles.push(Particle3d {
+                position_world: [
+                    self.config.origin_world[0] + f64::from(spawn_off.x),
+                    self.config.origin_world[1] + f64::from(spawn_off.y),
+                    self.config.origin_world[2] + f64::from(spawn_off.z),
+                ],
+                velocity: (dir * speed).to_array(),
+                age_s: 0.0,
+                lifetime_s,
+                rotation_rad: rot,
+                spin_rad_s: spin,
+            });
+        }
+    }
+
+    /// Emits all currently active particles into `out` as [`Billboard3d`] quads.
+    pub fn emit_billboards(&self, out: &mut BillboardBatch3d) {
+        let s0 = self.config.size_range[0].max(0.005);
+        let s1 = self.config.size_range[1].max(0.005);
+        let c0 = self.config.start_color_hdr;
+        let c1 = self.config.end_color_hdr;
+        for p in &self.particles {
+            let t = (p.age_s / p.lifetime_s.max(1e-5)).clamp(0.0, 1.0);
+            let sz = s0 + (s1 - s0) * t;
+            let color_hdr = [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+                (c0[3] + (c1[3] - c0[3]) * t).clamp(0.0, 1.0),
+            ];
+            out.push_billboard(Billboard3d {
+                position_world: p.position_world,
+                size: [sz, sz],
+                rotation_rad: p.rotation_rad,
+                color_hdr,
+                orientation: BillboardOrientation3d::Spherical,
+                shape: self.config.shape,
+                blend: self.config.blend,
+            });
+        }
+    }
+
+    /// Pointer-width-independent 64-bit FNV-1a digest of the simulation state.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix_bytes(&mut h, &self.tick.to_le_bytes());
+        mix_bytes(&mut h, &self.rng_state.to_le_bytes());
+        mix_bytes(&mut h, &self.active_count().to_le_bytes());
+        for p in &self.particles {
+            for &coord in &p.position_world {
+                let bits = if coord == 0.0 { 0u64 } else { coord.to_bits() };
+                mix_bytes(&mut h, &bits.to_le_bytes());
+            }
+            for f in [p.age_s, p.lifetime_s, p.rotation_rad] {
+                let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
+                mix_bytes(&mut h, &bits.to_le_bytes());
+            }
+        }
+        h
+    }
+}
+
+/// Camera-relative HDR 3D billboard & ribbon trail shader (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean).
+///
+/// Outputs premultiplied HDR color `(rgb * alpha * hdr_encode_scale, alpha)` so a single fragment
+/// shader cleanly drives both `BlendMode::PremultipliedAlpha` and `BlendMode::Additive`.
+pub const BILLBOARD_3D_WGSL: &str = r#"
+struct FrameUniform3d {
+    view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    light_view_proj_near: mat4x4<f32>,
+    light_view_proj_far: mat4x4<f32>,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_shadow: vec4<f32>,
+    sky_horizon_near: vec4<f32>,
+    sky_zenith_far: vec4<f32>,
+    ground_ambient_hdr_scale: vec4<f32>,
+    viewport_cluster: vec4<f32>,
+    counts: vec4<u32>,
+    debug_params: vec4<f32>,
+    csm_params: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_sun_scatter: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameUniform3d;
+
+struct BillboardVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv_shape: vec3<f32>,
+    @location(1) color_hdr: vec4<f32>,
+};
+
+@vertex
+fn vs_billboard_3d(
+    @location(0) position: vec3<f32>,
+    @location(1) uv_shape: vec3<f32>,
+    @location(2) color_hdr: vec4<f32>,
+) -> BillboardVsOut {
+    var out: BillboardVsOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(position, 1.0);
+    out.uv_shape = uv_shape;
+    out.color_hdr = color_hdr;
+    return out;
+}
+
+@fragment
+fn fs_billboard_3d(in: BillboardVsOut) -> @location(0) vec4<f32> {
+    let uv = in.uv_shape.xy;
+    let shape = in.uv_shape.z;
+    let p = uv * 2.0 - vec2<f32>(1.0, 1.0);
+    let r = length(p);
+
+    var mask = 1.0;
+    if (shape > 3.5) {
+        // SoftRibbonEdge (4.0): smooth sine profile across ribbon width uv.y.
+        mask = sin(clamp(uv.y, 0.0, 1.0) * 3.14159265);
+    } else if (shape > 2.5) {
+        // Ring (3.0): smooth hollow shockwave band around radius 0.72.
+        let band = abs(r - 0.72);
+        mask = 1.0 - smoothstep(0.06, 0.24, band);
+    } else if (shape > 1.5) {
+        // SparkStar (2.0): hot circular core + 4-axis flare rays.
+        let core = pow(clamp(1.0 - r * 1.15, 0.0, 1.0), 2.2);
+        let ray_x = clamp(1.0 - abs(p.y) * 5.0, 0.0, 1.0) * clamp(1.0 - abs(p.x), 0.0, 1.0);
+        let ray_y = clamp(1.0 - abs(p.x) * 5.0, 0.0, 1.0) * clamp(1.0 - abs(p.y), 0.0, 1.0);
+        mask = clamp(max(core, (ray_x + ray_y) * 0.75), 0.0, 1.0);
+    } else if (shape > 0.5) {
+        // SoftDisk (1.0): smooth radial falloff disk.
+        let edge = clamp(1.0 - r, 0.0, 1.0);
+        mask = edge * edge * (3.0 - 2.0 * edge);
+    }
+
+    let alpha = clamp(in.color_hdr.a * mask, 0.0, 1.0);
+    if (alpha <= 0.002) {
+        discard;
+    }
+    let hdr_scale = max(frame.ground_ambient_hdr_scale.w, 1e-4);
+    let rgb = max(in.color_hdr.rgb, vec3<f32>(0.0)) * (alpha * hdr_scale);
+    return vec4<f32>(rgb, alpha);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn particle_pool_is_deterministic_bounded_and_100km_billboard_invariant() {
+        let cfg = ParticleEmitter3dConfig::default();
+        let mut pool_a = ParticlePool3d::new(cfg, 64, 0xCAFE_BABE_1234_5678);
+        let mut pool_b = ParticlePool3d::new(cfg, 64, 0xCAFE_BABE_1234_5678);
+        for _ in 0..45 {
+            pool_a.step_tick(1.0 / 60.0, 3);
+            pool_b.step_tick(1.0 / 60.0, 3);
+        }
+        assert_eq!(pool_a.tick(), 45);
+        assert_eq!(pool_a.active_count(), pool_b.active_count());
+        assert!(pool_a.active_count() > 20 && pool_a.active_count() <= 64);
+        assert_eq!(pool_a.state_digest_u64(), pool_b.state_digest_u64());
+
+        // Shifted +100 km camera & billboards produce bit-identical GPU vertices!
+        let shift = [100_000.0, -5_000.0, 100_000.0];
+        let cam0 = Camera3d::default();
+        let cam_far = Camera3d {
+            position_world: [
+                cam0.position_world[0] + shift[0],
+                cam0.position_world[1] + shift[1],
+                cam0.position_world[2] + shift[2],
+            ],
+            target_world: [
+                cam0.target_world[0] + shift[0],
+                cam0.target_world[1] + shift[1],
+                cam0.target_world[2] + shift[2],
+            ],
+            ..cam0
+        };
+
+        let mut batch0 = BillboardBatch3d::default();
+        let mut batch_far = BillboardBatch3d::default();
+        batch0.push_billboard(Billboard3d {
+            position_world: [0.0, 1.0, 0.0],
+            size: [0.8, 0.8],
+            color_hdr: [0.2, 0.8, 1.0, 0.7],
+            blend: BillboardBlend3d::Alpha,
+            ..Billboard3d::default()
+        });
+        batch_far.push_billboard(Billboard3d {
+            position_world: [shift[0], 1.0 + shift[1], shift[2]],
+            size: [0.8, 0.8],
+            color_hdr: [0.2, 0.8, 1.0, 0.7],
+            blend: BillboardBlend3d::Alpha,
+            ..Billboard3d::default()
+        });
+        batch0.push_trail(RibbonTrail3d {
+            points: vec![
+                TrailPoint3d {
+                    position_world: [-1.0, 0.5, 0.0],
+                    width: 0.25,
+                    color_hdr: [1.0, 0.4, 0.1, 0.9],
+                },
+                TrailPoint3d {
+                    position_world: [0.0, 1.2, 0.0],
+                    width: 0.18,
+                    color_hdr: [1.5, 0.8, 0.2, 0.9],
+                },
+                TrailPoint3d {
+                    position_world: [1.0, 0.7, 0.0],
+                    width: 0.08,
+                    color_hdr: [2.0, 1.2, 0.4, 0.5],
+                },
+            ],
+            blend: BillboardBlend3d::Additive,
+            soft_edges: true,
+        });
+        batch_far.push_trail(RibbonTrail3d {
+            points: vec![
+                TrailPoint3d {
+                    position_world: [-1.0 + shift[0], 0.5 + shift[1], shift[2]],
+                    width: 0.25,
+                    color_hdr: [1.0, 0.4, 0.1, 0.9],
+                },
+                TrailPoint3d {
+                    position_world: [shift[0], 1.2 + shift[1], shift[2]],
+                    width: 0.18,
+                    color_hdr: [1.5, 0.8, 0.2, 0.9],
+                },
+                TrailPoint3d {
+                    position_world: [1.0 + shift[0], 0.7 + shift[1], shift[2]],
+                    width: 0.08,
+                    color_hdr: [2.0, 1.2, 0.4, 0.5],
+                },
+            ],
+            blend: BillboardBlend3d::Additive,
+            soft_edges: true,
+        });
+
+        let (a0, add0) = batch0.build_vertices(&cam0, 1024);
+        let (af, addf) = batch_far.build_vertices(&cam_far, 1024);
+        assert_eq!(a0.len(), 6);
+        assert_eq!(add0.len(), 12);
+        assert_eq!(a0, af);
+        assert_eq!(add0, addf);
+    }
+}
