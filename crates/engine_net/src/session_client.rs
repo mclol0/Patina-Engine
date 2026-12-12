@@ -124,6 +124,7 @@ impl SessionClient {
                     self.on_message(transport, *lane, payload, now_ms, out);
                 }
                 TransportEvent::Disconnected { reason, .. } => {
+                    self.refused_by_close(reason, out);
                     out.push(SessionEvent::Disconnected {
                         reason: reason.clone(),
                     });
@@ -184,6 +185,28 @@ impl SessionClient {
         }
     }
 
+    /// A server refuses with `Reject` and closes at once, giving "rejected: <code>: <detail>"
+    /// as the close reason. If the close overtook the `Reject`, report the refusal from the
+    /// reason, so the caller can act on it (a refused resume falls back to a fresh join).
+    fn refused_by_close(&mut self, reason: &str, out: &mut Vec<SessionEvent>) {
+        if self.is_active() || self.session.state == SessionState::Failed {
+            return;
+        }
+        let Some((_, refusal)) = reason.split_once("rejected: ") else {
+            return;
+        };
+        let (name, detail) = refusal.split_once(": ").unwrap_or((refusal, ""));
+        let Some(code) = RejectCode::from_name(name.trim()) else {
+            return;
+        };
+        self.session.state = SessionState::Failed;
+        self.session.last_reject = Some((code, detail.to_owned()));
+        out.push(SessionEvent::Rejected {
+            code: Some(code),
+            detail: detail.to_owned(),
+        });
+    }
+
     /// Send one input frame for `tick` on the unreliable input lane.
     ///
     /// # Errors
@@ -215,5 +238,66 @@ impl SessionClient {
             detail: "the transport has not reported a connection yet".into(),
         })?;
         transport.send(server, lane, &message.encode()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_transport::memory_pair;
+
+    const TARGET: SessionTarget = SessionTarget {
+        schema_hash: 1,
+        content_hash: 2,
+        mode_id: 0,
+    };
+
+    fn closed_with(reason: &str) -> Vec<SessionEvent> {
+        let (mut server, mut player) = memory_pair("local");
+        let mut client = SessionClient::resuming(TARGET, [7; 16], [1; 16]);
+        let mut events = Vec::new();
+        client.poll(&mut player, 0, &mut events);
+        // The server's Reject was lost; only its close reason arrives.
+        server.disconnect(PeerId(1), reason);
+        client.poll(&mut player, 0, &mut events);
+        events
+    }
+
+    #[test]
+    fn a_refusal_carried_only_by_the_close_reason_is_reported() {
+        let events = closed_with(
+            "QUIC connection closed: rejected: resume_invalid: Invalid or expired resume token",
+        );
+        assert_eq!(
+            events,
+            [
+                SessionEvent::Rejected {
+                    code: Some(RejectCode::ResumeInvalid),
+                    detail: "Invalid or expired resume token".into(),
+                },
+                SessionEvent::Disconnected {
+                    reason: "QUIC connection closed: rejected: resume_invalid: Invalid or \
+                             expired resume token"
+                        .into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn other_closes_are_only_disconnects() {
+        for reason in [
+            "QUIC connection closed",
+            "rejected: no_such_code: x",
+            "session handshake timed out",
+        ] {
+            let events = closed_with(reason);
+            assert!(
+                events
+                    .iter()
+                    .all(|e| matches!(e, SessionEvent::Disconnected { .. })),
+                "{reason}: {events:?}"
+            );
+        }
     }
 }

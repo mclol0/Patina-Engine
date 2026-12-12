@@ -314,9 +314,15 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   - Server tick **p50/p95/p99 = 118/259/369 µs**, 0 anomalies, journal replay verified.
   - QUIC state delay p99: clean 169 ms, broadband 406 ms, wifi 333 ms, mobile 783 ms, bad 3.7 s.
   - WebSocket bots never dropped; after an outage the server still sends the backlog (p99 13.6 s).
-  - **Known problem:** QUIC bots took from about 2 minutes to over 20 minutes to rejoin after
-    an outage, while reconnects closed about once a second and the server's rate-limited count
-    rose. Under investigation.
+  - **Slow QUIC rejoin, found here and fixed:** QUIC bots took from about 2 minutes to over 20
+    minutes to rejoin after an outage, while their reconnects closed about once a second. A
+    refused handshake (here, a resume whose single-use secret was spent or expired) never
+    reached a QUIC client: the server queued `Reject`, then closed at once, and the close
+    discarded the unsent `Reject`, while the client dropped the close reason. The client kept
+    retrying the refused resume. Now the server waits (at most 1 s) for queued reliable
+    messages to be acknowledged before closing, the QUIC client reports the server's close
+    reason, and `SessionClient` turns a "rejected: <code>" close reason into `Rejected`. Test:
+    `tests/quic_refused_resume.rs`. A netem re-run needs separate approval.
 - **Multiplayer replay evidence, desync bisection, & integrity seam (`run_replay_evidence_check`):**
   - 30-tick 2-player privacy-redacted version 2 `NetReplayJournal` with embedded per-tick
     telemetry: `10,013 B` JSON bundle, bit-identical SHA-256 `bundle_digest`

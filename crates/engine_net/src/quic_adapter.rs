@@ -68,6 +68,12 @@ const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_READ_CHUNK_BYTES: usize = 4096;
 /// Longest a dropped client waits for the server to acknowledge its close.
 const CLIENT_CLOSE_DRAIN: Duration = Duration::from_millis(250);
+/// Longest the server waits, on a deliberate disconnect, for the peer to acknowledge the
+/// reliable messages queued before it (a `Reject`, say). Closing discards anything the peer
+/// has not acknowledged.
+const CLOSE_FLUSH_WAIT: Duration = Duration::from_secs(1);
+/// Longest close reason from the peer passed on, in bytes. The reason is untrusted text.
+const MAX_REPORTED_CLOSE_REASON_BYTES: usize = 256;
 
 /// A live connection. A server entry owns its peer-slot permit, so removing the entry is what
 /// frees the slot, exactly once whichever side closed first.
@@ -106,6 +112,7 @@ impl PeerCloser {
 #[derive(Default)]
 struct ReliableLanes {
     writers: [Option<tokio::sync::mpsc::Sender<Vec<u8>>>; 2],
+    tasks: [Option<tokio::task::JoinHandle<()>>; 2],
 }
 
 impl ReliableLanes {
@@ -120,11 +127,14 @@ impl ReliableLanes {
         frame: Vec<u8>,
     ) -> Result<(), &'static str> {
         let index = usize::from(lane == Lane::GameplayReliable);
-        let writer = self.writers[index].get_or_insert_with(|| {
+        if self.writers[index].is_none() {
             let (tx, rx) = tokio::sync::mpsc::channel(MAX_QUEUED_RELIABLE_FRAMES);
-            tokio::spawn(run_lane_writer(closer.clone(), wire, rx));
-            tx
-        });
+            self.tasks[index] = Some(tokio::spawn(run_lane_writer(closer.clone(), wire, rx)));
+            self.writers[index] = Some(tx);
+        }
+        let Some(writer) = &self.writers[index] else {
+            return Err(RELIABLE_LANE_FAILED_REASON);
+        };
         match writer.try_send(frame) {
             Ok(()) => Ok(()),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(RELIABLE_BACKLOG_REASON),
@@ -132,6 +142,13 @@ impl ReliableLanes {
                 Err(RELIABLE_LANE_FAILED_REASON)
             }
         }
+    }
+
+    /// Take no more messages. Returns the lane writers, which write what is queued, finish
+    /// their streams and end once the peer has acknowledged it all (or the stream fails).
+    fn finish(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.writers = Default::default();
+        self.tasks.iter_mut().filter_map(Option::take).collect()
     }
 }
 
@@ -151,7 +168,11 @@ async fn run_lane_writer(
         while let Some(frame) = frames.recv().await {
             stream.write_all(&frame).await.ok()?;
         }
-        stream.finish().ok()
+        stream.finish().ok()?;
+        // Wait until the peer has acknowledged every frame, so a close that follows does not
+        // discard them. A stopped stream or a lost connection ends the wait.
+        let _ = stream.stopped().await;
+        Some(())
     };
     if written.await.is_none() {
         frames.close();
@@ -251,15 +272,63 @@ fn session_may_say_why(error: Option<&quinn::ConnectionError>) -> bool {
 /// Close a peer whose entry was just removed from the map, and report it. Runs on the I/O
 /// thread, or on the caller's when the command queue had no room for the disconnect.
 fn close_removed_peer(peer: PeerId, entry: PeerEntry, reason: String, inbound: &Inbound) {
+    close_entry(&entry, &reason);
+    inbound.push_lifecycle(TransportEvent::Disconnected { peer, reason });
+}
+
+fn close_entry(entry: &PeerEntry, reason: &str) {
     // A browser hears the reason in a session close first.
     let closing = entry
         .session_close
         .as_ref()
-        .is_some_and(|tx| tx.try_send(reason.clone()).is_ok());
+        .is_some_and(|tx| tx.try_send(reason.to_owned()).is_ok());
     if !closing {
         entry.conn.close(0u32.into(), reason.as_bytes());
     }
-    inbound.push_lifecycle(TransportEvent::Disconnected { peer, reason });
+}
+
+/// Close a peer the server removed, from inside the I/O runtime: report it now, but close only
+/// once the peer has acknowledged the reliable messages queued before the disconnect (at most
+/// [`CLOSE_FLUSH_WAIT`]). A `Reject` followed at once by a disconnect would otherwise be
+/// discarded by the close, and the client would never learn why it was refused.
+fn close_removed_peer_after_flush(
+    peer: PeerId,
+    mut entry: PeerEntry,
+    reason: String,
+    inbound: &Inbound,
+) {
+    let writers = entry.reliable.finish();
+    inbound.push_lifecycle(TransportEvent::Disconnected {
+        peer,
+        reason: reason.clone(),
+    });
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(CLOSE_FLUSH_WAIT, async {
+            for writer in writers {
+                let _ = writer.await;
+            }
+        })
+        .await;
+        close_entry(&entry, &reason);
+    });
+}
+
+/// "QUIC connection closed", with the reason the peer gave when it closed the connection
+/// deliberately (a server's "rejected: resume_invalid: ...", say), bounded and made printable.
+fn closed_reason(error: Option<&quinn::ConnectionError>) -> String {
+    let mut reason = String::from("QUIC connection closed");
+    if let Some(quinn::ConnectionError::ApplicationClosed(close)) = error
+        && !close.reason.is_empty()
+    {
+        let bytes = &close.reason[..close.reason.len().min(MAX_REPORTED_CLOSE_REASON_BYTES)];
+        let text: String = String::from_utf8_lossy(bytes)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        reason.push_str(": ");
+        reason.push_str(&text);
+    }
+    reason
 }
 
 /// Queue a disconnect for the I/O thread, behind the sends already queued. When the queue is
@@ -642,7 +711,7 @@ fn spawn_connection_readers(
         // A WebTransport session says why it ended (a browser's close reason, say). On a
         // graceful close the connection can end before the session's close capsule is read, so
         // wait briefly; a connection that timed out or was reset has nothing more to say.
-        let mut reason = String::from("QUIC connection closed");
+        let mut reason = closed_reason(conn_dg.close_reason().as_ref());
         if let Some(mut ended) = session_end
             && session_may_say_why(conn_dg.close_reason().as_ref())
             && let Ok(Ok(why)) =
@@ -1087,7 +1156,12 @@ impl QuicServerAdapter {
                             IoCmd::Disconnect { peer, reason } => {
                                 let removed = lock_or_recover(&peers).remove(&peer);
                                 if let Some(entry) = removed {
-                                    close_removed_peer(peer, entry, reason, &inbound_io);
+                                    close_removed_peer_after_flush(
+                                        peer,
+                                        entry,
+                                        reason,
+                                        &inbound_io,
+                                    );
                                 }
                             }
                             #[cfg(feature = "test-hooks")]
@@ -1765,6 +1839,30 @@ pub fn run_quic_loopback_check() -> Result<QuicBenchReport, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_close_reason_is_reported_bounded_and_printable() {
+        let closed = |reason: &[u8]| {
+            closed_reason(Some(&quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: 0u32.into(),
+                    reason: bytes::Bytes::copy_from_slice(reason),
+                },
+            )))
+        };
+        assert_eq!(closed_reason(None), "QUIC connection closed");
+        assert_eq!(closed(b""), "QUIC connection closed");
+        assert_eq!(
+            closed(b"rejected: server_full: full"),
+            "QUIC connection closed: rejected: server_full: full"
+        );
+        assert_eq!(closed(b"a\nb\x1b[2Jc"), "QUIC connection closed: ab[2Jc");
+        let long = closed(&[b'x'; 10_000]);
+        assert_eq!(
+            long.len(),
+            "QUIC connection closed: ".len() + MAX_REPORTED_CLOSE_REASON_BYTES
+        );
+    }
 
     /// Open raw streams against a real server: a stream that declares 64 KiB and ends after its
     /// header is dropped, and a valid message on the same connection still arrives.

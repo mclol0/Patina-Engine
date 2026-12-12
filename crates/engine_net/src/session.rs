@@ -149,6 +149,14 @@ impl RejectCode {
         }
     }
 
+    /// The code [`as_str`](Self::as_str) names, if any.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        (0..=7)
+            .filter_map(Self::from_u8)
+            .find(|code| code.as_str() == name)
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
