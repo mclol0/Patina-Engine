@@ -28,6 +28,11 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
   the wall and slab stand drawn from their own art. Natively (`PATINA_NATIVE_PLAYER_DESTRUCTION`),
   `--smoke-ticks 600 --smoke-hit 1,100,90,explosive,60000` breaks it and prints
   `destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70`.
+- `cooked` / `cooked.mjs`: testdata's cooked dollhouse (`structures/dollhouse.structure.json`)
+  as a destructible; the export carries the file, and the house stands drawn piece by piece
+  from its own art on the slab. Natively,
+  `--smoke-ticks 600 --smoke-hit 2,230,192,explosive,60000` prints
+  `destruction=0x9acde81a0317bdc3 destruction_tick=600 intact=50 falling=0 rubble=4`.
 - `meadowbrook` / `meadowbrook.mjs`: the bundled template exported unchanged; the player walks
   to Rowan, the talk hint shows, **E** runs `behaviors/guide.pscript`, and the greeting shows
   in the dialogue banner.

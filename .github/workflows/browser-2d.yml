@@ -118,6 +118,11 @@ jobs:
           native=$(PATINA_NATIVE_PLAYER_DESTRUCTION=target/debug/examples/authored_scene_destruction python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/wall-linux wall linux)
           "$native/wall" --smoke-ticks 600 --smoke-hit 1,100,90,explosive,60000 | tee target/wall-native.txt
           grep -q "destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70" target/wall-native.txt
+          # A destructible standing from a cooked structure file, which the game carries.
+          PATINA_WEB_PLAYER_DESTRUCTION=target/web-dist/authored_scene_destruction python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cooked-web cooked web > target/cooked-export-path.txt
+          native=$(PATINA_NATIVE_PLAYER_DESTRUCTION=target/debug/examples/authored_scene_destruction python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cooked-linux cooked linux)
+          "$native/cooked" --smoke-ticks 600 --smoke-hit 2,230,192,explosive,60000 | tee target/cooked-native.txt
+          grep -q "destruction=0x9acde81a0317bdc3 destruction_tick=600 intact=50 falling=0 rubble=4" target/cooked-native.txt
       - name: Verify primary WebGPU presentation and input
         id: webgpu
         env:
@@ -126,6 +131,15 @@ jobs:
       - name: Verify fallback WebGL2 presentation and input
         if: ${{ !cancelled() && (steps.webgpu.outcome == 'success' || steps.webgpu.outcome == 'failure') }}
         run: node "${{ matrix.verify }}" "target/web-dist/${{ matrix.example }}" webgl2
+      - name: Verify the exported cooked structure on WebGPU
+        id: cookedgpu
+        if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' }}
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/cooked.mjs target/web-dist/authored_scene_destruction webgpu
+      - name: Verify the exported cooked structure on fallback WebGL2
+        if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' && (steps.cookedgpu.outcome == 'success' || steps.cookedgpu.outcome == 'failure') }}
+        run: node tools/export_verify/cooked.mjs target/web-dist/authored_scene_destruction webgl2
       - name: Upload presented frame evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

@@ -235,38 +235,46 @@ def verify_mcp(executable, project, cwd):
         raise ValueError("the MCP server did not inspect the bundled scene")
 
 
-# The wall proof's settled state 600 ticks after its smoke hit (tools/export_verify/README.md).
-WALL_SETTLED = "destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70"
+# The destruction proofs' settled states 600 ticks after their smoke hits
+# (tools/export_verify/README.md): the recipe wall, and the dollhouse from a cooked file.
+SETTLED = {
+    "wall": ("1,100,90,explosive,60000",
+             "destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70"),
+    "cooked": ("2,230,192,explosive,60000",
+               "destruction=0x9acde81a0317bdc3 destruction_tick=600 intact=50 falling=0 rubble=4"),
+}
 
 
 def verify_destruction_export(bundle, where, suffix):
-    """Export the destructible wall through the installed patina-mcp, which must find the
-    bundled destruction players on its own, and break it in the exported desktop game."""
+    """Export the destruction proofs through the installed patina-mcp, which must find the
+    bundled destruction players on its own, and break them in the exported desktop games."""
     mcp = bundle / ("patina-mcp" + suffix)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"))}
     build = HERE.parent / "export_verify" / "build_scenes.py"
-
-    def export(target):
-        out = subprocess.check_output([sys.executable, build, mcp, where / ("wall-" + target), "wall", target],
-                                      cwd=where, env=env, text=True, timeout=300)
-        return Path(out.strip())
-
-    web = export("web")
-    wasm = "authored_scene_destruction_bg.wasm"
-    if checksum(web / wasm) != checksum(bundle / "player-destruction" / wasm):
-        raise ValueError("installed authoring tool used a different destruction web player")
-    if (web / "authored_scene_bg.wasm").exists():
-        raise ValueError("a destructible scene exported with the plain web player")
-    desktop = export(HOST_DESKTOP_TARGETS[platform.system()])
     player = checksum(bundle / "player" / ("patina-player-destruction" + suffix))
-    binaries = [p for p in desktop.rglob("*") if p.is_file() and checksum(p) == player]
-    if len(binaries) != 1:
-        raise ValueError(f"the desktop wall export does not carry the bundled destruction player: {binaries}")
-    smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600", "--smoke-hit", "1,100,90,explosive,60000"],
-                                    cwd=where, text=True, timeout=120)
-    if WALL_SETTLED not in smoke:
-        raise ValueError(f"the exported wall did not break and settle as pinned: {smoke}")
-    print(f"Exported and broke the destructible wall at {desktop}: {smoke.strip()}")
+    wasm = "authored_scene_destruction_bg.wasm"
+    for kind, (hit, settled) in SETTLED.items():
+        def export(target):
+            out = subprocess.check_output([sys.executable, build, mcp, where / f"{kind}-{target}", kind, target],
+                                          cwd=where, env=env, text=True, timeout=300)
+            return Path(out.strip())
+
+        web = export("web")
+        if checksum(web / wasm) != checksum(bundle / "player-destruction" / wasm):
+            raise ValueError("installed authoring tool used a different destruction web player")
+        if (web / "authored_scene_bg.wasm").exists():
+            raise ValueError("a destructible scene exported with the plain web player")
+        if kind == "cooked" and not (web / "assets" / "structures" / "dollhouse.structure.json").is_file():
+            raise ValueError("the web export does not carry the cooked structure file")
+        desktop = export(HOST_DESKTOP_TARGETS[platform.system()])
+        binaries = [p for p in desktop.rglob("*") if p.is_file() and checksum(p) == player]
+        if len(binaries) != 1:
+            raise ValueError(f"the desktop {kind} export does not carry the bundled destruction player: {binaries}")
+        smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600", "--smoke-hit", hit],
+                                        cwd=where, text=True, timeout=120)
+        if settled not in smoke:
+            raise ValueError(f"the exported {kind} did not break and settle as pinned: {smoke}")
+        print(f"Exported and broke the {kind} destructible at {desktop}: {smoke.strip()}")
 
 
 def verify(tag, archives, scratch, render):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -18,6 +18,10 @@ wall:    the starter meadow and a destructible 4 m brick wall (scene entity 1) s
          in its own 128 x 64 brick-and-mortar art, on a 40 m rock slab (entity 2, its top at
          y = 120) that the rubble settles on; it exports with the destruction player
          (tools/export_verify/wall.mjs).
+cooked:  testdata's cooked dollhouse (structures/dollhouse.structure.json, 5 m x 4.4 m) as scene
+         entity 2, its foot at (160, 200), drawn from its own 160 x 141 art (plaster pillars, timber floors), on
+         a 40 m rock slab (entity 3, top at y = 200); entity 1 only places the camera at
+         (160, 130). The game carries the structure file (tools/export_verify/cooked.mjs).
 meadowbrook: the bundled template, exported unchanged (tools/export_verify/meadowbrook.mjs).
 """
 import json
@@ -31,6 +35,8 @@ import zlib
 BRICK = (178, 74, 52)
 MORTAR = (214, 204, 180)
 ROCK = (92, 88, 84)
+PLASTER = (214, 186, 120)
+TIMBER = (96, 58, 34)
 
 
 def write_png(path, rows):
@@ -44,6 +50,32 @@ def write_png(path, rows):
     with open(path, "wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw))
                 + chunk(b"IEND", b""))
+
+
+def house_art():
+    """160 x 141: the dollhouse at 32 px per metre, its pivot at the foot centre. Its pieces
+    are pillars and floors, so only they are drawn: plaster pillars, and timber floors at
+    2.0-2.2 m and 4.2-4.4 m."""
+    rows = []
+    for y in range(141):
+        up = (140 - y) / 32
+        timber = 2.0 <= up < 2.2 or up >= 4.2
+        rows.append([TIMBER if timber else PLASTER] * 160)
+    return rows
+
+
+def slab(root, edits, y):
+    """The 40 m rock slab, its top at `y`, that rubble settles on."""
+    write_png(os.path.join(root, "art/slab.png"), [[ROCK] * 1280 for _ in range(16)])
+    with open(os.path.join(root, "art/slab.sprite.json"), "w") as f:
+        json.dump({"version": 1, "id": "slab", "name": "Slab", "pivot": [640, 16],
+                   "sources": [{"id": "slab", "path": "art/slab.png"}], "layout": {"kind": "images"}}, f)
+    edits.append({"op": "entity.spawn", "position": [160.0, y + 16.0], "name": "Slab", "components": {
+        "engine.destructible": {"preset": "structural", "material": "rock", "structure": "",
+                                "recipe": {"shape": "grid", "size_m": [40.0, 0.5, 0.2],
+                                           "cells": [40, 1, 1]}},
+        "engine.sprite_source": {"source": "art/slab.sprite.json", "sheet": "merged",
+                                 "clip": "default"}}})
 
 
 def wall_art():
@@ -141,6 +173,24 @@ elif kind == "wall":
                                                      "cells": [40, 1, 1]}},
                   "engine.sprite_source": {"source": "art/slab.sprite.json", "sheet": "merged",
                                            "clip": "default"}}}]
+elif kind == "cooked":
+    os.makedirs(os.path.join(root, "art"), exist_ok=True)
+    os.makedirs(os.path.join(root, "structures"), exist_ok=True)
+    shutil.copy(os.path.join(os.path.dirname(__file__), "../../testdata/destruction/dollhouse.structure.json"),
+                os.path.join(root, "structures/dollhouse.structure.json"))
+    write_png(os.path.join(root, "art/house.png"), house_art())
+    with open(os.path.join(root, "art/house.sprite.json"), "w") as f:
+        json.dump({"version": 1, "id": "house", "name": "House", "pivot": [80, 141],
+                   "sources": [{"id": "house", "path": "art/house.png"}], "layout": {"kind": "images"}}, f)
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [{"op": "entity.spawn", "position": [160.0, 130.0], "name": "View", "components": {}},
+              {"op": "entity.spawn", "position": [160.0, 200.0], "name": "House", "components": {
+                  "engine.destructible": {"preset": "structural", "material": "concrete",
+                                          "structure": "structures/dollhouse.structure.json",
+                                          "recipe": None},
+                  "engine.sprite_source": {"source": "art/house.sprite.json", "sheet": "merged",
+                                           "clip": "default"}}}]
+    slab(root, edits, 200.0)
 else:
     edits += [paint("Ground", x, y, 3 if y == 6 else 1) for y in range(-2, 14) for x in range(-2, 24)]
     edits += [paint("Collision", 8, y, 8) for y in range(-2, 14)]
