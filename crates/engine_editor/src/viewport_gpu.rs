@@ -3264,6 +3264,117 @@ mod external_png_tests {
         assert!(!renderer.external_probes.contains_key(&key));
     }
 
+    /// Draws Studio's Play frame submits for a brick wall drawn from its own art, standing,
+    /// while an explosive brings part of it down, and settled: every piece is cut from the
+    /// one art texture, so the collapse adds no draw run. Measured against the plan's draw gate
+    /// (`engine_destruction::preset::gates`); skipped without a GPU adapter.
+    #[test]
+    fn a_collapsing_wall_adds_no_draws_to_studios_play_frame() {
+        use engine_destruction::{journal::DamageKind, preset::gates};
+        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = WgpuViewportRenderer::new(device, queue, &StudioAtlasData::build());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.path().join("art")).unwrap();
+        write_png(
+            &dir.path().join("art/wall.png"),
+            128,
+            64,
+            png::BitDepth::Eight,
+        );
+        std::fs::write(
+            dir.path().join("art/wall.sprite.json"),
+            serde_json::json!({"version":1,"id":"wall","name":"Wall","pivot":[64,64],
+                "sources":[{"id":"wall","path":"art/wall.png"}],"layout":{"kind":"images"}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_root = Some(dir.path().to_path_buf());
+        studio.scene_path = dir.path().join("scenes/a.scene.json");
+        let id = studio.doc.allocate_entity_id();
+        let mut components = std::collections::BTreeMap::new();
+        components.insert(
+            "engine.transform".to_owned(),
+            serde_json::json!({"xy": [160.0, 120.0]}),
+        );
+        components.insert(
+            "engine.destructible".to_owned(),
+            serde_json::json!({"preset":"structural","material":"brick","structure":"",
+                "recipe":{"shape":"brick_wall","size_m":[4.0,2.0,0.2],"brick_m":[0.4,0.1]}}),
+        );
+        components.insert(
+            "engine.sprite_source".to_owned(),
+            serde_json::json!({"source":"art/wall.sprite.json","sheet":"merged","clip":"default"}),
+        );
+        studio.doc.entities.insert(
+            id,
+            engine_scene::EntityRecord {
+                id,
+                prefab: None,
+                components,
+            },
+        );
+        studio.start_play().unwrap();
+        // Draw runs, and those of the wall's art, for one Play frame.
+        let frame = |renderer: &mut WgpuViewportRenderer, studio: &StudioState| {
+            renderer.render_game_frame_to_texture(device, queue, studio, 640, 360);
+            let art = renderer
+                .draw_runs
+                .iter()
+                .filter(|(k, _)| k.as_deref().is_some_and(|k| k.starts_with("destruction/")))
+                .count();
+            (renderer.draw_runs.len(), art)
+        };
+        let standing = frame(&mut renderer, &studio);
+        assert_eq!(
+            standing.1, 1,
+            "the standing wall is drawn from its art in one run"
+        );
+        studio
+            .hit_in_play(&crate::replay::PlayHit {
+                target: id,
+                kind: DamageKind::Explosive,
+                amount: 60_000.0,
+                position: [100.0, 90.0],
+            })
+            .unwrap();
+        let mut peak = standing;
+        let mut fell = false;
+        for _ in 0..200 {
+            studio.step_play(0.05, Vec2::ZERO);
+            let now = frame(&mut renderer, &studio);
+            peak = peak.max(now);
+            let (d, sim) = studio.play_destruction().unwrap();
+            fell |= d
+                .bodies_of(engine_destruction::StructureId(id.0), sim)
+                .iter()
+                .any(|b| b.state == engine_destruction_2d::PieceState::Falling);
+        }
+        let settled = frame(&mut renderer, &studio);
+        assert!(fell, "the charge brings part of the wall down");
+        let (d, _) = studio.play_destruction().unwrap();
+        assert!(d.summary()[0].intact < 210, "{:?}", d.summary());
+        println!(
+            "DRAWS Studio Play, 2D wall, 60 kJ charge | standing {} runs ({} art) | collapse peak {} runs ({} art) | settled {} runs ({} art) | gate {} (WebGL2 {})",
+            standing.0,
+            standing.1,
+            peak.0,
+            peak.1,
+            settled.0,
+            settled.1,
+            gates::COLLAPSE_EXTRA_DRAWS,
+            gates::COLLAPSE_EXTRA_DRAWS_WEBGL2,
+        );
+        let added = u32::try_from(peak.0.saturating_sub(standing.0)).unwrap();
+        assert!(added < gates::COLLAPSE_EXTRA_DRAWS_WEBGL2);
+        assert_eq!((peak.1, settled.1), (1, 1), "the art stays one run");
+    }
+
     #[test]
     fn a_16_bit_png_decodes_to_four_bytes_a_pixel() {
         let dir = tempfile::tempdir().unwrap();
