@@ -67,7 +67,7 @@ pub(crate) fn run(directory: &Path, reference: &str, content: &Path) -> Result<(
                         MemberDecl::Verb(m) => &m.body,
                         _ => continue,
                     };
-                    script_keys(body, &path, &s, &mut required, &mut errors);
+                    script_keys(body, &path, &mut required, &mut errors);
                 }
             }
         }
@@ -136,13 +136,7 @@ fn json_keys(value: &Value, location: &str, keys: &mut BTreeSet<String>, errors:
     }
 }
 
-fn script_keys(
-    stmts: &[Stmt],
-    path: &Path,
-    source: &str,
-    keys: &mut BTreeSet<String>,
-    errors: &mut Vec<String>,
-) {
+fn script_keys(stmts: &[Stmt], path: &Path, keys: &mut BTreeSet<String>, errors: &mut Vec<String>) {
     for stmt in stmts {
         let text = match &stmt.kind {
             StmtKind::Say { text, .. } => Some(&text.kind),
@@ -163,21 +157,18 @@ fn script_keys(
                 else_branch,
                 ..
             } => {
-                script_keys(then_branch, path, source, keys, errors);
-                script_keys(else_branch, path, source, keys, errors);
+                script_keys(then_branch, path, keys, errors);
+                script_keys(else_branch, path, keys, errors);
                 None
             }
             StmtKind::Repeat { body, .. } => {
-                script_keys(body, path, source, keys, errors);
+                script_keys(body, path, keys, errors);
                 None
             }
             _ => None,
         };
         if let Some(ExprKind::Text(s)) = text {
-            let line = 1 + source.as_bytes()[..stmt.span.start]
-                .iter()
-                .filter(|b| **b == b'\n')
-                .count();
+            let line = stmt.span.line;
             errors.push(format!(
                 "{}:{line}: hard-coded dialogue {s:?}",
                 path.display()
