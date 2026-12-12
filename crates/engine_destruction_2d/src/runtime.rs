@@ -32,6 +32,11 @@ pub use art_set::DestructionArt;
 #[path = "runtime_save.rs"]
 mod record;
 pub use record::{DestructionSave, RUNTIME_SAVE_VERSION};
+#[path = "runtime_script.rs"]
+mod script_hit;
+pub use script_hit::{
+    MAX_SCRIPT_HIT_J, MAX_SCRIPT_HIT_PX, MAX_SCRIPT_HITS_PER_TICK, ScriptHit, land_script_hits,
+};
 
 /// A destructible that could not be stood, and why.
 #[derive(Debug, Clone, PartialEq)]

@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod cards;
 pub mod compiler;
+pub mod damage;
 pub mod parser;
 pub mod runtime;
 pub mod scene_play;
@@ -36,8 +37,8 @@ pub use runtime::{
     TickOutcome, UiActionIntent, patina_behavior_descriptor,
 };
 pub use types::{
-    AccessFootprint, ActionDescriptor, BehaviorRegistry, CAMERA_SHAKE_ACTION, DiagnosticSeverity,
-    HAPTIC_ACTION, ManualEntry, PLAY_TWEEN_ACTION, ParamSpec, QueryDescriptor, QuickFix,
-    ScriptDiagnostic, ScriptProjectManifest, ScriptType, ScriptValue, Span, TriggerDescriptor,
-    closest_match,
+    AccessFootprint, ActionDescriptor, BehaviorRegistry, CAMERA_SHAKE_ACTION,
+    DESTRUCTION_DAMAGE_ACTION, DiagnosticSeverity, HAPTIC_ACTION, ManualEntry, PLAY_TWEEN_ACTION,
+    ParamSpec, QueryDescriptor, QuickFix, ScriptDiagnostic, ScriptProjectManifest, ScriptType,
+    ScriptValue, Span, TriggerDescriptor, closest_match,
 };

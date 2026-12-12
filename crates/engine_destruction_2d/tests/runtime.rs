@@ -7,7 +7,10 @@ use engine_destruction::{
 };
 use engine_destruction_2d::{
     PieceState,
-    runtime::{Destruction2d, DestructionEvents, step_destruction},
+    runtime::{
+        Destruction2d, DestructionEvents, MAX_SCRIPT_HIT_J, MAX_SCRIPT_HIT_PX,
+        MAX_SCRIPT_HITS_PER_TICK, ScriptHit, land_script_hits, step_destruction,
+    },
 };
 use engine_physics_rapier2d::{BodyKind, Collider2d, DynamicsWorld, RigidBody2d, Settings, Shape};
 use engine_scene::destruction::Destructible;
@@ -238,4 +241,146 @@ fn characters_collide_with_the_standing_wall_and_stand_on_its_rubble() {
     );
     let space = res.get_mut::<CollisionWorld2d>().unwrap();
     assert!(!d.publish_collision(&sim, space).unwrap());
+}
+
+/// Run the scene for `ticks`, landing what `hits` gives on each tick before the solver steps.
+fn run_with(
+    ticks: u32,
+    mut hits: impl FnMut(u32, &mut Destruction2d) -> Vec<JournalEvent>,
+) -> (Destruction2d, DynamicsWorld, Vec<JournalEvent>) {
+    let (mut world, ids, mut sim) = scene();
+    let d = Destruction2d::build(&world, &ids, &mut sim, None);
+    let mut res = Resources::default();
+    res.insert(sim);
+    res.insert(d);
+    let mut journal = Vec::new();
+    for tick in 0..ticks {
+        journal.extend(hits(tick, res.get_mut::<Destruction2d>().unwrap()));
+        res.get_mut::<DynamicsWorld>().unwrap().step();
+        step_destruction(&mut world, &mut res);
+        journal.extend(res.remove::<DestructionEvents>().unwrap().events);
+    }
+    (
+        res.remove::<Destruction2d>().unwrap(),
+        res.remove::<DynamicsWorld>().unwrap(),
+        journal,
+    )
+}
+
+fn script(entity: u64, at_px: [i64; 2], kind: &str, amount_j: i64) -> ScriptHit {
+    ScriptHit {
+        entity,
+        at_px,
+        kind: kind.into(),
+        amount_j,
+    }
+}
+
+/// A script's hit (`patina.destruction_damage`) is the hit Studio's Play and MCP's
+/// `debug_session` send: the same journal and digest, on every target.
+#[test]
+fn script_hits_land_as_play_and_debug_session_hits_do() {
+    let blows = [30, 31, 32];
+    let (a, sa, ja) = run_with(600, |tick, d| {
+        if !blows.contains(&tick) {
+            return Vec::new();
+        }
+        let landed = land_script_hits(Some(d), &[script(5, [320, 168], "melee", 400)]);
+        assert_eq!(landed.len(), 1);
+        let (at, events) = landed.into_iter().next().unwrap().unwrap();
+        assert_eq!(at, u64::from(tick));
+        events
+    });
+    let (b, sb, jb) = run_with(600, |tick, d| {
+        if blows.contains(&tick) {
+            d.hit(StructureId(5), DamageKind::Melee, 400.0, [320.0, 168.0], 0)
+                .unwrap()
+        } else {
+            Vec::new()
+        }
+    });
+    assert_eq!(ja, jb);
+    assert_eq!(a.digest(&sa), b.digest(&sb));
+    assert!(a.view(StructureId(5)).unwrap().rubble() > 0);
+    assert_eq!(a.digest(&sa), SCRIPT_DIGEST, "{:#x}", a.digest(&sa));
+}
+/// Pinned from native x86_64; `wasm32-wasip1` must give the same.
+const SCRIPT_DIGEST: u64 = 0x128f_57ed_bcca_39e2;
+
+/// Every refused script hit names why and changes nothing; at most
+/// `MAX_SCRIPT_HITS_PER_TICK` land in one script tick.
+#[test]
+fn refused_script_hits_change_nothing_and_a_script_tick_lands_at_most_the_cap() {
+    let (world, ids, mut sim) = scene();
+    let mut d = Destruction2d::build(&world, &ids, &mut sim, None);
+    let before = (d.digest(&sim), d.journal());
+    let bad = [
+        (
+            script(5, [320, 168], "pebble", 400),
+            "destruction.damage_kind_unknown",
+            "kind",
+        ),
+        (
+            script(5, [MAX_SCRIPT_HIT_PX + 1, 168], "melee", 400),
+            "destruction.hit_out_of_range",
+            "x",
+        ),
+        (
+            script(5, [320, -MAX_SCRIPT_HIT_PX - 1], "melee", 400),
+            "destruction.hit_out_of_range",
+            "y",
+        ),
+        (
+            script(5, [320, 168], "melee", -1),
+            "destruction.hit_out_of_range",
+            "amount",
+        ),
+        (
+            script(5, [320, 168], "melee", MAX_SCRIPT_HIT_J + 1),
+            "destruction.hit_out_of_range",
+            "amount",
+        ),
+        (
+            script(6, [0, 0], "melee", 400),
+            "destruction.unknown_structure",
+            "entity 6",
+        ),
+        (
+            script(99, [0, 0], "melee", 400),
+            "destruction.unknown_structure",
+            "entity 99",
+        ),
+    ];
+    for (hit, code, path) in &bad {
+        let out = land_script_hits(Some(&mut d), std::slice::from_ref(hit));
+        let e = out[0].as_ref().unwrap_err();
+        assert_eq!((e.code, e.path.as_str()), (*code, *path), "{e:?}");
+        assert!(!e.expected.is_empty() && !e.hint.is_empty());
+    }
+    assert_eq!(
+        (d.digest(&sim), d.journal()),
+        before,
+        "refusals changed nothing"
+    );
+    // The edges of each range land.
+    for hit in [
+        script(5, [320, 168], "explosive", 0),
+        script(5, [MAX_SCRIPT_HIT_PX, -MAX_SCRIPT_HIT_PX], "bullet", 1),
+    ] {
+        assert!(land_script_hits(Some(&mut d), &[hit])[0].is_ok());
+    }
+    // No destruction standing: refused, with the debug session's code.
+    let out = land_script_hits(None, &[script(5, [320, 168], "melee", 400)]);
+    assert_eq!(
+        out[0].as_ref().unwrap_err().code,
+        "destruction.none_standing"
+    );
+    // One script tick asking for more than the cap: the first ones land, the rest do not.
+    let cap = usize::try_from(MAX_SCRIPT_HITS_PER_TICK).unwrap();
+    let many = vec![script(5, [320, 190], "melee", 1); cap + 2];
+    let out = land_script_hits(Some(&mut d), &many);
+    assert!(out[..cap].iter().all(Result::is_ok));
+    for e in &out[cap..] {
+        assert_eq!(e.as_ref().unwrap_err().code, "destruction.too_many_hits");
+    }
 }

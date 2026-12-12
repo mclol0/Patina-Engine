@@ -341,6 +341,11 @@ pub const CAMERA_SHAKE_ACTION: &str = "patina.camera_shake";
 pub const PLAY_TWEEN_ACTION: &str = "patina.play_tween";
 /// Requests an authored haptic pattern for a single player's local device.
 pub const HAPTIC_ACTION: &str = "patina.haptic";
+/// Hits a destructible: `patina.destruction_damage(entity: Entity, x: Int, y: Int, kind: Text,
+/// amount: Int)`, the hit Studio's Play and MCP's `debug_session` send. The host lands it
+/// through the destruction runtime ([`crate::damage`]); a game built without destruction
+/// reports it and changes nothing.
+pub const DESTRUCTION_DAMAGE_ACTION: &str = "patina.destruction_damage";
 
 /// Game-agnostic `BehaviorRegistry` shared by compiler, runtime, Cards/Text UI, and offline manual.
 #[derive(Debug, Clone, Default)]
@@ -500,6 +505,47 @@ impl BehaviorRegistry {
             example_pscript:"object Bell\n  on interact(player)\n    do patina.haptic(to: player, pattern: \"bell\")\n  end\nend\n".into(),
             provider:"patina.core 0.1".into(), access:AccessFootprint::InstanceOnly,
             registered_by:"engine_script::with_patina_defaults".into(),
+        });
+        reg.register_action(ActionDescriptor {
+            id: DESTRUCTION_DAMAGE_ACTION.to_owned(),
+            params: vec![
+                ParamSpec {
+                    name: "entity".to_owned(),
+                    ty: ScriptType::Entity,
+                    default_value: None,
+                    help: "The destructible to hit. Usually self, on a script attached to it.".to_owned(),
+                },
+                ParamSpec {
+                    name: "x".to_owned(),
+                    ty: ScriptType::Int,
+                    default_value: None,
+                    help: "World position of the hit, in whole pixels across.".to_owned(),
+                },
+                ParamSpec {
+                    name: "y".to_owned(),
+                    ty: ScriptType::Int,
+                    default_value: None,
+                    help: "World position of the hit, in whole pixels down.".to_owned(),
+                },
+                ParamSpec {
+                    name: "kind".to_owned(),
+                    ty: ScriptType::Text,
+                    default_value: None,
+                    help: "melee, bullet, explosive, impact or debris.".to_owned(),
+                },
+                ParamSpec {
+                    name: "amount".to_owned(),
+                    ty: ScriptType::Int,
+                    default_value: None,
+                    help: "Damage in whole joules, from 0 to 16,777,216.".to_owned(),
+                },
+            ],
+            label: "Damage a destructible".to_owned(),
+            help: "Hits a destructible on this fixed tick, as Studio's Hit in Play and MCP's debug_session hit do: the same damage, breaking, rubble and push. The game lands at most 8 script hits each script tick and refuses the rest. A hit on something that is not a standing destructible, an unknown kind, or a position or amount out of range is refused, reported, and changes nothing. A game built without destruction reports every hit and changes nothing. The next script line executes immediately.".to_owned(),
+            example_pscript: "object Wall\n  on interact(player)\n    do patina.destruction_damage(entity: self, x: 160, y: 88, kind: \"explosive\", amount: 60000)\n  end\nend\n".to_owned(),
+            provider: "patina.core 0.1".to_owned(),
+            access: AccessFootprint::SharedWorld,
+            registered_by: "engine_script::with_patina_defaults".to_owned(),
         });
         reg.register_action(ActionDescriptor {
             id: PLAY_TWEEN_ACTION.to_owned(),

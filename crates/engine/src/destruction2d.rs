@@ -13,8 +13,9 @@ use crate::render::{Sprite, SpriteRect};
 use engine_destruction::{Issue, PieceId, StructureId};
 use engine_destruction_2d::art::MAX_ART_SIDE;
 pub use engine_destruction_2d::runtime::{
-    Destruction2d, Destruction2dPlugin, DestructionEvents, DestructionSave, Skipped,
-    StructureSummary,
+    Destruction2d, Destruction2dPlugin, DestructionEvents, DestructionSave, MAX_SCRIPT_HIT_J,
+    MAX_SCRIPT_HIT_PX, MAX_SCRIPT_HITS_PER_TICK, ScriptHit, Skipped, StructureSummary,
+    land_script_hits,
 };
 pub use engine_destruction_2d::{DrawBody, PieceState};
 pub use engine_scene::destruction::{MAX_STRUCTURE_BYTES, StructureFiles};
