@@ -655,7 +655,7 @@ impl Parser {
             }))
         } else if self.eat_kw("on").is_some() {
             let (trigger, trigger_span) = self.parse_qualified_name("trigger name")?;
-            let params = self.parse_untyped_names()?;
+            let (params, param_types) = self.parse_untyped_names()?;
             self.expect_line_end();
             let body = self.parse_block_until(&["end"]);
             let end_sp = self.eat_kw("end").unwrap_or(trigger_span);
@@ -665,6 +665,7 @@ impl Parser {
                 trigger,
                 trigger_span,
                 params,
+                param_types,
                 body,
                 span: start_sp.cover(end_sp),
             }))
@@ -834,7 +835,13 @@ impl Parser {
         Some(out)
     }
 
-    fn parse_untyped_names(&mut self) -> Option<Vec<(String, Span)>> {
+    #[allow(
+        clippy::type_complexity,
+        reason = "names and their optional written types, as HandlerDecl stores them"
+    )]
+    fn parse_untyped_names(
+        &mut self,
+    ) -> Option<(Vec<(String, Span)>, Vec<Option<(ScriptType, Span)>>)> {
         if !matches!(self.peek().kind, TokKind::LParen) {
             let sp = self.peek().span;
             self.error(sp, "Expected `(`", "Write `on interact(player)`.");
@@ -842,6 +849,7 @@ impl Parser {
         }
         self.bump();
         let mut out = Vec::new();
+        let mut types = Vec::new();
         while !matches!(
             self.peek().kind,
             TokKind::RParen | TokKind::Eof | TokKind::Newline
@@ -849,7 +857,15 @@ impl Parser {
             let item = self.expect_ident("event parameter")?;
             if matches!(self.peek().kind, TokKind::Colon) {
                 self.bump();
-                let _ = self.parse_type()?;
+                let first = self.peek().span;
+                let ty = self.parse_type()?;
+                let last = self
+                    .tokens
+                    .get(self.pos.saturating_sub(1))
+                    .map_or(first, |t| t.span);
+                types.push(Some((ty, first.cover(last))));
+            } else {
+                types.push(None);
             }
             out.push(item);
             if matches!(self.peek().kind, TokKind::Comma) {
@@ -861,7 +877,7 @@ impl Parser {
         if matches!(self.peek().kind, TokKind::RParen) {
             self.bump();
         }
-        Some(out)
+        Some((out, types))
     }
 
     fn parse_block_until(&mut self, terminators: &[&str]) -> Vec<Stmt> {
@@ -1401,19 +1417,55 @@ impl Parser {
             {
                 let start = self.bump().span;
                 let (args, end) = self.parse_named_args()?;
-                let mut x = 0i32;
-                let mut y = 0i32;
-                for a in args {
-                    let val = eval_const_i32(&a.value).unwrap_or(0);
-                    match a.name.as_str() {
-                        "x" => x = val,
-                        "y" => y = val,
-                        _ => {}
+                let span = start.cover(end);
+                // Each of `x` and `y` exactly once, each a whole-number constant in `i32`.
+                let mut x = None;
+                let mut y = None;
+                for a in &args {
+                    let slot = match a.name.as_str() {
+                        "x" => &mut x,
+                        "y" => &mut y,
+                        other => {
+                            self.error(
+                                a.name_span,
+                                "Unknown tile argument",
+                                format!("`tile` takes `x` and `y`, not `{other}`."),
+                            );
+                            continue;
+                        }
+                    };
+                    if slot.is_some() {
+                        self.error(
+                            a.name_span,
+                            "Duplicate tile argument",
+                            format!("Give `{}` once.", a.name),
+                        );
+                        continue;
+                    }
+                    match eval_const_i32(&a.value) {
+                        Ok(v) => *slot = Some(v),
+                        Err(reason) => {
+                            self.error(a.value.span, "Invalid tile coordinate", reason);
+                            // Recover with a value so later errors still show.
+                            *slot = Some(0);
+                        }
+                    }
+                }
+                for (name, value) in [("x", x), ("y", y)] {
+                    if value.is_none() {
+                        self.error(
+                            span,
+                            "Missing tile argument",
+                            format!("Write `tile(x: 0, y: 0)`; `{name}` is missing."),
+                        );
                     }
                 }
                 Some(Expr {
-                    kind: ExprKind::TileLiteral { x, y },
-                    span: start.cover(end),
+                    kind: ExprKind::TileLiteral {
+                        x: x.unwrap_or(0),
+                        y: y.unwrap_or(0),
+                    },
+                    span,
                 })
             }
             TokKind::Ident(_) => {
@@ -1447,13 +1499,27 @@ impl Parser {
     }
 }
 
-fn eval_const_i32(expr: &Expr) -> Option<i32> {
-    match &expr.kind {
-        ExprKind::Int(n) => i32::try_from(*n).ok(),
-        ExprKind::Unary {
-            op: UnaryOp::Neg,
-            expr: inner,
-        } => eval_const_i32(inner).map(|v| -v),
-        _ => None,
+/// A tile coordinate: a whole-number constant, possibly negated, that fits `i32`. Evaluated in
+/// `i64` so `-2147483648` is accepted and nothing overflows.
+fn eval_const_i32(expr: &Expr) -> Result<i32, String> {
+    fn eval(expr: &Expr) -> Result<i64, String> {
+        match &expr.kind {
+            ExprKind::Int(n) => Ok(*n),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => eval(inner)?
+                .checked_neg()
+                .ok_or_else(|| "This number is too large.".to_owned()),
+            _ => Err("A tile coordinate must be a whole number written in place.".to_owned()),
+        }
     }
+    let v = eval(expr)?;
+    i32::try_from(v).map_err(|_| {
+        format!(
+            "{v} is outside the tile range {} to {}.",
+            i32::MIN,
+            i32::MAX
+        )
+    })
 }

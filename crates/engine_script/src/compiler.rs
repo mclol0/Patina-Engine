@@ -954,7 +954,33 @@ fn compile_one_object(
 
         let mut locals = BTreeMap::new();
         let mut bound_params = Vec::new();
-        for ((pname, pspan), (_, pty)) in h.params.iter().zip(expected_sig.iter()) {
+        for (i, ((pname, pspan), (_, pty))) in h.params.iter().zip(expected_sig.iter()).enumerate()
+        {
+            // The trigger fixes each parameter's type; a written type must agree with it.
+            if let Some(Some((written, wspan))) = h.param_types.get(i)
+                && written != pty
+            {
+                diags.push(ScriptDiagnostic {
+                    code: "PS0104".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    title: format!(
+                        "Handler parameter `{pname}` is `{}`, not `{}`",
+                        pty.display_name(),
+                        written.display_name()
+                    ),
+                    message: format!(
+                        "`on {}` passes `{pname}` as `{}`. Write that type, or leave it out.",
+                        h.trigger,
+                        pty.display_name()
+                    ),
+                    span: *wspan,
+                    quick_fix: Some(QuickFix {
+                        title: format!("Change to {}", pty.display_name()),
+                        replacement: pty.display_name(),
+                        replace_span: *wspan,
+                    }),
+                });
+            }
             check_no_shadow(pname, *pspan, &states, &params, &locals, &mut diags);
             locals.insert(pname.clone(), pty.clone());
             bound_params.push((pname.clone(), pty.clone()));

@@ -89,3 +89,43 @@ fn schema_hash_covers_access_and_is_the_same_at_every_pointer_width() {
 }
 
 const GOLDEN_SCHEMA_HASH: u64 = 0xc200_1d9f_8b5b_24ad;
+
+#[test]
+fn tile_literals_reject_invalid_arguments() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    for bad in [
+        "tile(x: \"hi\", y: 1)",
+        "tile(x: 1, y: 5000000000)",
+        "tile(x: 1, y: 2, z: 3)",
+        "tile(x: 1, x: 2, y: 3)",
+        "tile(y: 1)",
+    ] {
+        let src = format!("object Marker\n  state spot: Tile = {bad}\nend\n");
+        let res = compile_pscript("behaviors/marker.pscript", &src, &registry);
+        assert!(!res.is_ok(), "`{bad}` must produce a diagnostic, got none");
+    }
+    // The whole i32 range is writable, including its most negative value.
+    for good in ["tile(x: -2147483648, y: 2147483647)", "tile(y: -3, x: 4)"] {
+        let src = format!("object Marker\n  state spot: Tile = {good}\nend\n");
+        let res = compile_pscript("behaviors/marker.pscript", &src, &registry);
+        assert!(res.is_ok(), "`{good}`: {:?}", res.diagnostics);
+    }
+}
+
+#[test]
+fn handler_param_annotation_must_match_trigger() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let src = "object Guide\n  on interact(player: Int)\n    say \"hi\" to player\n  end\nend\n";
+    let res = compile_pscript("behaviors/guide.pscript", src, &registry);
+    let diag = res
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "PS0104")
+        .unwrap_or_else(|| panic!("{:?}", res.diagnostics));
+    // The quick fix writes the trigger's type over the wrong one.
+    let fixed = diag.apply_quick_fix(src).expect("quick fix");
+    assert!(fixed.contains("on interact(player: Entity)"), "{fixed}");
+    assert!(compile_pscript("behaviors/guide.pscript", &fixed, &registry).is_ok());
+    let ok = "object Guide\n  on interact(player: Entity)\n    say \"hi\" to player\n  end\nend\n";
+    assert!(compile_pscript("behaviors/guide.pscript", ok, &registry).is_ok());
+}

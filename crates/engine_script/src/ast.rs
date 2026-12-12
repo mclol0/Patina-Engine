@@ -110,6 +110,10 @@ pub struct HandlerDecl {
     pub trigger_span: Span,
     /// Bound parameter names (`(player)`).
     pub params: Vec<(String, Span)>,
+    /// The type written on each parameter in `params`, if any (`(player: Entity)`), with its
+    /// span. The trigger decides the types; a written one must match.
+    #[serde(default)]
+    pub param_types: Vec<Option<(crate::types::ScriptType, Span)>>,
     /// Handler body statements.
     pub body: Vec<Stmt>,
     /// Full span `on ... end`.
