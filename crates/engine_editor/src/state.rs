@@ -5350,11 +5350,9 @@ end
     /// `Behaviors/*.pscript` / `behaviors/*.pscript`, `Prefabs/*.prefab.json`, and optional `patina.project.json`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
-        let manifest = std::fs::read_to_string(project_dir.join("patina.project.json"))
-            .ok()
-            .and_then(|txt| {
-                serde_json::from_str::<engine_script::ScriptProjectManifest>(&txt).ok()
-            });
+        let manifest = crate::project_files::read_project_manifest(project_dir).and_then(|txt| {
+            serde_json::from_str::<engine_script::ScriptProjectManifest>(&txt).ok()
+        });
 
         let default_scene = project_dir.join("scenes").join("meadowbrook.scene.json");
         let manifest_scene = manifest
@@ -5429,6 +5427,12 @@ end
             register_studio_sample_pack(&mut self.registry, &mut self.prefabs);
         }
         self.files.scan_project_directory(project_dir, &rel_scene);
+        for note in self.files.scan_notes.clone() {
+            self.log(
+                LogLevel::Warn,
+                format!("{} `{}`: {}", note.code, note.rel_path, note.detail),
+            );
+        }
         if let Some(ref m) = manifest
             && !m.name.is_empty()
         {

@@ -251,7 +251,54 @@ pub struct ProjectExplorerState {
     pub file_undo_stack: Vec<FileUndoRecord>,
     /// Status banner shown when opening a missing asset or read-only library.
     pub inspector_banner: Option<String>,
+    /// What the last project scan skipped and why (symbolic links, special files, oversized
+    /// prefabs), so nothing is dropped silently.
+    pub scan_notes: Vec<ProjectScanNote>,
 }
+
+/// One entry the project scan skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectScanNote {
+    /// Stable code: `project.scan.symlink_skipped`, `project.scan.not_a_file`,
+    /// `project.scan.too_deep`, `project.scan.prefab_too_large` or
+    /// `project.scan.prefab_unreadable`.
+    pub code: &'static str,
+    /// Project-relative path of the entry.
+    pub rel_path: String,
+    /// What was found and what to do about it.
+    pub detail: String,
+}
+
+/// Folders deeper than this below a project's top-level folders are not scanned. A policy
+/// limit, far beyond any hand-made project layout.
+pub const MAX_PROJECT_SCAN_DEPTH: u32 = 32;
+
+/// Largest `patina.project.json` Studio reads, in bytes. A policy limit.
+pub const MAX_PROJECT_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// A project's `patina.project.json`, if it is a regular file of at most
+/// [`MAX_PROJECT_MANIFEST_BYTES`]. Anything else (missing, a pipe that would block the open, a
+/// link, too large) reads as no manifest.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_project_manifest(root: &Path) -> Option<String> {
+    use std::io::Read;
+    let path = root.join("patina.project.json");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PROJECT_MANIFEST_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_PROJECT_MANIFEST_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Largest `.prefab.json` the scan reads to find a prefab's name, in bytes. A policy limit;
+/// larger files are still listed, without a name.
+pub const MAX_PREFAB_SCAN_BYTES: u64 = 1024 * 1024;
 
 impl Default for ProjectExplorerState {
     fn default() -> Self {
@@ -413,6 +460,7 @@ impl ProjectExplorerState {
             pending_file_dialog: None,
             file_undo_stack: Vec::new(),
             inspector_banner: None,
+            scan_notes: Vec::new(),
         }
     }
 
@@ -750,46 +798,158 @@ impl ProjectExplorerState {
         });
         self.register_map_entry(active_scene_rel);
 
+        self.scan_notes.clear();
         // Read actual on-disk top-level directory names so exact casing (`Maps`, `Behaviors`,
         // `Prefabs`, `scenes`, `behaviors`, `scripts`, `assets`) is preserved on case-insensitive Windows!
+        // Entry types come from `DirEntry::file_type`, which does not follow symbolic links:
+        // links are skipped (as `engine_sprite` refuses them in project paths), so a link loop
+        // cannot make the scan endless or list files many times over.
         if let Ok(top_entries) = std::fs::read_dir(root) {
-            let mut dirs: Vec<PathBuf> = top_entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
-                            matches!(
-                                name.to_ascii_lowercase().as_str(),
-                                "maps"
-                                    | "scenes"
-                                    | "behaviors"
-                                    | "scripts"
-                                    | "prefabs"
-                                    | "assets"
-                                    | "sprites"
-                                    | "sounds"
-                                    | "audio"
-                            )
-                        })
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for entry in top_entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                    self.note_skipped_link(root, &path);
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(path);
+                }
+            }
+            dirs.retain(|p| {
+                p.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "maps"
+                            | "scenes"
+                            | "behaviors"
+                            | "scripts"
+                            | "prefabs"
+                            | "assets"
+                            | "sprites"
+                            | "sounds"
+                            | "audio"
+                    )
                 })
-                .collect();
+            });
             dirs.sort();
             for sub_dir in dirs {
-                self.scan_subdir_recursive(root, &sub_dir);
+                self.scan_subdir_recursive(root, &sub_dir, 0);
             }
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn scan_subdir_recursive(&mut self, root: &Path, dir: &Path) {
+    fn note(&mut self, code: &'static str, root: &Path, path: &Path, detail: String) {
+        let rel_path = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        self.scan_notes.push(ProjectScanNote {
+            code,
+            rel_path,
+            detail,
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_skipped_link(&mut self, root: &Path, path: &Path) {
+        self.note(
+            "project.scan.symlink_skipped",
+            root,
+            path,
+            "Symbolic links are not followed in a project. Move or copy the files into the \
+             project folder."
+                .to_owned(),
+        );
+    }
+
+    /// A prefab's display name from its file, read only if it is a regular file of at most
+    /// [`MAX_PREFAB_SCAN_BYTES`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prefab_name_from(&mut self, root: &Path, path: &Path) -> Option<String> {
+        let len = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => return None, // Not a regular file; the walk already noted it.
+            Err(e) => {
+                self.note(
+                    "project.scan.prefab_unreadable",
+                    root,
+                    path,
+                    format!("Could not read the prefab: {e}."),
+                );
+                return None;
+            }
+        };
+        if len > MAX_PREFAB_SCAN_BYTES {
+            self.note(
+                "project.scan.prefab_too_large",
+                root,
+                path,
+                format!(
+                    "The prefab is {len} bytes; at most {MAX_PREFAB_SCAN_BYTES} are read to find \
+                     its name. It is listed without one."
+                ),
+            );
+            return None;
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.note(
+                    "project.scan.prefab_unreadable",
+                    root,
+                    path,
+                    format!("Could not read the prefab: {e}."),
+                );
+                return None;
+            }
+        };
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("prefab_id")
+                    .or_else(|| v.get("name"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_owned)
+            })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn scan_subdir_recursive(&mut self, root: &Path, dir: &Path, depth: u32) {
+        if depth >= MAX_PROJECT_SCAN_DEPTH {
+            self.note(
+                "project.scan.too_deep",
+                root,
+                dir,
+                format!(
+                    "Folders more than {MAX_PROJECT_SCAN_DEPTH} levels deep are not scanned. \
+                     Move the files up."
+                ),
+            );
+            return;
+        }
         let Ok(read) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut paths: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|d| d.path())).collect();
-        paths.sort();
-        for path in paths {
-            if path.is_dir() {
+        let mut paths: Vec<(PathBuf, std::fs::FileType)> = read
+            .filter_map(|e| e.ok())
+            .filter_map(|d| d.file_type().ok().map(|t| (d.path(), t)))
+            .collect();
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, file_type) in paths {
+            if file_type.is_symlink() {
+                self.note_skipped_link(root, &path);
+            } else if !file_type.is_dir() && !file_type.is_file() {
+                // FIFOs, sockets and devices: opening one could block the scan forever.
+                self.note(
+                    "project.scan.not_a_file",
+                    root,
+                    &path,
+                    "Not a regular file or folder (a pipe, socket or device); skipped.".to_owned(),
+                );
+            } else if file_type.is_dir() {
                 let skip_raw = path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
                     let nl = n.to_ascii_lowercase();
                     nl.starts_with('.')
@@ -806,7 +966,7 @@ impl ProjectExplorerState {
                         )
                 });
                 if !skip_raw {
-                    self.scan_subdir_recursive(root, &path);
+                    self.scan_subdir_recursive(root, &path, depth.saturating_add(1));
                 }
             } else if let Ok(rel) = path.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -816,15 +976,7 @@ impl ProjectExplorerState {
                 } else if rel_lower.ends_with(".pscript") {
                     self.register_script_entry(&rel_str, false);
                 } else if rel_lower.ends_with(".prefab.json") {
-                    let prefab_name = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
-                        .and_then(|v| {
-                            v.get("prefab_id")
-                                .or_else(|| v.get("name"))
-                                .and_then(|s| s.as_str())
-                                .map(str::to_owned)
-                        });
+                    let prefab_name = self.prefab_name_from(root, &path);
                     self.register_prefab_entry(&rel_str, prefab_name);
                 } else if rel_lower.ends_with(".png")
                     && (rel_lower.starts_with("sprites/") || rel_lower.contains("/sprites/"))

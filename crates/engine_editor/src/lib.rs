@@ -50,7 +50,8 @@ pub mod ui;
 pub mod viewport_gpu;
 
 pub use project_files::{
-    LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectFileEntry, ProjectItemKind,
+    LeftRailMode, MAX_PREFAB_SCAN_BYTES, MAX_PROJECT_MANIFEST_BYTES, MAX_PROJECT_SCAN_DEPTH,
+    OpenTabKind, ProjectExplorerState, ProjectFileEntry, ProjectItemKind, ProjectScanNote,
     VisibleTreeRow,
 };
 

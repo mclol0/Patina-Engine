@@ -896,8 +896,7 @@ impl ScriptWorkspaceState {
         &mut self,
         root: &Path,
     ) -> Option<engine_script::ScriptProjectManifest> {
-        let manifest_path = root.join("patina.project.json");
-        let text = std::fs::read_to_string(&manifest_path).ok()?;
+        let text = crate::project_files::read_project_manifest(root)?;
         let (reg, manifest) = BehaviorRegistry::from_project_manifest_json(&text).ok()?;
         self.manual_entries = reg.offline_manual();
         self.behavior_registry = reg;
