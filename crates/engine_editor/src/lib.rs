@@ -20,6 +20,8 @@ pub mod state;
 mod triggers;
 
 #[cfg(not(target_family = "wasm"))]
+pub mod animator_drafts;
+#[cfg(not(target_family = "wasm"))]
 mod comments;
 #[cfg(not(target_family = "wasm"))]
 mod crash_inspector;

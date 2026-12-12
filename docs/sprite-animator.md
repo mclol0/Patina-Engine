@@ -4,6 +4,8 @@ Place a PNG or native Aseprite sprite in a scene. Select it in Studio, choose **
 
 Add Boolean, integer or trigger parameters, then define transitions between states. An asterisk in the source dropdown matches any other state. Conditions within a transition all have to match. Use **Apply animator** to commit the validated draft as one undoable property change. **Preview fixed ticks** accepts timed inputs and displays the resulting frame from the actual imported sprite.
 
+An unapplied draft is kept per entity in Studio's state (`StudioState::animator_drafts`). Selecting another entity keeps it, and selecting the entity again brings it back. The unsaved-changes prompt counts every draft. Its Save applies each one as its own undoable property change, and Discard drops them. `StudioState::unsaved_drafts` reads them as `{"kind":"animator","entity":"<decimal id>","definition":{...}}`, the shape the MCP `unsaved_drafts` tool uses. An MCP session holds no animator drafts. Its animator edits are scene property commands that apply at once, and `animator_sample` takes a draft definition inline without keeping it. A Studio running in another process keeps its drafts in that process.
+
 ## Tick order
 
 A machine starts its entry clip on its first fixed tick. At each later tick it chooses the first matching transition, ordered by descending priority. Equal priorities keep the list order shown in Studio. A winning transition consumes the triggers it tested. Other triggers stay latched until used or cleared. Multiple calls to fire the same pending trigger coalesce. Boolean and integer parameters keep their last values.

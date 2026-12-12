@@ -34,6 +34,14 @@ pub enum UnsavedDraft {
         #[serde(serialize_with = "decimal")]
         revision: u64,
     },
+    /// An entity's animator state machine with edits not yet applied to the scene.
+    Animator {
+        /// The entity's stable scene ID.
+        #[serde(serialize_with = "decimal")]
+        entity: u64,
+        /// The state machine in the editor, as its `engine.animator` definition.
+        definition: Value,
+    },
     /// A sprite source whose import settings have edits not yet written.
     Sprite {
         /// Project-relative path of the sprite source.

@@ -1,5 +1,5 @@
 //! State-machine editing shares the scene property command and imported-sprite tick sampler.
-use crate::StudioState;
+use crate::{StudioState, animator_drafts::AnimatorDrafts};
 use egui::{ComboBox, DragValue, Ui};
 use engine_core::animator::{
     Comparison, Condition, Definition, Mode, Parameter, State, Transition,
@@ -7,12 +7,10 @@ use engine_core::animator::{
 use engine_scene::{SceneEntityId, sprite_source::SpriteSource};
 use engine_sprite::project::animator::{Cue, Edge, Input, sample};
 use serde_json::Value;
+/// The Inspector's animator section. Its drafts live in [`StudioState::animator_drafts`]; the
+/// panel keeps only the preview it draws.
 #[derive(Default)]
 pub(super) struct Panel {
-    selection: Option<(SceneEntityId, Value)>,
-    draft: Definition,
-    /// Unapplied edits of entities no longer selected, restored when they are selected again.
-    parked: std::collections::BTreeMap<SceneEntityId, Definition>,
     state_name: String,
     param_name: String,
     rule_name: String,
@@ -22,44 +20,25 @@ pub(super) struct Panel {
     problem: Option<String>,
 }
 impl Panel {
-    /// The selected entity, if its state machine has edits not yet applied.
-    fn selected_unsaved(&self) -> Option<SceneEntityId> {
-        self.selection
-            .as_ref()
-            .filter(|(_, applied)| serde_json::to_value(&self.draft).ok().as_ref() != Some(applied))
-            .map(|(id, _)| *id)
-    }
-    /// Entities whose state machines have edits not yet applied, the selected one included.
-    pub(super) fn unsaved(&self) -> Vec<SceneEntityId> {
-        let mut ids: Vec<_> = self.parked.keys().copied().collect();
-        ids.extend(self.selected_unsaved());
-        ids.sort_unstable();
-        ids
-    }
-    /// Apply every unapplied edit through the undoable property command, one step each.
-    pub(super) fn save_unsaved(&mut self, studio: &mut StudioState) -> Result<(), String> {
-        while let Some((&id, def)) = self.parked.first_key_value() {
-            apply_definition(studio, id, def)?;
-            self.parked.remove(&id);
-        }
-        let Some(id) = self.selected_unsaved() else {
-            return Ok(());
-        };
-        let value = apply_definition(studio, id, &self.draft)?;
-        self.selection = Some((id, value));
-        Ok(())
-    }
-    /// Drop unapplied edits; the next draw reloads the applied definition.
-    pub(super) fn discard_unsaved(&mut self) {
-        self.parked.clear();
-        if self.selected_unsaved().is_some() {
-            self.selection = None;
-        }
-    }
     pub(super) fn draw(
         &mut self,
         ui: &mut Ui,
         studio: &mut StudioState,
+        id: SceneEntityId,
+        definition: Option<&Value>,
+        source: Option<&Value>,
+    ) {
+        // The drafts are taken out of Studio's state for the frame, so the section can apply
+        // through `studio` while editing them, and put back after.
+        let mut drafts = std::mem::take(&mut studio.animator_drafts);
+        self.draw_drafts(ui, studio, &mut drafts, id, definition, source);
+        studio.animator_drafts = drafts;
+    }
+    fn draw_drafts(
+        &mut self,
+        ui: &mut Ui,
+        studio: &mut StudioState,
+        drafts: &mut AnimatorDrafts,
         id: SceneEntityId,
         definition: Option<&Value>,
         source: Option<&Value>,
@@ -70,40 +49,29 @@ impl Panel {
                 if let Some(clip) = source.and_then(|s| s["clip"].as_str()) {
                     def.states.get_mut("idle").unwrap().clip = clip.into();
                 }
-                self.apply(studio, id, &def);
+                Self::apply(studio, drafts, id, &def);
             }
             return;
         };
-        if self
-            .selection
-            .as_ref()
-            .is_none_or(|(old, def)| *old != id || def != value)
-        {
-            let Ok(def) = serde_json::from_value(value.clone()) else {
-                return;
-            };
-            // Selecting another entity parks the previous one's unapplied edits rather than
-            // dropping them; selecting it again brings them back.
-            if let Some(previous) = self.selected_unsaved()
-                && previous != id
-            {
-                self.parked
-                    .insert(previous, std::mem::take(&mut self.draft));
+        // Selecting another entity parks the previous one's unapplied edits rather than
+        // dropping them; selecting it again brings them back.
+        match drafts.select(id, value) {
+            None => return,
+            Some(true) => {
+                self.picture = None;
+                self.inputs.clear();
+                self.preview_ticks = 1;
+                self.problem = None;
             }
-            self.draft = self.parked.remove(&id).unwrap_or(def);
-            self.selection = Some((id, value.clone()));
-            self.picture = None;
-            self.inputs.clear();
-            self.preview_ticks = 1;
-            self.problem = None;
+            Some(false) => {}
         }
         ui.collapsing("Sprite animator", |ui| {
             ui.add_enabled_ui(studio.pie.is_none(), |ui| {
-                self.states(ui);
-                self.parameters(ui);
-                self.rules(ui);
-                let valid = self.draft.validate();
-                let changed = serde_json::to_value(&self.draft).is_ok_and(|v| &v != value);
+                self.states(ui, drafts.draft_mut());
+                self.parameters(ui, drafts.draft_mut());
+                self.rules(ui, drafts.draft_mut());
+                let valid = drafts.draft().validate();
+                let changed = serde_json::to_value(drafts.draft()).is_ok_and(|v| &v != value);
                 if let Err(e) = &valid {
                     ui.label(e);
                 }
@@ -114,7 +82,8 @@ impl Panel {
                     )
                     .clicked()
                 {
-                    self.apply(studio, id, &self.draft.clone());
+                    let def = drafts.draft().clone();
+                    Self::apply(studio, drafts, id, &def);
                 }
             });
             if let Some(root) = &studio.files.project_root
@@ -127,7 +96,7 @@ impl Panel {
                             .range(1..=3600)
                             .prefix("Tick "),
                     );
-                    let names: Vec<_> = self.draft.parameters.keys().cloned().collect();
+                    let names: Vec<_> = drafts.draft().parameters.keys().cloned().collect();
                     let mut delete = None;
                     for (i, input) in self.inputs.iter_mut().enumerate() {
                         ui.push_id(("input", i), |ui| {
@@ -145,7 +114,7 @@ impl Panel {
                                     names.iter().cloned(),
                                 );
                                 if old != input.parameter
-                                    && let Some(p) = self.draft.parameters.get(&input.parameter)
+                                    && let Some(p) = drafts.draft().parameters.get(&input.parameter)
                                 {
                                     input.value = input_for(p);
                                 }
@@ -172,7 +141,7 @@ impl Panel {
                     if let Some(i) = delete {
                         self.inputs.remove(i);
                     }
-                    if let Some((id, kind)) = self.draft.parameters.first_key_value()
+                    if let Some((id, kind)) = drafts.draft().parameters.first_key_value()
                         && self.inputs.len() < 512
                         && ui.button("Add input").clicked()
                     {
@@ -187,7 +156,7 @@ impl Panel {
                         match sample(
                             root,
                             &src,
-                            self.draft.clone(),
+                            drafts.draft().clone(),
                             self.preview_ticks,
                             60,
                             &self.inputs,
@@ -230,8 +199,13 @@ impl Panel {
             }
         });
     }
-    fn apply(&mut self, studio: &mut StudioState, id: SceneEntityId, def: &Definition) {
-        self.parked.remove(&id);
+    fn apply(
+        studio: &mut StudioState,
+        drafts: &mut AnimatorDrafts,
+        id: SceneEntityId,
+        def: &Definition,
+    ) {
+        drafts.forget(id);
         studio.last_error_banner = studio
             .set_entity_property(
                 id,
@@ -243,16 +217,16 @@ impl Panel {
             .err()
             .map(|e| e.to_string());
     }
-    fn states(&mut self, ui: &mut Ui) {
+    fn states(&mut self, ui: &mut Ui, draft: &mut Definition) {
         ui.label("Entry state");
         choice(
             ui,
             "initial",
-            &mut self.draft.initial,
-            self.draft.states.keys().cloned(),
+            &mut draft.initial,
+            draft.states.keys().cloned(),
         );
         let mut remove = None;
-        for (id, s) in &mut self.draft.states {
+        for (id, s) in &mut draft.states {
             ui.push_id(("state", id), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(id);
@@ -272,7 +246,7 @@ impl Panel {
             });
         }
         if let Some(s) = remove {
-            self.draft.states.remove(&s);
+            draft.states.remove(&s);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("State ID");
@@ -280,13 +254,13 @@ impl Panel {
             if ui
                 .add_enabled(
                     engine_core::animator::valid_id(&self.state_name)
-                        && !self.draft.states.contains_key(&self.state_name),
+                        && !draft.states.contains_key(&self.state_name),
                     egui::Button::new("Add state"),
                 )
                 .clicked()
             {
                 let id = std::mem::take(&mut self.state_name);
-                self.draft.states.insert(
+                draft.states.insert(
                     id.clone(),
                     State {
                         clip: id,
@@ -296,10 +270,10 @@ impl Panel {
             }
         });
     }
-    fn parameters(&mut self, ui: &mut Ui) {
+    fn parameters(&mut self, ui: &mut Ui, draft: &mut Definition) {
         ui.collapsing("Parameters", |ui| {
             let mut remove = None;
-            for (id, p) in &mut self.draft.parameters {
+            for (id, p) in &mut draft.parameters {
                 ui.push_id(id, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(id);
@@ -334,7 +308,7 @@ impl Panel {
                 });
             }
             if let Some(key) = remove {
-                self.draft.parameters.remove(&key);
+                draft.parameters.remove(&key);
             }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Parameter ID");
@@ -342,25 +316,25 @@ impl Panel {
                 if ui
                     .add_enabled(
                         engine_core::animator::valid_id(&self.param_name)
-                            && !self.draft.parameters.contains_key(&self.param_name),
+                            && !draft.parameters.contains_key(&self.param_name),
                         egui::Button::new("Add parameter"),
                     )
                     .clicked()
                 {
-                    self.draft
+                    draft
                         .parameters
                         .insert(std::mem::take(&mut self.param_name), Parameter::Trigger);
                 }
             });
         });
     }
-    fn rules(&mut self, ui: &mut Ui) {
+    fn rules(&mut self, ui: &mut Ui, draft: &mut Definition) {
         ui.collapsing("Transitions", |ui| {
-            let states: Vec<_> = self.draft.states.keys().cloned().collect();
-            let params = &self.draft.parameters;
+            let states: Vec<_> = draft.states.keys().cloned().collect();
+            let params = &draft.parameters;
             let mut remove = None;
             let mut up = None;
-            for (i, t) in self.draft.transitions.iter_mut().enumerate() {
+            for (i, t) in draft.transitions.iter_mut().enumerate() {
                 ui.push_id(("rule", i), |ui| {
                     ui.collapsing(&t.id, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -448,9 +422,9 @@ impl Panel {
                 });
             }
             if let Some(i) = up {
-                self.draft.transitions.swap(i, i - 1);
+                draft.transitions.swap(i, i - 1);
             } else if let Some(i) = remove {
-                self.draft.transitions.remove(i);
+                draft.transitions.remove(i);
             }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Transition ID");
@@ -459,16 +433,12 @@ impl Panel {
                     && ui
                         .add_enabled(
                             engine_core::animator::valid_id(&self.rule_name)
-                                && !self
-                                    .draft
-                                    .transitions
-                                    .iter()
-                                    .any(|t| t.id == self.rule_name),
+                                && !draft.transitions.iter().any(|t| t.id == self.rule_name),
                             egui::Button::new("Add transition"),
                         )
                         .clicked()
                 {
-                    self.draft.transitions.push(Transition {
+                    draft.transitions.push(Transition {
                         id: std::mem::take(&mut self.rule_name),
                         from: None,
                         to: to.clone(),
@@ -527,24 +497,10 @@ fn condition(parameter: String, p: &Parameter) -> Condition {
     }
 }
 
-/// Apply `def` to `id`'s animator through the undoable property command.
-fn apply_definition(
-    studio: &mut StudioState,
-    id: SceneEntityId,
-    def: &Definition,
-) -> Result<Value, String> {
-    def.validate()
-        .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
-    let value = serde_json::to_value(def).map_err(|e| e.to_string())?;
-    studio
-        .set_entity_property(id, "engine.animator", "definition", value.clone(), None)
-        .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_scene::drafts::UnsavedDraft;
 
     #[test]
     fn an_unapplied_animator_edit_is_unsaved_until_applied_or_discarded() {
@@ -562,23 +518,39 @@ mod tests {
             .unwrap();
         studio.undo.mark_saved();
         let mut ui = crate::ui::StudioUiInteraction::new();
-        ui.animator_panel.selection = Some((id, serde_json::to_value(&def).unwrap()));
-        ui.animator_panel.draft = def;
+        let applied = serde_json::to_value(&def).unwrap();
+        assert_eq!(studio.animator_drafts.select(id, &applied), Some(true));
         assert!(
-            ui.unsaved_drafts().is_empty(),
+            studio.unsaved_drafts().is_empty(),
             "an unchanged draft is clean"
         );
-        ui.animator_panel.draft.states.get_mut("idle").unwrap().clip = "walk".into();
+        assert!(!studio.has_any_unsaved_changes());
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = "walk".into();
+        // The draft is Studio state: it is read, with the definition the Inspector shows, with
+        // no frame drawn.
+        let read = studio.unsaved_drafts();
+        assert!(matches!(
+            &read[..],
+            [UnsavedDraft::Animator { entity, definition }]
+                if *entity == id.0 && definition["states"]["idle"]["clip"] == "walk"
+        ));
         assert_eq!(
-            ui.unsaved_drafts(),
-            [format!("animator on entity #{}", id.0)]
+            serde_json::to_value(&read).unwrap()[0]["entity"],
+            id.0.to_string(),
+            "entity IDs read as decimal strings"
         );
-        studio.ui_unsaved_drafts = ui.unsaved_drafts();
         assert!(!studio.request_close_window(), "closing asks first");
+        studio.modal = None;
 
         // Save applies it through the undoable property command.
         ui.save_unsaved_drafts(&mut studio).unwrap();
-        assert!(studio.ui_unsaved_drafts.is_empty());
+        assert!(studio.unsaved_drafts().is_empty());
         let applied =
             studio.doc.entities[&id].components["engine.animator"]["definition"]["states"]["idle"]
                 ["clip"]
@@ -586,9 +558,16 @@ mod tests {
         assert_eq!(applied, "walk");
         assert!(studio.undo.is_dirty(), "the scene now holds the edit");
 
-        ui.animator_panel.draft.states.get_mut("idle").unwrap().clip = "run".into();
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = "run".into();
+        assert!(!studio.unsaved_drafts().is_empty());
         ui.discard_unsaved_drafts(&mut studio);
-        assert!(studio.ui_unsaved_drafts.is_empty());
+        assert!(studio.unsaved_drafts().is_empty());
     }
 
     /// Draw the Inspector's animator section for `id`, as Studio does each frame.
@@ -625,29 +604,41 @@ mod tests {
         studio.undo.mark_saved();
         let mut panel = Panel::default();
         draw_for(&mut panel, &mut studio, a);
-        panel.draft.states.get_mut("idle").unwrap().clip = "walk".into();
-        assert_eq!(panel.unsaved(), [a]);
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = "walk".into();
+        assert_eq!(studio.animator_drafts.unsaved(), [a]);
 
         // Selecting B keeps A's edit, still counted for the unsaved-changes prompt.
         draw_for(&mut panel, &mut studio, b);
         assert_eq!(
-            panel.draft,
+            *studio.animator_drafts.draft(),
             Definition::default(),
             "B shows its own machine"
         );
-        assert_eq!(panel.unsaved(), [a]);
+        assert_eq!(studio.animator_drafts.unsaved(), [a]);
         // Selecting A again brings the edit back.
         draw_for(&mut panel, &mut studio, a);
-        assert_eq!(panel.draft.states["idle"].clip, "walk");
-        assert_eq!(panel.unsaved(), [a]);
+        assert_eq!(studio.animator_drafts.draft().states["idle"].clip, "walk");
+        assert_eq!(studio.animator_drafts.unsaved(), [a]);
 
         // An edit on B too: Save applies both through the undoable property command.
         draw_for(&mut panel, &mut studio, b);
-        panel.draft.states.get_mut("idle").unwrap().clip = "run".into();
-        assert_eq!(panel.unsaved(), [a, b]);
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = "run".into();
+        assert_eq!(studio.animator_drafts.unsaved(), [a, b]);
         let revision = studio.undo.revision();
-        panel.save_unsaved(&mut studio).unwrap();
-        assert!(panel.unsaved().is_empty());
+        studio.save_unsaved_drafts().unwrap();
+        assert!(studio.animator_drafts.unsaved().is_empty());
         let clip = |studio: &StudioState, id: SceneEntityId| {
             studio.doc.entities[&id].components["engine.animator"]["definition"]["states"]
                 ["idle"]["clip"]
@@ -663,11 +654,17 @@ mod tests {
 
         // Discard drops parked drafts too.
         draw_for(&mut panel, &mut studio, a);
-        panel.draft.states.get_mut("idle").unwrap().clip = "jump".into();
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = "jump".into();
         draw_for(&mut panel, &mut studio, b);
-        panel.discard_unsaved();
-        assert!(panel.unsaved().is_empty());
+        studio.discard_unsaved_drafts();
+        assert!(studio.animator_drafts.unsaved().is_empty());
         draw_for(&mut panel, &mut studio, a);
-        assert_eq!(panel.draft.states["idle"].clip, "walk");
+        assert_eq!(studio.animator_drafts.draft().states["idle"].clip, "walk");
     }
 }

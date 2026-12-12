@@ -956,9 +956,6 @@ pub struct StudioState {
     pub restore_focus_after_modal: bool,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
-    /// Unsaved edits still held by Studio's panels (the animator), as of the last frame
-    /// drawn. They count as unsaved work for closing and switching projects.
-    pub ui_unsaved_drafts: Vec<String>,
     /// Material files open in the Material Editor, with their unapplied text and unsaved
     /// revisions. Read them with [`Self::unsaved_drafts`]. Native only, like the editor.
     #[cfg(not(target_family = "wasm"))]
@@ -967,6 +964,10 @@ pub struct StudioState {
     /// unsaved revisions. Read them with [`Self::unsaved_drafts`]. Native only.
     #[cfg(not(target_family = "wasm"))]
     pub sprite_drafts: engine_sprite::project::SpriteDrafts,
+    /// The Inspector animator's unapplied state-machine edits, per entity. Read them with
+    /// [`Self::unsaved_drafts`]. Native only.
+    #[cfg(not(target_family = "wasm"))]
+    pub animator_drafts: crate::animator_drafts::AnimatorDrafts,
 }
 
 impl Default for StudioState {
@@ -1077,11 +1078,12 @@ impl StudioState {
             start_screen_just_opened: false,
             restore_focus_after_modal: false,
             should_exit_app: false,
-            ui_unsaved_drafts: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             material_drafts: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             sprite_drafts: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            animator_drafts: Default::default(),
         };
         studio.refresh_validation();
         studio.log(
@@ -4817,13 +4819,14 @@ end
             || self.prefab_drafts.values().any(|d| d.dirty())
             || self.parked_maps.values().any(|map| map.undo.is_dirty())
             || self.scripts.has_dirty_scripts()
-            || !self.ui_unsaved_drafts.is_empty()
             || self.has_unsaved_editor_drafts()
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn has_unsaved_editor_drafts(&self) -> bool {
-        !self.material_drafts.unsaved().is_empty() || !self.sprite_drafts.unsaved().is_empty()
+        !self.material_drafts.unsaved().is_empty()
+            || !self.sprite_drafts.unsaved().is_empty()
+            || !self.animator_drafts.unsaved().is_empty()
     }
 
     #[cfg(target_family = "wasm")]
@@ -4837,6 +4840,7 @@ end
     pub fn unsaved_drafts(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         let mut drafts = self.material_drafts.read_unsaved();
         drafts.extend(self.sprite_drafts.read_unsaved());
+        drafts.extend(self.animator_drafts.read_unsaved());
         drafts
     }
 
@@ -4845,7 +4849,8 @@ end
     #[cfg(not(target_family = "wasm"))]
     pub fn save_unsaved_drafts(&mut self) -> Result<(), String> {
         self.material_drafts.save_unsaved()?;
-        self.sprite_drafts.save_unsaved()
+        self.sprite_drafts.save_unsaved()?;
+        crate::animator_drafts::save_unsaved(self)
     }
 
     /// Drop every unsaved editor draft, as the unsaved-changes prompt's Discard does.
@@ -4853,6 +4858,7 @@ end
     pub fn discard_unsaved_drafts(&mut self) {
         self.material_drafts.discard_unsaved();
         self.sprite_drafts.discard_unsaved();
+        self.animator_drafts.discard_unsaved();
     }
 
     /// Checks whether a specific project-relative path has unsaved edits.
