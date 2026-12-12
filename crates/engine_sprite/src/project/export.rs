@@ -704,8 +704,7 @@ fn prepare(
                     {
                         return Err(format!("{sound} changed during export; retry"));
                     }
-                    let sidecar = format!("{sound}.meta.json");
-                    if files::json(&root, &sidecar)?.is_some() {
+                    if let Some(sidecar) = read_sound_sidecar(&root, &sound)? {
                         source_paths.insert(sidecar);
                     }
                     source_paths.insert(sound);
@@ -879,6 +878,30 @@ fn file_len(path: &Path) -> Result<u64, String> {
 /// `kind` of [`component_files`] and of a [`engine_scene::preview::ASSET_MISSING`] problem.
 pub const MATERIAL_ASSET: &str = "material";
 pub const AUDIO_ASSET: &str = "audio";
+/// A sound's optional loop sidecar, `<sound>.meta.json` ([`sound_sidecar`]).
+pub const SOUND_SIDECAR: &str = "sound_sidecar";
+
+/// The optional loop sidecar export carries with sound `sound`: `<sound>.meta.json`.
+pub fn sound_sidecar(sound: &str) -> String {
+    format!("{sound}.meta.json")
+}
+
+/// Sound `sound`'s optional sidecar ([`sound_sidecar`]) as export reads it from the project at
+/// `root` (canonical): its path when present, `None` when absent, or why export refuses it, from
+/// the file alone (a symlink, not a file, over the import-metadata limit, or unreadable). Export
+/// copies it without reading its fields; the game ignores fields it cannot read.
+fn read_sound_sidecar(root: &Path, sound: &str) -> Result<Option<String>, String> {
+    let sidecar = sound_sidecar(sound);
+    Ok(files::json(root, &sidecar)?.map(|_| sidecar))
+}
+
+/// Why export refuses sound `sound`'s optional sidecar in the project at `root`, in export's
+/// words ([`read_sound_sidecar`], export's own judgement), or `None` when export accepts it or
+/// it is absent. Reads at most the import-metadata limit plus one byte.
+pub fn sound_sidecar_refusal(root: &Path, sound: &str) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    read_sound_sidecar(&root, sound).err()
+}
 pub const IMAGE_ASSET: &str = "image";
 
 /// The project files export reads for one of an entity's components, as `(kind, path)`: a

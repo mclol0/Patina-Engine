@@ -225,6 +225,12 @@ pub const ASSET_TOO_LARGE: &str = "scene.asset_too_large";
 /// export reports it.
 pub const STRUCTURE_UNUSABLE: &str = "scene.structure_unusable";
 
+/// Problem code: export refuses the optional loop sidecar (`<sound>.meta.json`) of a sound an
+/// entity's component names: a symlink, not a file, over the import-metadata limit, or
+/// unreadable. A missing sidecar is fine. `asset_ref` is the sidecar, `asset_kind` is
+/// `sound_sidecar`, and the message carries export's reason.
+pub const SOUND_SIDECAR_UNUSABLE: &str = "scene.sound_sidecar_unusable";
+
 /// Problem code: an entity is destructible but has no `engine.transform`, so it has nowhere to
 /// stand: Play does not stand it and export refuses the scene, before it judges anything else
 /// about the destructible. `entity` is the entity.

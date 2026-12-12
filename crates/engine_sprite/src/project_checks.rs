@@ -14,8 +14,8 @@
 use crate::project::export;
 use engine_scene::preview::{
     ASSET_MISSING, ASSET_TOO_LARGE, MATERIAL_FILE_MISSING, MATERIAL_INVALID, ProblemDiagnostic,
-    ProblemFinding, ProblemSeverity, ProblemSize, SceneValidator, ScriptCheck, ValidationProblem,
-    validate_scene,
+    ProblemFinding, ProblemSeverity, ProblemSize, SOUND_SIDECAR_UNUSABLE, SceneValidator,
+    ScriptCheck, ValidationProblem, validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -402,7 +402,10 @@ pub fn asset_problems(
 /// problem, unless one of the entity's components names the same file and it is reported as
 /// such. A file export would find but refuses as larger than it reads for that kind
 /// ([`export::over_cap`], export's own limits, from the file's metadata) is one
-/// [`ASSET_TOO_LARGE`] problem instead.
+/// [`ASSET_TOO_LARGE`] problem instead. A sound export would read whose optional sidecar export
+/// refuses ([`export::sound_sidecar_refusal`], export's own judgement and words) is one
+/// [`SOUND_SIDECAR_UNUSABLE`] problem; export reads the sidecar only after the sound, so a
+/// missing or oversized sound keeps its own problem alone.
 fn missing_files(
     root: &Path,
     id: engine_scene::SceneEntityId,
@@ -425,6 +428,28 @@ fn missing_files(
             if export::asset_is_file(root, &path) {
                 if let Some(size) = export::over_cap(root, &path, kind) {
                     out.push(too_large(id, &path, kind, size, None));
+                    continue;
+                }
+                if kind == export::AUDIO_ASSET
+                    && let Some(reason) = export::sound_sidecar_refusal(root, &path)
+                {
+                    let sidecar = export::sound_sidecar(&path);
+                    out.push(ValidationProblem {
+                        severity: ProblemSeverity::Error,
+                        message: format!(
+                            "Entity #{}'s sound `{path}` has a loop sidecar `{sidecar}` export cannot read ({reason}), so export refuses this map. Fix or remove the sidecar; a sound needs none.",
+                            id.0
+                        ),
+                        entity: Some(id),
+                        asset_ref: Some(sidecar),
+                        code: Some(SOUND_SIDECAR_UNUSABLE),
+                        diagnostic: None,
+                        asset_kind: Some(export::SOUND_SIDECAR),
+                        parameter: None,
+                        material: None,
+                        size: None,
+                        finding: None,
+                    });
                     continue;
                 }
                 if kind == export::MATERIAL_ASSET {
