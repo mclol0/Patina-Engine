@@ -27,7 +27,7 @@ fn three_maps() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 /// Every file under `root` with its bytes, except the MCP writer lock.
-fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -51,7 +51,7 @@ fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The paths whose bytes differ between two trees.
-fn differ(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+pub(super) fn differ(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
     let mut paths: Vec<String> = a.keys().chain(b.keys()).cloned().collect();
     paths.sort();
     paths.dedup();
@@ -157,7 +157,7 @@ fn a_script_rename_repoints_every_map_in_studio_and_over_mcp_and_undo_puts_them_
     // tab, so it gets an unsaved edit there; MCP holds only its open map.
     let preview = file_ops::preview_references(&mut s, GUIDE, MENTOR).unwrap();
     assert_eq!(
-        studio_maps(&preview),
+        studio_maps(&preview.maps),
         [entry(MAIN, false), entry(NORTH, false), entry(SOUTH, true)]
     );
     let plan = c.call(

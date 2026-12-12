@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -868,7 +868,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **Mutations:** open-map-only (no disk rewrite and no parked maps) fails 5 of 6; parked maps skipped fails the parity test.
       - The existing `file_ops` (3) and `project_file_ops` tests pass.
     - **Run:** fmt; clippy for `engine_scene` (project-files and all features), `engine_editor` and `engine_mcp` native, and `engine_scene`/`engine_editor` wasm32; workspace check. Tests: `engine_scene` (17, 23 with project-files, 33 all features), `engine_mcp` 79, `engine_editor` 153, `engine_sprite --features scene` 23, `engine_script` 50.
-    - **Not re-pointed (out of this slice):** `patina.behavior` references in prefab files and prefab drafts, and in a map's `.autosave.json` recovery copy. Studio has no dry-run preview UI; agents preview with `dry_run`, and Studio logs the result.
+    - **Not re-pointed (out of this slice):** `patina.behavior` references in prefab files and prefab drafts (fixed in item 68, hub #2639), and in a map's `.autosave.json` recovery copy. Studio has no dry-run preview UI; agents preview with `dry_run`, and Studio logs the result.
     - **Found here, fixed in item 66 (hub #2635):** Studio's save wrote the typed scene and dropped a map's unknown keys, while MCP's `scene_save` kept them. Saved bytes also differed between the two (struct order vs sorted keys). The rename never saves.
 
 66. **Saving a map keeps its unknown keys, and Studio and MCP write the same bytes (hub #2635, queue item 3).**
@@ -931,13 +931,60 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - tests: `engine_scene` 22/28/38 (default, project-files, all features), `engine_mcp` 83, `engine_editor` 155, `engine_sprite` 23 (scene) and 31 (destruction), `engine` area_streaming 5, destruction2d 6, `engine_playtest` 4;
       - **export proofs, same numbers as items 64 and 66:** painted, starter, lit, material, Meadowbrook, wall, cooked, scripthit, cues and authored on Chromium WebGPU and WebGL2, backend asserted. Natively: Meadowbrook greeting, lit `player=168,96`, the same three destruction digests, and cues with 4 reports.
       - Dev web player size is unchanged (within ±1 KB).
-    - **Remains:** the item 66 limits (number spelling, kept keys sorted after the known fields) and the item 65 gaps (script references in prefab files, prefab drafts and `.autosave.json` copies are not re-pointed by a rename).
+    - **Remains:** the item 66 limits (number spelling, kept keys sorted after the known fields) and the item 65 gaps (script references in prefab files and prefab drafts, fixed in item 68, and `.autosave.json` copies are not re-pointed by a rename).
+68. **A script rename re-points prefab files and held prefab drafts (hub #2639, queue item 3).**
+    - **Reproduced at `c400124`:** Meadowbrook with two prefab files using `guide.pscript`. `guide_kit` has an instance (entity 12) in the open map; `held_kit` is open in a Studio tab as a draft. The script was renamed in Studio and over MCP `project_file_edit`.
+      - **The dry run and the result listed only maps.** Both prefab files kept `guide.pscript` in both hosts, and Studio's held draft was not re-pointed (not dirty).
+      - **What broke:** instance 12 still resolved `guide.pscript`. Studio's Play refused ("`behaviors/guide.pscript` (attached to #12) is missing"), and MCP's `scene_export` dry run refused with `export_error` on entity 12.
+      - **What did not flag it:** MCP's `scene_validate` reports no missing script (pre-existing, not changed here).
+      - **What each host holds:** Studio holds prefab drafts per open prefab tab (`prefab_drafts`, each with its own edit/undo history, `PrefabDraft::edit`). MCP holds no prefab draft and has no prefab write path.
+    - **Fix, in `engine_scene::file_ops` behind `ProjectFileHost`:** a prefab is re-pointed when its own `patina.behavior.asset` is the script (`prefab_uses_script`, `point_prefab_reference`).
+      - **Held drafts:** a prefab a host holds as a draft (`held_prefabs`, `relocated_prefabs`; Studio's tabs, none in MCP) gets an edit on the draft and is left unsaved.
+      - **Prefab files:** every other prefab in the file list is planned with the maps (`plan_prefab_rewrites`), read and checked before anything is written, and rewritten in the reference's text only. Maps and prefabs are written as one operation, so a failure puts every written file back.
+      - **Registry:** both hosts then reload the project's prefabs (`reload_prefabs`), so instances resolve the new path.
+      - **Dry run and result:** `file_ops::preview_references` now returns `ScriptReferences { maps, prefabs }`. MCP's dry run and result add `prefabs: [{prefab, on_disk}]`, and Studio's log names them.
+      - **Undo File Action:** `FileUndoRecord::RenamedOrMoved` gains `prefabs`. A file unchanged since gets its bytes back; a file edited since keeps the edit with the reference re-pointed back; a held draft is re-pointed back, unsaved; a refusal keeps the record.
+      - **Refusals, naming the prefab:** `SceneSdkError::PrefabReference`, and `prefab` in MCP's error. Codes:
+        - `project.references.prefab_unreadable`;
+        - `project.references.prefab_unparseable` (also a newer schema);
+        - `project.references.not_located` (escaped reference);
+        - `project.references.prefab_changed`;
+        - `project.references.write_failed`.
+      - **Not blocking:** a broken prefab that never mentions the script does not block the rename. Prefabs are parsed, never validated, so the item 67 `UnknownField` save refusal does not block renames.
+      - **Unchanged:** renames of other kinds touch no prefab. Trash, path refusals, `expected_revision`, permission tiers and audit are unchanged.
+      - **Other changes:** `PrefabDraft::edit` is now built for wasm too, since the browser Studio re-points held drafts. The `project_file_edit` description says "every map and prefab" (+11 bytes; `tools/list` stays under its budget).
+    - **Tests:**
+      - **`engine_mcp` `rename_prefab_references` (9):**
+        - **Dry runs match:** Studio and MCP list the same prefabs and change nothing.
+        - **Rename gives the same trees:** identical disk trees apart from the draft Studio holds unsaved. The rewritten prefab equals the template with only the reference changed, unknown key intact.
+        - **The instance works afterwards:** it resolves the new path, Studio's Play starts and MCP's export dry run passes. Saving Studio's draft writes MCP's bytes.
+        - **Undo returns both copies byte for byte.**
+        - **A prefab edited after a move** keeps the edit through Undo.
+        - **The held draft** re-points through its own Undo and Redo, and an unknown field in a known component does not block the rename.
+        - **Refused alike, nothing changed:** unparseable, newer-schema, escaped-reference and unreadable prefabs that mention the script.
+        - **Not blocking:** a broken prefab that does not mention the script.
+        - **Other kinds:** renaming a map touches no prefab.
+      - **`engine_scene` `file_ops`:** a prefab changed meanwhile refuses with `prefab_changed`, and the written map is put back.
+      - **Failed on the old code:** at `c400124` the probe of the same fixture showed no prefab listed or re-pointed, Play refused and export refused.
+      - **Mutations, each failing tests:** skipping prefab files fails 8, skipping held drafts fails 2, skipping the registry reload fails 1.
+      - The existing `rename_references`, `file_ops`, prefab and `unknown_keys` tests pass.
+    - **Run:**
+      - fmt;
+      - clippy: `engine_scene` all features, `engine_scene`/`engine_editor`/`engine_mcp`, `engine_sprite` scene, the destruction engine targets, wasm32 for `engine_scene` (project-files), `engine_editor` and the plain web player;
+      - workspace check;
+      - tests: `engine_scene` 22/29/39 (default, project-files, all features), `engine_mcp` 92, `engine_editor` 155, `engine_sprite` 23 (scene) and 31 (destruction), `engine` area_streaming 5, destruction2d 6, `engine_playtest` 4;
+      - **export proofs, same numbers as items 64, 66 and 67:** painted, starter, lit, material, Meadowbrook, wall, cooked, scripthit, cues and authored on Chromium WebGPU and WebGL2, backend asserted. Natively, the same three destruction digests.
+    - **Remains:**
+      - **Held drafts:** a held prefab draft stays as its file says until it is saved, so instances of a held prefab resolve the old path (Play refuses) until the draft is saved.
+      - **Named, not fixed:** script references in `.autosave.json` recovery copies of maps and prefabs; number spelling; the prefab `UnknownField` validation decision.
+      - **Missing scripts:** MCP's `scene_validate` does not report an entity whose script is missing.
+      - **No Studio dry-run UI.**
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40, 65, 66 and 67).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40, 65, 66, 67 and 68).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
