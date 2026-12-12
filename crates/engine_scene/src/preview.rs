@@ -108,6 +108,9 @@ pub struct ValidationProblem {
     pub code: Option<&'static str>,
     /// For [`SCRIPT_UNCOMPILABLE`], the compiler's diagnostic.
     pub diagnostic: Option<ProblemDiagnostic>,
+    /// For [`ASSET_MISSING`], the kind of file the entity names: `material`, `audio` or
+    /// `image`.
+    pub asset_kind: Option<&'static str>,
 }
 
 /// A compiler diagnostic carried by a validation problem.
@@ -143,6 +146,11 @@ pub enum ScriptCheck {
 /// Problem code: an entity's `patina.behavior` names a script the project does not have, so
 /// Play and export refuse the scene. `asset_ref` is the script's path.
 pub const SCRIPT_MISSING: &str = "scene.script_missing";
+
+/// Problem code: one of an entity's components names a project file export reads, other than
+/// a script or a sprite source (a material, a sound or an image), and the project has no such
+/// file, so export refuses the scene. `asset_ref` is the file's path and `asset_kind` its kind.
+pub const ASSET_MISSING: &str = "scene.asset_missing";
 
 /// One problem for each entity whose behavior script, resolved through its prefab as Play
 /// resolves it, `check` reports missing ([`SCRIPT_MISSING`]) or failing to compile
@@ -242,6 +250,7 @@ pub fn script_problems(
             asset_ref: Some(asset),
             code: Some(code),
             diagnostic,
+            asset_kind: None,
         });
     }
 }
@@ -278,6 +287,7 @@ impl SceneValidator for BuiltInSceneValidator {
                 out.push(ValidationProblem {
                     code: None,
                     diagnostic: None,
+                    asset_kind: None,
                     severity: ProblemSeverity::Error,
                     message: format!("Entity {} references missing prefab `{pid}`", id.0),
                     entity: Some(id),
@@ -295,6 +305,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                     out.push(ValidationProblem {
                                         code: None,
                                         diagnostic: None,
+                                        asset_kind: None,
                                         severity: ProblemSeverity::Error,
                                         message: err.to_string(),
                                         entity: Some(id),
@@ -305,6 +316,7 @@ impl SceneValidator for BuiltInSceneValidator {
                             None => out.push(ValidationProblem {
                                 code: None,
                                 diagnostic: None,
+                                asset_kind: None,
                                 severity: ProblemSeverity::Error,
                                 message: format!(
                                     "Entity {} uses unregistered component `{comp_id}`",
@@ -319,6 +331,7 @@ impl SceneValidator for BuiltInSceneValidator {
                 Err(err) => out.push(ValidationProblem {
                     code: None,
                     diagnostic: None,
+                    asset_kind: None,
                     severity: ProblemSeverity::Error,
                     message: err.to_string(),
                     entity: Some(id),

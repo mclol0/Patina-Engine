@@ -629,11 +629,11 @@ fn prepare(
                     })?;
             }
             if name == "engine.material2d" {
-                let material = value
-                    .get("material")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if !material.is_empty() && materials.insert(material.to_owned()) {
+                for (_, material) in component_files(name, value)? {
+                    if !materials.insert(material.clone()) {
+                        continue;
+                    }
+                    let material = material.as_str();
                     let max = usize::try_from(MAX_MATERIAL_BYTES).map_err(|_| {
                         "material size cap exceeds platform address space".to_owned()
                     })?;
@@ -672,70 +672,45 @@ fn prepare(
                 continue;
             }
             if name == "engine.particle_emitter_2d" {
-                let cfg: engine_core::ParticleEmitterConfig2d =
-                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-                cfg.validate()?;
-                if !cfg.image.is_empty() {
+                for (_, image) in component_files(name, value)? {
                     let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
                         .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                    let bytes = files::read(&root, &cfg.image, max_bytes)?;
+                    let bytes = files::read(&root, &image, max_bytes)?;
                     let digest = sha256_hex(&bytes);
                     if verified
-                        .insert(cfg.image.clone(), digest.clone())
+                        .insert(image.clone(), digest.clone())
                         .is_some_and(|old| old != digest)
                     {
-                        return Err(format!("{} changed during export; retry", cfg.image));
+                        return Err(format!("{image} changed during export; retry"));
                     }
-                    source_paths.insert(cfg.image);
+                    source_paths.insert(image);
                 }
                 continue;
             }
             if name == "engine.audio_emitter_2d" {
-                let cfg: engine_core::AudioEmitterConfig2d =
-                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-                cfg.validate()?;
-                if !cfg.sound.is_empty() {
+                for (_, sound) in component_files(name, value)? {
                     let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
                         .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                    let bytes = files::read(&root, &cfg.sound, max_bytes)?;
+                    let bytes = files::read(&root, &sound, max_bytes)?;
                     let digest = sha256_hex(&bytes);
                     if verified
-                        .insert(cfg.sound.clone(), digest.clone())
+                        .insert(sound.clone(), digest.clone())
                         .is_some_and(|old| old != digest)
                     {
-                        return Err(format!("{} changed during export; retry", cfg.sound));
+                        return Err(format!("{sound} changed during export; retry"));
                     }
-                    let sidecar = format!("{}.meta.json", cfg.sound);
+                    let sidecar = format!("{sound}.meta.json");
                     if files::json(&root, &sidecar)?.is_some() {
                         source_paths.insert(sidecar);
                     }
-                    source_paths.insert(cfg.sound);
+                    source_paths.insert(sound);
                 }
                 continue;
             }
             if name == "engine.rig_2d" {
-                let raw_settings = value
-                    .get("settings")
-                    .ok_or_else(|| "engine.rig_2d missing settings field".to_owned())?;
-                let cfg: engine_core::Rig2dConfig =
-                    serde_json::from_value(raw_settings.clone()).map_err(|e| e.to_string())?;
-                cfg.validate()?;
                 let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
                     .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                let mut rig_images = BTreeSet::new();
-                for slot in &cfg.slots {
-                    for att in slot.variants.values() {
-                        if !att.image.is_empty() {
-                            rig_images.insert(att.image.clone());
-                        }
-                    }
-                }
-                for mesh in &cfg.meshes {
-                    if !mesh.image.is_empty() {
-                        rig_images.insert(mesh.image.clone());
-                    }
-                }
-                for img_path in rig_images {
+                for (_, img_path) in component_files(name, value)? {
                     let bytes = files::read(&root, &img_path, max_bytes)?;
                     let digest = sha256_hex(&bytes);
                     if verified
@@ -749,19 +724,10 @@ fn prepare(
                 continue;
             }
             if name == "engine.spline_terrain_2d" {
-                let raw_settings = value
-                    .get("settings")
-                    .ok_or_else(|| "engine.spline_terrain_2d missing settings field".to_owned())?;
-                let cfg: engine_core::SplineTerrain2dConfig =
-                    serde_json::from_value(raw_settings.clone()).map_err(|e| e.to_string())?;
-                cfg.validate()?;
                 let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
                     .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                for img_path in [&cfg.fill_image, &cfg.cap_image] {
-                    if img_path.is_empty() {
-                        continue;
-                    }
-                    let bytes = files::read(&root, img_path, max_bytes)?;
+                for (_, img_path) in component_files(name, value)? {
+                    let bytes = files::read(&root, &img_path, max_bytes)?;
                     let digest = sha256_hex(&bytes);
                     if verified
                         .insert(img_path.clone(), digest.clone())
@@ -902,6 +868,85 @@ fn file_len(path: &Path) -> Result<u64, String> {
     fs::metadata(path)
         .map(|m| m.len())
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Kinds of project file a scene component names, besides scripts and sprite sources: the
+/// `kind` of [`component_files`] and of a [`engine_scene::preview::ASSET_MISSING`] problem.
+pub const MATERIAL_ASSET: &str = "material";
+pub const AUDIO_ASSET: &str = "audio";
+pub const IMAGE_ASSET: &str = "image";
+
+/// The project files export reads for one of an entity's components, as `(kind, path)`: a
+/// `engine.material2d`'s material, an `engine.audio_emitter_2d`'s sound, an
+/// `engine.particle_emitter_2d`'s image, and the images of an `engine.rig_2d` (each once, in
+/// path order) and an `engine.spline_terrain_2d` (fill, then cap). Empty paths name nothing;
+/// other components name none here. An error is why export refuses the component itself
+/// (its settings do not read or validate), before it reads any file.
+pub fn component_files(
+    component: &str,
+    value: &Value,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let settings = |what: &str| {
+        value
+            .get("settings")
+            .ok_or_else(|| format!("{what} missing settings field"))
+    };
+    let named = |kind: &'static str, paths: Vec<String>| {
+        paths
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| (kind, p))
+            .collect()
+    };
+    Ok(match component {
+        "engine.material2d" => {
+            let material = value.get("material").and_then(Value::as_str);
+            named(
+                MATERIAL_ASSET,
+                vec![material.unwrap_or_default().to_owned()],
+            )
+        }
+        "engine.audio_emitter_2d" => {
+            let cfg: engine_core::AudioEmitterConfig2d =
+                serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            cfg.validate()?;
+            named(AUDIO_ASSET, vec![cfg.sound])
+        }
+        "engine.particle_emitter_2d" => {
+            let cfg: engine_core::ParticleEmitterConfig2d =
+                serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            cfg.validate()?;
+            named(IMAGE_ASSET, vec![cfg.image])
+        }
+        "engine.rig_2d" => {
+            let cfg: engine_core::Rig2dConfig =
+                serde_json::from_value(settings("engine.rig_2d")?.clone())
+                    .map_err(|e| e.to_string())?;
+            cfg.validate()?;
+            let mut images = BTreeSet::new();
+            for slot in &cfg.slots {
+                images.extend(slot.variants.values().map(|a| a.image.clone()));
+            }
+            images.extend(cfg.meshes.iter().map(|m| m.image.clone()));
+            named(IMAGE_ASSET, images.into_iter().collect())
+        }
+        "engine.spline_terrain_2d" => {
+            let cfg: engine_core::SplineTerrain2dConfig =
+                serde_json::from_value(settings("engine.spline_terrain_2d")?.clone())
+                    .map_err(|e| e.to_string())?;
+            cfg.validate()?;
+            named(IMAGE_ASSET, vec![cfg.fill_image, cfg.cap_image])
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// Whether `asset` is a file export can read in the project at `root`: a regular file inside
+/// it, reached without symlinks, as export resolves every file it reads. Only checks; reads
+/// nothing.
+pub fn asset_is_file(root: &Path, asset: &str) -> bool {
+    root.canonicalize()
+        .is_ok_and(|root| files::resolve(&root, asset, false).is_ok())
 }
 
 /// A behavior script's bytes as export reads them: inside the project, at most

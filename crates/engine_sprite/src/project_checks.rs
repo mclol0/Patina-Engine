@@ -1,14 +1,16 @@
 //! Project checks for a scene's assets, shared by Studio's Problems list and MCP's
-//! `scene_validate`: imported sprites and tilemaps, and LDtk entities' sprite references.
+//! `scene_validate`: imported sprites and tilemaps, LDtk entities' sprite references, and the
+//! materials, sounds and images components name that export reads ([`ASSET_MISSING`]).
 //!
 //! An entity's `engine.sprite_source` / `engine.tile_source` names an Aseprite file or
 //! `.sprite.json` that is imported when drawn. A broken import (missing file, bad settings, a
 //! clip that no longer exists) used to show only as a blank entity. The check is the same one
 //! MCP placement uses ([`crate::project::binding_sources`]), and its result is kept
 //! until one of the files it read changes, so validating again is cheap.
+use crate::project::export;
 use engine_scene::preview::{
-    ProblemDiagnostic, ProblemSeverity, SceneValidator, ScriptCheck, ValidationProblem,
-    validate_scene,
+    ASSET_MISSING, ProblemDiagnostic, ProblemSeverity, SceneValidator, ScriptCheck,
+    ValidationProblem, validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -232,7 +234,8 @@ fn project_scripts(
 }
 
 /// Asset problems in `doc`, whose project is `root`: imported sprites and tilemaps that cannot
-/// be drawn, and LDtk entities whose `sprite` or `sheet` names a PNG the project lacks. Studio's
+/// be drawn, files components name that export would not find ([`ASSET_MISSING`]), and LDtk
+/// entities whose `sprite` or `sheet` names a PNG the project lacks. Studio's
 /// Problems list and MCP's `scene_validate` both add these after
 /// [`engine_scene::preview::validate_scene`].
 pub fn asset_problems(
@@ -263,12 +266,14 @@ pub fn asset_problems(
             out.push(ValidationProblem {
                 code: None,
                 diagnostic: None,
+                asset_kind: None,
                 severity: ProblemSeverity::Warning,
                 message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
                 entity: Some(id),
                 asset_ref: Some(source),
             });
         }
+        missing_files(root, id, &resolved, out);
         let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
             continue;
         };
@@ -287,6 +292,7 @@ pub fn asset_problems(
                 out.push(ValidationProblem {
                     code: None,
                     diagnostic: None,
+                    asset_kind: None,
                     severity: ProblemSeverity::Warning,
                     message: format!(
                         "{ident} (#{}) references missing {what} `{stem}.png` under `{}`.",
@@ -300,6 +306,49 @@ pub fn asset_problems(
         }
     }
     checks.finish();
+}
+
+/// One [`ASSET_MISSING`] problem for each file entity `id`'s `resolved` components name
+/// ([`export::component_files`]) that export would not find ([`export::asset_is_file`]), so
+/// validation and export agree on what is missing. A component whose settings do not read, and
+/// a path outside the project, are left to the component's own validation, which reports them.
+fn missing_files(
+    root: &Path,
+    id: engine_scene::SceneEntityId,
+    resolved: &BTreeMap<String, Value>,
+    out: &mut Vec<ValidationProblem>,
+) {
+    let mut seen = BTreeSet::new();
+    for (name, value) in resolved {
+        let Ok(named) = export::component_files(name, value) else {
+            continue;
+        };
+        for (kind, path) in named {
+            if engine_scene::project_path::validate_rel(&path).is_err()
+                || export::asset_is_file(root, &path)
+                || !seen.insert(path.clone())
+            {
+                continue;
+            }
+            let what = if kind == export::AUDIO_ASSET {
+                "sound"
+            } else {
+                kind
+            };
+            out.push(ValidationProblem {
+                severity: ProblemSeverity::Error,
+                message: format!(
+                    "Entity #{}'s {what} `{path}` is missing, so export refuses this map. Restore the file, or choose another in the Inspector.",
+                    id.0
+                ),
+                entity: Some(id),
+                asset_ref: Some(path),
+                code: Some(ASSET_MISSING),
+                diagnostic: None,
+                asset_kind: Some(kind),
+            });
+        }
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
