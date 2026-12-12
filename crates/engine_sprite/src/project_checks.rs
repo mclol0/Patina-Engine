@@ -140,7 +140,7 @@ impl ImportChecks {
 
     /// The first error the check Studio's Play, MCP's `debug_session` and export stand
     /// destructible `id` with ([`engine_scene::destruction::cooked`]) finds in it, with settings
-    /// `d`. Kept until the structure file or its folder changes.
+    /// `d`. Kept until the structure file or its folder changes, or the settings do.
     #[cfg(feature = "destruction")]
     pub fn structure(
         &mut self,
@@ -150,10 +150,14 @@ impl ImportChecks {
         let key = format!("{id}\0{}", serde_json::to_string(d).ok()?);
         let root = self.root.clone();
         cached(&mut self.structures, key, || {
-            let file = root.join(&d.structure);
-            let mut watch = vec![file.clone()];
-            if let Some(parent) = file.parent() {
-                watch.push(parent.to_path_buf());
+            // An uncooked destructible's result turns on its settings alone.
+            let mut watch = Vec::new();
+            if !d.structure.is_empty() {
+                let file = root.join(&d.structure);
+                if let Some(parent) = file.parent() {
+                    watch.push(parent.to_path_buf());
+                }
+                watch.insert(0, file);
             }
             let finding = engine_scene::destruction::cooked(Some(&root), id, d)
                 .err()
@@ -503,14 +507,15 @@ fn missing_files(
     }
 }
 
-/// One [`STRUCTURE_UNUSABLE`] problem when entity `id`'s `resolved` `engine.destructible`
-/// names a cooked structure file that the check Studio's Play, MCP's `debug_session` and export
-/// stand it with refuses ([`ImportChecks::structure`]). That check refuses a recipe set as well
+/// One [`STRUCTURE_UNUSABLE`] problem when the check Studio's Play, MCP's `debug_session` and
+/// export stand entity `id`'s `resolved` `engine.destructible` with refuses its structure
+/// ([`ImportChecks::structure`]): it names a cooked structure file, or names neither a file
+/// nor a recipe (`destruction.not_cooked`). That check refuses a recipe set as well as a file
 /// (`destruction.source_conflict`) before it reads the file; otherwise it reads the file
 /// confined to the project and bounded by its cap, from its metadata first, so an oversized
-/// file is not read, and every error it can give is about the file. The problem carries the
-/// first error, as export reports it. Settings that do not read, an uncooked destructible and a
-/// recipe alone are left to the component's own checks.
+/// file is not read, and every error it can give is about the file. An uncooked destructible
+/// has no file to read. The problem carries the first error, as export reports it. Settings
+/// that do not read and a recipe alone are left to the component's own checks.
 #[cfg(feature = "destruction")]
 fn structure_file(
     id: engine_scene::SceneEntityId,
@@ -523,24 +528,33 @@ fn structure_file(
     let Some(d) = resolved
         .get(destruction::COMPONENT)
         .and_then(|v| serde_json::from_value::<Destructible>(v.clone()).ok())
-        .filter(|d| !d.structure.is_empty())
+        .filter(|d| !d.structure.is_empty() || d.recipe.is_none())
     else {
         return;
     };
     let Some(f) = checks.structure(id.0, &d) else {
         return;
     };
+    // An uncooked destructible names no file.
+    let (subject, file) = if d.structure.is_empty() {
+        ("destructible has no structure".to_owned(), None)
+    } else {
+        (
+            format!("cooked structure `{}` cannot be used", d.structure),
+            Some(d.structure),
+        )
+    };
     out.push(ValidationProblem {
         severity: ProblemSeverity::Error,
         message: format!(
-            "Entity #{}'s cooked structure `{}` cannot be used, so it does not stand in Play and export refuses this map: {} at {} (expected {}, got {}). {}",
-            id.0, d.structure, f.code, f.path, f.expected, f.got, f.hint
+            "Entity #{}'s {subject}, so it does not stand in Play and export refuses this map: {} at {} (expected {}, got {}). {}",
+            id.0, f.code, f.path, f.expected, f.got, f.hint
         ),
         entity: Some(id),
-        asset_ref: Some(d.structure),
+        asset_kind: file.as_ref().map(|_| "structure"),
+        asset_ref: file,
         code: Some(STRUCTURE_UNUSABLE),
         diagnostic: None,
-        asset_kind: Some("structure"),
         parameter: None,
         material: None,
         size: None,

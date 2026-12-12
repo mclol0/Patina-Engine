@@ -217,11 +217,12 @@ pub const MATERIAL_FILE_MISSING: &str = "scene.material_file_missing";
 /// material that names it, when one does.
 pub const ASSET_TOO_LARGE: &str = "scene.asset_too_large";
 
-/// Problem code: an entity's `engine.destructible` names a cooked structure file that its check
-/// refuses (a recipe set as well, or the file missing, misnamed, too large, unreadable, invalid,
-/// or a structure that does not stand), so the destructible does not stand in Play and export
-/// refuses the scene. `asset_ref` is the file, `asset_kind` `structure`, and `finding` the
-/// check's first error, as export reports it.
+/// Problem code: an entity's `engine.destructible` has a structure its check refuses: a cooked
+/// structure file with a recipe set as well, or missing, misnamed, too large, unreadable,
+/// invalid, or not standing; or neither a file nor a recipe (uncooked). So the destructible
+/// does not stand in Play and export refuses the scene. `asset_ref` is the file and
+/// `asset_kind` `structure`, when it names one, and `finding` the check's first error, as
+/// export reports it.
 pub const STRUCTURE_UNUSABLE: &str = "scene.structure_unusable";
 
 /// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
