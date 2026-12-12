@@ -23,8 +23,9 @@
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
-    BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
-    CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, DebugLines3d, DebugView3d,
+    BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, ColorLut3d,
+    ColorLutPreset3d, CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, DebugLines3d,
+    DebugView3d,
     Decal3d, DecalBatch3d, DecalBlend3d, DecalShape3d, DirectionalLight3d, DrawItem3d, FabrikIk3d,
     Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput,
     GlbSceneNodeInput, HIZ_TOTAL_TEXELS, Heightfield3d, HiZPyramid3d, IndirectBatch3d,
@@ -6079,6 +6080,298 @@ fn live_3d_perspective_shadow_casting_spotlights_pbr_cel_skinned_and_100km() {
         gpu.capabilities().backend,
         stats_shadowed.spot_shadow_lights_active,
         stats_shadowed.spot_shadow_draws,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 320u32;
+    let h = 180u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create 3D renderer for 3D LUT proof");
+
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "lut_floor", &generate_ground_plane(10.0, 10.0))
+        .unwrap();
+    let sphere_mesh = renderer
+        .upload_mesh(&mut gpu, "lut_sphere", &generate_uv_sphere(0.85, 24, 16))
+        .unwrap();
+    let box_mesh = renderer
+        .upload_mesh(&mut gpu, "lut_box", &generate_box([0.75, 0.75, 0.75]))
+        .unwrap();
+
+    let build_scene = |lut_intensity: f32| -> Scene3d {
+        Scene3d {
+            camera: Camera3d {
+                position_world: [0.0, 2.2, 5.2],
+                target_world: [0.0, 0.9, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 44.0_f32.to_radians(),
+                near: 0.2,
+                far: 45.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.45, 0.85, 0.55],
+                color: [1.0, 0.97, 0.92],
+                intensity: 2.6,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.35, 0.65, 0.96],
+            sky_zenith: [0.08, 0.25, 0.78],
+            ground_ambient: [0.14, 0.14, 0.16],
+            exposure: 1.05,
+            tonemap_mode: TonemapMode::AcesFitted,
+            post_fx: PostFx3dSettings {
+                lut_intensity,
+                ..PostFx3dSettings::default()
+            },
+            items: vec![
+                DrawItem3d {
+                    mesh: floor_mesh,
+                    position_world: [0.0, 0.0, 0.0],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.36, 0.38, 0.42], 0.0, 0.82),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Vivid crimson PBR sphere on the left
+                DrawItem3d {
+                    mesh: sphere_mesh,
+                    position_world: [-1.4, 0.95, 0.0],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.92, 0.14, 0.12], 0.05, 0.35),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                // Vivid emerald Cel sphere in the center
+                DrawItem3d {
+                    mesh: sphere_mesh,
+                    position_world: [0.0, 0.95, 0.1],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::cel([0.14, 0.88, 0.26], [0.5, 1.0, 0.6], 0.0),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                // Warm golden box on the right
+                DrawItem3d {
+                    mesh: box_mesh,
+                    position_world: [1.45, 0.75, 0.0],
+                    rotation_y_radians: 0.35,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.96, 0.76, 0.18], 0.15, 0.42),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Baseline with lut_intensity = 0.0 (bypassed).
+    let (stats_off, _) = renderer
+        .render_frame(&mut gpu, &build_scene(0.0), None)
+        .expect("render baseline without LUT");
+    assert!(!stats_off.color_lut_active);
+    let rgba_base = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 2. Identity LUT at intensity = 1.0 must match baseline within <= 1 LSB across all 57,600 pixels!
+    let (stats_id, _) = renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .expect("render identity LUT");
+    assert!(stats_id.color_lut_active);
+    let rgba_id = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_identity_diff = rgba_base
+        .iter()
+        .zip(rgba_id.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_identity_diff <= 1,
+        "16x16x16 identity LUT strip must match ungraded output within 1 LSB (zero slice bleed), got {max_identity_diff}"
+    );
+
+    // 3. Parse a custom 17^3 Adobe .cube R<->B swap LUT, round-trip encode/parse, upload, and
+    //    verify GPU trilinear output matches CPU `ColorLut3d::sample_cpu` across the whole frame!
+    let mut cube_17 = String::from(
+        "TITLE \"SwapRB17Live\"\nLUT_3D_SIZE 17\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n",
+    );
+    for b in 0..17u32 {
+        for g in 0..17u32 {
+            for r in 0..17u32 {
+                let rf = f32::from(u16::try_from(r).unwrap()) / 16.0;
+                let gf = f32::from(u16::try_from(g).unwrap()) / 16.0;
+                let bf = f32::from(u16::try_from(b).unwrap()) / 16.0;
+                cube_17.push_str(&format!("{bf:.6} {gf:.6} {rf:.6}\n"));
+            }
+        }
+    }
+    let swap_lut = ColorLut3d::parse_cube(cube_17.as_bytes()).expect("parse 17^3 .cube");
+    let swap_lut =
+        ColorLut3d::parse_cube(swap_lut.encode_cube().as_bytes()).expect("roundtrip 16^3 .cube");
+    renderer
+        .set_color_lut(&mut gpu, &swap_lut)
+        .expect("upload custom swap .cube LUT");
+    renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .expect("render swap LUT");
+    let rgba_swap = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut max_gpu_vs_cpu_err = 0u8;
+    let mut swapped_sky_px = 0u32;
+    for (base_px, swap_px) in rgba_base
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_swap.as_chunks::<4>().0.iter())
+    {
+        let cpu = swap_lut.sample_cpu([
+            f32::from(base_px[0]) / 255.0,
+            f32::from(base_px[1]) / 255.0,
+            f32::from(base_px[2]) / 255.0,
+        ]);
+        for c in 0..3 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let exp = (cpu[c].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+            max_gpu_vs_cpu_err = max_gpu_vs_cpu_err.max(swap_px[c].abs_diff(exp));
+        }
+        if base_px[2] > base_px[0].saturating_add(50) && swap_px[0] > swap_px[2].saturating_add(45) {
+            swapped_sky_px = swapped_sky_px.saturating_add(1);
+        }
+    }
+    assert!(
+        max_gpu_vs_cpu_err <= 3,
+        "GPU trilinear LUT strip must match CPU trilinear sample within 3 LSB, got {max_gpu_vs_cpu_err}"
+    );
+    assert!(
+        swapped_sky_px >= 5_000,
+        "R<->B .cube swap LUT must turn blue sky warm orange-red across >=5k pixels, got {swapped_sky_px}"
+    );
+
+    // 4. Noir cinema preset collapses saturated vivid spheres to dramatic cool-tinted monochrome!
+    let noir_lut = ColorLut3d::preset(ColorLutPreset3d::Noir);
+    renderer
+        .set_color_lut(&mut gpu, &noir_lut)
+        .expect("upload Noir LUT");
+    renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .expect("render Noir LUT");
+    let rgba_noir = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_base_chroma = rgba_base
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]))
+        .max()
+        .unwrap_or(0);
+    let max_noir_chroma = rgba_noir
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_base_chroma >= 100 && max_noir_chroma <= 20,
+        "Noir LUT must collapse max chroma from {max_base_chroma} down to <= 20, got {max_noir_chroma}"
+    );
+
+    // 5. TealOrange preset shifts color mood, survives live resize AND live device-loss recovery bit-identically!
+    let teal_orange_lut = ColorLut3d::preset(ColorLutPreset3d::TealOrange);
+    renderer
+        .set_color_lut(&mut gpu, &teal_orange_lut)
+        .expect("upload TealOrange LUT");
+    renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .expect("render TealOrange LUT");
+    let rgba_to = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let to_changed_px = rgba_base
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_to.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0])
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]))
+                >= 12
+        })
+        .count();
+    assert!(
+        to_changed_px >= 15_000,
+        "TealOrange preset must visibly grade scene mood across >=15k pixels, got {to_changed_px}"
+    );
+
+    // Live resize roundtrip preserves active TealOrange LUT bit-identically!
+    renderer.resize(&mut gpu, 240, 136).unwrap();
+    renderer.render_frame(&mut gpu, &build_scene(1.0), None).unwrap();
+    renderer.resize(&mut gpu, w, h).unwrap();
+    renderer.render_frame(&mut gpu, &build_scene(1.0), None).unwrap();
+    let rgba_to_resized = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_to, rgba_to_resized,
+        "active 3D color LUT must roundtrip viewport resize bit-identically"
+    );
+
+    // Live device-loss recovery replays uploaded TealOrange LUT texture automatically!
+    gpu.recreate_device_blocking()
+        .expect("device loss recovery for 3D LUT");
+    renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .expect("render TealOrange after device recovery");
+    let rgba_to_recovered = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_to, rgba_to_recovered,
+        "device-loss recovery must automatically restore uploaded 3D color LUT bit-identically"
+    );
+
+    // 6. clear_color_lut resets back to exact identity!
+    renderer
+        .clear_color_lut(&mut gpu)
+        .expect("clear color LUT");
+    renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .expect("render after clear_color_lut");
+    let rgba_cleared = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_id, rgba_cleared,
+        "clear_color_lut must restore exact identity LUT output"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_color_lut_ok: backend={:?} id_err={max_identity_diff} gpu_vs_cpu_err={max_gpu_vs_cpu_err} swap_sky_px={swapped_sky_px} chroma={max_base_chroma}->{max_noir_chroma} to_px={to_changed_px} resize_exact=true recovery_exact=true clear_exact=true",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();

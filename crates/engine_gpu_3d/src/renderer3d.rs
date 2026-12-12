@@ -59,6 +59,9 @@ use crate::ibl::{
     ProbeCapture3dConfig, ProbeCaptureReport3d, ProbeStitchUniform3d, ShIrradianceL2,
     cube_face_cameras_3d,
 };
+use crate::lut3d::{
+    COLOR_LUT_STRIP_HEIGHT_3D, COLOR_LUT_STRIP_WIDTH_3D, ColorLut3d,
+};
 use crate::particles3d::{
     BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
 };
@@ -656,6 +659,8 @@ pub struct PostFx3dSettings {
     pub vignette_smoothness: f32,
     /// Radial lens chromatic aberration offset in UV units (`0.0` = off, e.g. `0.01`..`0.03`).
     pub chromatic_aberration: f32,
+    /// Blend intensity for the uploaded `16×16×16` 3D color-grading LUT (`0.0` = bypassed, `1.0` = full LUT).
+    pub lut_intensity: f32,
 }
 
 impl Default for PostFx3dSettings {
@@ -669,6 +674,7 @@ impl Default for PostFx3dSettings {
             vignette_intensity: 0.0,
             vignette_smoothness: 0.45,
             chromatic_aberration: 0.0,
+            lut_intensity: 0.0,
         }
     }
 }
@@ -907,6 +913,8 @@ pub struct Frame3dStats {
     pub dof_enabled: bool,
     /// Whether edge-aware FXAA 3.11 anti-aliasing executed this frame.
     pub fxaa_enabled: bool,
+    /// Whether the `16×16×16` 3D color-grading LUT was blended during `TonemapPass` (`lut_intensity > 0`).
+    pub color_lut_active: bool,
     /// Total hardware-instanced wind-animated 3D foliage tufts rendered this frame.
     pub foliage_instances_drawn: u32,
     /// Total foliage tufts frustum- or distance-culled before GPU upload.
@@ -1144,8 +1152,8 @@ pub struct TonemapUniform3d {
     pub ssr_scale: f32,
     /// `1.0` when [`DebugView3d::Ssr`] is active to visualize raw SSR buffer, `0.0` otherwise.
     pub ssr_debug: f32,
-    /// Explicit alignment padding.
-    pub _pad2: f32,
+    /// Blend strength of the `16×16×16` 3D color-grading LUT (`0.0` = disabled, `1.0` = full).
+    pub lut_intensity: f32,
     /// `[color_filter.r, color_filter.g, color_filter.b, saturation]`.
     pub color_filter_sat: [f32; 4],
     /// `[contrast, temperature, tint, vignette_intensity]`.
@@ -2488,7 +2496,7 @@ struct TonemapUniform3d {
     debug_bypass: f32,
     ssr_scale: f32,
     ssr_debug: f32,
-    _pad2: f32,
+    lut_intensity: f32,
     color_filter_sat: vec4<f32>,
     grade_params: vec4<f32>,
     lens_params: vec4<f32>,
@@ -2499,6 +2507,7 @@ struct TonemapUniform3d {
 @group(0) @binding(2) var<uniform> params: TonemapUniform3d;
 @group(0) @binding(3) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(4) var ssr_tex: texture_2d<f32>;
+@group(0) @binding(5) var color_lut_tex: texture_2d<f32>;
 
 struct TmVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -2559,6 +2568,21 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
         return x * 12.92;
     }
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn sample_color_lut_3d(srgb_in: vec3<f32>) -> vec3<f32> {
+    let c = clamp(srgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let blue_f = c.b * 15.0;
+    let slice0 = floor(blue_f);
+    let slice1 = min(slice0 + 1.0, 15.0);
+    let frac_b = blue_f - slice0;
+    let u_in_tile = (c.r * 15.0 + 0.5) / 256.0;
+    let v = (c.g * 15.0 + 0.5) / 16.0;
+    let uv0 = vec2<f32>(slice0 / 16.0 + u_in_tile, v);
+    let uv1 = vec2<f32>(slice1 / 16.0 + u_in_tile, v);
+    let s0 = textureSampleLevel(color_lut_tex, hdr_sampler, uv0, 0.0).rgb;
+    let s1 = textureSampleLevel(color_lut_tex, hdr_sampler, uv1, 0.0).rgb;
+    return mix(s0, s1, frac_b);
 }
 
 @fragment
@@ -2651,11 +2675,16 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
         linear_ldr = linear_ldr * clamp(vig, 0.0, 1.0);
     }
 
-    let srgb = vec3<f32>(
+    var srgb = vec3<f32>(
         linear_to_srgb_channel(linear_ldr.r),
         linear_to_srgb_channel(linear_ldr.g),
         linear_to_srgb_channel(linear_ldr.b),
     );
+    let lut_w = clamp(params.lut_intensity, 0.0, 1.0);
+    if (lut_w > 0.0001) {
+        let graded = sample_color_lut_3d(srgb);
+        srgb = clamp(mix(srgb, graded, lut_w), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     return vec4<f32>(srgb, 1.0);
 }
 "#;
@@ -2956,6 +2985,7 @@ pub struct Renderer3d {
     ldr_color_tex: TextureHandle,
     black_fallback_tex: TextureHandle,
     white_fallback_tex: TextureHandle,
+    color_lut_tex: TextureHandle,
     env_prefilter_tex: TextureHandle,
     brdf_lut_tex: TextureHandle,
 
@@ -3189,6 +3219,16 @@ impl Renderer3d {
             ..TextureDesc::default()
         })?;
         gpu.write_texture_2d(white_fallback_tex, &[255, 255, 255, 255])?;
+        let default_color_lut = ColorLut3d::identity();
+        let color_lut_tex = gpu.create_texture(&TextureDesc {
+            label: "color_lut_strip_3d".to_owned(),
+            width: COLOR_LUT_STRIP_WIDTH_3D,
+            height: COLOR_LUT_STRIP_HEIGHT_3D,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(color_lut_tex, default_color_lut.strip_rgba8())?;
 
         // 1b. Split-Sum Specular IBL textures (5-mip octahedral prefilter + 64x64 GGX BRDF LUT)
         let default_env_map = PrefilteredEnvMap3d::default();
@@ -5529,6 +5569,12 @@ impl Renderer3d {
                     kind: BindingKind::Texture2d,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
             ],
         })?;
         let bloom_bound_tex = bloom.as_ref().map_or(black_fallback_tex, |b| b.ping_tex);
@@ -5560,6 +5606,10 @@ impl Renderer3d {
                 BindGroupEntry {
                     binding: 4,
                     resource: BindingResource::Texture(ssr_bound_tex),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Texture(color_lut_tex),
                 },
             ],
         })?;
@@ -5928,6 +5978,7 @@ impl Renderer3d {
             ldr_color_tex,
             black_fallback_tex,
             white_fallback_tex,
+            color_lut_tex,
             env_prefilter_tex,
             brdf_lut_tex,
             shadow_sampler,
@@ -7106,6 +7157,10 @@ impl Renderer3d {
                     binding: 4,
                     resource: BindingResource::Texture(ssr_bound_tex),
                 },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Texture(self.color_lut_tex),
+                },
             ],
         })?;
 
@@ -7164,6 +7219,25 @@ impl Renderer3d {
     #[must_use]
     pub const fn ldr_output_texture(&self) -> TextureHandle {
         self.ldr_color_tex
+    }
+
+    /// Uploads a packed `16×16×16` [`ColorLut3d`] (`256×16` `Rgba8Unorm` strip) into the live
+    /// `TonemapPass` color-grading LUT texture in place (automatically retained for device-loss
+    /// recovery with zero bind-group rebuilds).
+    ///
+    /// To blend the LUT onto rendered frames, set `scene.post_fx.lut_intensity` in `(0.0, 1.0]`.
+    pub fn set_color_lut(
+        &mut self,
+        gpu: &mut GpuDevice,
+        lut: &ColorLut3d,
+    ) -> Result<(), GpuError> {
+        gpu.write_texture_2d(self.color_lut_tex, lut.strip_rgba8())
+    }
+
+    /// Resets the live `TonemapPass` 3D color-grading LUT back to [`ColorLut3d::identity`].
+    pub fn clear_color_lut(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        let id = ColorLut3d::identity();
+        self.set_color_lut(gpu, &id)
     }
 
     /// Uploads a new 5-mip octahedral [`PrefilteredEnvMap3d`] into the Split-Sum Specular IBL
@@ -9800,7 +9874,11 @@ impl Renderer3d {
             },
             ssr_scale: if ssr_enabled { 1.0 } else { 0.0 },
             ssr_debug: if ssr_debug { 1.0 } else { 0.0 },
-            _pad2: 0.0,
+            lut_intensity: if scene.debug_view.is_diagnostic() {
+                0.0
+            } else {
+                pfx.lut_intensity.clamp(0.0, 1.0)
+            },
             color_filter_sat: [
                 pfx.color_filter[0].max(0.0),
                 pfx.color_filter[1].max(0.0),
@@ -11844,6 +11922,7 @@ impl Renderer3d {
                 volumetric_light_enabled,
                 dof_enabled,
                 fxaa_enabled,
+                color_lut_active: !scene.debug_view.is_diagnostic() && pfx.lut_intensity > 0.0001,
                 foliage_instances_drawn,
                 foliage_instances_culled,
                 material_bind_group_switches,
@@ -12188,6 +12267,7 @@ impl Renderer3d {
 
         gpu.destroy_texture(self.brdf_lut_tex)?;
         gpu.destroy_texture(self.env_prefilter_tex)?;
+        gpu.destroy_texture(self.color_lut_tex)?;
         gpu.destroy_texture(self.white_fallback_tex)?;
         gpu.destroy_texture(self.black_fallback_tex)?;
         gpu.destroy_texture(self.ldr_color_tex)?;
@@ -12448,7 +12528,7 @@ mod shader_contract_tests {
                     ("debug_bypass", offset_of!(TonemapUniform3d, debug_bypass)),
                     ("ssr_scale", offset_of!(TonemapUniform3d, ssr_scale)),
                     ("ssr_debug", offset_of!(TonemapUniform3d, ssr_debug)),
-                    ("_pad2", offset_of!(TonemapUniform3d, _pad2)),
+                    ("lut_intensity", offset_of!(TonemapUniform3d, lut_intensity)),
                     (
                         "color_filter_sat",
                         offset_of!(TonemapUniform3d, color_filter_sat),

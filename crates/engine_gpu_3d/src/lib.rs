@@ -44,6 +44,7 @@ pub mod foliage3d;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
+pub mod lut3d;
 pub mod morph;
 pub mod particles3d;
 pub mod picking;
@@ -106,6 +107,11 @@ pub use ibl::{
     ProbeCapture3dConfig, ProbeCaptureReport3d, ProbeStitchUniform3d, ShIrradianceL2,
     cube_face_cameras_3d, decode_hdr_reinhard_f32, encode_hdr_reinhard_u8, oct_decode_dir,
     oct_encode_dir,
+};
+pub use lut3d::{
+    COLOR_LUT_DIM_3D, COLOR_LUT_STRIP_BYTES_3D, COLOR_LUT_STRIP_HEIGHT_3D,
+    COLOR_LUT_STRIP_WIDTH_3D, ColorLut3d, ColorLutError3d, ColorLutPreset3d, MAX_CUBE_LUT_BYTES_3D,
+    MAX_CUBE_LUT_DIM_3D,
 };
 pub use morph::{
     MAX_MORPH_TARGETS_3D, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
