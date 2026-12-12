@@ -99,6 +99,8 @@ impl PieceState {
 /// One box of a body, for drawing: half extents and offset from the body, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DrawBox {
+    /// The piece this box is.
+    pub piece: PieceId,
     pub half: [f32; 2],
     pub offset: [f32; 2],
 }
@@ -428,6 +430,7 @@ impl SideView2d {
                 position: pose.position,
                 rotation: pose.rotation,
                 boxes: vec![DrawBox {
+                    piece: *id,
                     half,
                     offset: [0.0; 2],
                 }],
@@ -439,15 +442,18 @@ impl SideView2d {
             (&self.falling, PieceState::Falling),
             (&self.rubble, PieceState::Rubble),
         ] {
-            for (id, (body, _)) in sections {
+            for (id, (body, pieces)) in sections {
                 let Some(pose) = world.state(id) else {
                     continue;
                 };
+                // A section's parts are built in its pieces' order (section_def).
                 let boxes = body
                     .parts
                     .iter()
-                    .filter_map(|part| match &part.collider.shape {
+                    .zip(pieces)
+                    .filter_map(|(part, piece)| match &part.collider.shape {
                         Shape::Box { half } => Some(DrawBox {
+                            piece: *piece,
                             half: *half,
                             offset: part.collider.offset,
                         }),
@@ -467,6 +473,23 @@ impl SideView2d {
             }
         }
         out
+    }
+
+    /// Where `piece` stood when the structure was whole, in pixels from the structure's
+    /// origin (`y` down), and its half size in pixels: the part of the destructible's own
+    /// image that the piece is, for drawing it as it moves.
+    #[must_use]
+    pub fn piece_frame_px(&self, piece: PieceId) -> Option<([f32; 2], [f32; 2])> {
+        let p = self.pieces.get(&piece)?;
+        let centre = [
+            px(p.centre_m[0] * self.ppm, String::new).ok()?,
+            px(-p.centre_m[1] * self.ppm, String::new).ok()?,
+        ];
+        let half = [
+            px(p.half_m[0] * self.ppm, String::new).ok()?,
+            px(p.half_m[1] * self.ppm, String::new).ok()?,
+        ];
+        Some((centre, half))
     }
 
     /// Intact and waiting pieces as [`DrawBody`]s without solver poses, for cue summaries.

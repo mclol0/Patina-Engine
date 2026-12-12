@@ -7,7 +7,7 @@
 //! analyses within the presets' budgets, fails overloaded joints, and drops loose sections
 //! into the solver.
 use crate::{DrawBody, SideView2d};
-use engine_core::{Entity, Resources, Transform, World};
+use engine_core::{App, Entity, Plugin, Resources, Stage, Transform, World};
 use engine_destruction::{
     Hit, Issue, JournalEvent, PieceId, Structure, StructureId, StructureSet, journal::DamageKind,
 };
@@ -175,6 +175,19 @@ impl Destruction2d {
     #[must_use]
     pub fn view(&self, id: StructureId) -> Option<&SideView2d> {
         self.views.get(&id)
+    }
+
+    /// Structure `id`'s bodies in `sim`, for drawing, with stress and sag cues.
+    #[must_use]
+    pub fn bodies_of(&self, id: StructureId, sim: &DynamicsWorld) -> Vec<DrawBody> {
+        let Some(v) = self.views.get(&id) else {
+            return Vec::new();
+        };
+        let mut bodies = v.bodies(sim);
+        if let Some(s) = self.set.get(id) {
+            v.cue(&mut bodies, s, self.set.analysis(id));
+        }
+        bodies
     }
 
     /// Every destruction body in `sim`, by structure, for drawing, with stress and sag cues.
@@ -411,6 +424,49 @@ pub fn step_destruction(_world: &mut World, res: &mut Resources) {
     res.insert(out);
     res.insert(d);
     res.insert(sim);
+}
+
+/// Runs destruction in a game, the same runtime Studio's Play and MCP's `debug_session`
+/// run: add it after the dynamics plugin, whose `dynamics.step` it follows each fixed tick,
+/// then call [`start`] once the game's scene is instantiated.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Destruction2dPlugin;
+
+impl Plugin for Destruction2dPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_named_system(Stage::FixedUpdate, "destruction.step", step_destruction);
+    }
+}
+
+/// Start destruction for a scene a game instantiated: every entity in `ids` (scene entity ID
+/// to live entity, as instantiating gives it) with `engine.destructible` and a transform
+/// stands as fixed pieces in the world's [`DynamicsWorld`], and characters collide with
+/// them from the first tick. Structures cook from their recipes; `root` is the project
+/// directory for those that name a structure file (`None` where there is no filesystem,
+/// such as the web). Returns the entities that could not stand, with why; refuses
+/// (`destruction.no_dynamics`) without a `DynamicsWorld` resource.
+pub fn start(
+    world: &World,
+    res: &mut Resources,
+    ids: &BTreeMap<u64, Entity>,
+    root: Option<&Path>,
+) -> Result<Vec<Skipped>, Issue> {
+    let Some(mut sim) = res.remove::<DynamicsWorld>() else {
+        return Err(Issue {
+            code: "destruction.no_dynamics",
+            path: "resources.DynamicsWorld".into(),
+            expected: "the dynamics plugin added before destruction starts".into(),
+            got: "no DynamicsWorld resource".into(),
+            hint: "Add DynamicsPlugin, then Destruction2dPlugin, and start after the scene loads."
+                .into(),
+        });
+    };
+    let d = Destruction2d::build(world, ids, &mut sim, root);
+    let skipped = d.skipped().to_vec();
+    res.insert(sim);
+    res.insert(d);
+    publish_collision(res)?;
+    Ok(skipped)
 }
 
 /// Publish destruction's standing pieces and rubble to the world's [`CollisionWorld2d`]
