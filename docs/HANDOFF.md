@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), and a behavior parameter override Play and export refuse (item 73, hub #2652).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), and a material file export refuses because its definition does not parse or validate (item 74, hub #2654).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -1199,7 +1199,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - tests: `engine_script` 52, `engine_scene` 22/30/40, `engine_mcp` 125, `engine_editor` 155, `engine_sprite` 23/31, `engine` area_streaming 5, destruction2d 6, `engine_playtest` 4;
       - **export proofs:** they pass on Chromium WebGPU and WebGL2 with the backend asserted, and the three native destruction digests are unchanged.
     - **Remains:**
-      - **Other export refusals stay silent in validation:** a material whose definition does not parse or validate; a material's shader or texture that is missing (preflight refuses it); a file over export's size cap; a destructible's `structure` file (destruction's own findings); a sound's optional sidecar.
+      - **Other export refusals stay silent in validation:** a material whose definition does not parse or validate (fixed in item 74, hub #2654); a material's shader or texture that is missing (preflight refuses it); a file over export's size cap; a destructible's `structure` file (destruction's own findings); a sound's optional sidecar.
       - **Browser Studio** has no project files, so it does not run these checks, as before for sprites.
       - **Still named:** attached-script parameter errors (item 73, hub #2652), the registry difference, the non-UTF-8 wording, held-copy differences, held drafts unsaved, number spelling, the `UnknownField` decision, and no Studio dry-run UI.
       - **Only the three problems named in items 70-72 carry a code.**
@@ -1257,11 +1257,62 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **Overrides on an uncompilable or missing script** are judged once it compiles.
       - **Still named:** the other silent export refusals (item 72), the registry difference, the non-UTF-8 wording, held-copy differences, held drafts unsaved, number spelling, the general `UnknownField` decision, and no Studio dry-run UI.
 
+74. **Studio's Problems list and MCP's `scene_validate` report a material file export refuses because its definition does not parse or validate (hub #2654, queue item 3).**
+    - **Reproduced at `b5c0f14`** on the item 68 fixture, with the spawn (#3) and signpost (#4) bound to `materials/ink.material.json` and the water shader present. Ten broken files were each silent in both hosts while export refused them:
+      - JSON syntax;
+      - an unknown field;
+      - a missing field;
+      - an unknown stage;
+      - non-UTF-8 bytes;
+      - a bad ID;
+      - a bad shader path;
+      - a repeated binding;
+      - too many uniforms;
+      - a non-finite default.
+      - The kit prefab case was silent too.
+    - **What each path does, from code:**
+      - **Where materials live:** a material is a project file named by `engine.material2d`'s `material` (`export::component_files`, kind `material`).
+      - **Export** reads it with `files::read` (inside the project, at most 64 KiB), parses it (`serde_json::from_slice::<MaterialDef>`, which denies unknown fields), then runs `MaterialDef::validate`. It refuses the first failure with "`{material}`: {reason}". A read failure is "Scene entity N material `{material}`: {e}".
+      - **The exported game** loads the same way (`MaterialLibrary`: `from_slice`, then `validate`) and logs a warning. It never sees a refused file, because export refused it first.
+      - **Studio's Play** does not read material files.
+      - **Studio's Material Editor and MCP's `material_*` tools** hold drafts. A draft opens a file that parses, and they validate (definition and shader) before applying an edit. Export does not read drafts.
+      - **Validation** reported only a missing material (item 72); it read no material file.
+    - **Invalid-definition errors that exist in code:**
+      - **Parse failure,** from serde: syntax, unknown or missing field, wrong type, unknown stage or blend, and invalid UTF-8.
+      - **Validation failure,** from `MaterialDef::validate`: ID, shader path, more than two textures, invalid or repeated binding name, texture path, non-finite default, and uniforms past two aligned vec4s.
+      - Export refuses both alike, in the same words.
+      - **Non-UTF-8 is the same parse path** (`from_slice`), not a separate check, so it is covered without widening.
+      - Export does not check a binding's `overrides` against the definition; those are checked when the binding is edited (`validate_bindings`) and stay out of this slice.
+    - **Fix:**
+      - **Shared judgement:** `export::material_definition` is export's parse-then-validate, factored out with export's wording unchanged. `export::material_fault` reads the file as export does and returns why export refuses its definition.
+      - **Where it runs:** `project_checks::missing_files`, the shared path for Studio's Problems list and MCP's `scene_validate`, now judges every material file export would find. One it refuses is a `scene.material_invalid` problem, with the entity, the material in `asset_ref`, `asset_kind` `material`, and export's reason in the message.
+      - **No double reporting:** a missing material keeps exactly its one `scene.asset_missing` problem. A file export cannot read at all (over the size cap, outside the project) is left as before. A material is reported once for each entity that names it, as item 72 reports missing files.
+      - **What it judges:** both hosts judge the file on disk, as export does, so an unsaved fix held in a draft does not clear it, and saving the fix does.
+      - **Browser Studio** has no project files, as before.
+      - **Reports only:** validation refuses, mutates and writes nothing.
+      - **Budget:** `tools/list` is unchanged; no tool or description changed.
+    - **Tests (`engine_mcp` `material_invalid`, 5):**
+      - **Every refused kind, alike:** all ten kinds are reported once on each of #3 and #4, word for word alike in both hosts, with export's exact reason, and export refuses each with unchanged words.
+      - **Prefab file and instance binding:** reported on #12 alike, and export refuses them.
+      - **Valid, empty and missing:** a valid material and an empty binding stay clean, and export accepts them; a missing material keeps its one `scene.asset_missing`.
+      - **Fixing clears both hosts:** an unsaved fix in MCP's `material_edit` or Studio's draft still reports, and `material_persist` or the draft's persist clears both hosts, after which export accepts.
+      - **Refuses nothing:** validating changes no file, and both hosts save.
+      - **Failed on the old code:** the `b5c0f14` probe above.
+      - **Mutations, each failing tests:**
+        - dropping the check fails 4;
+        - parsing without validating, in export and validation alike, fails 3;
+        - reporting a shared material on one entity only fails 3.
+      - The existing `missing_script`, `uncompilable_script`, `missing_asset`, `script_params`, `validate`, `file_ops`, `rename_*`, prefab, `unknown_keys` and `material` tests pass.
+    - **Run:** `cargo fmt --check`; tests for `engine_material` (2), `engine_scene` (22, 30 with project-files, 40 with all features), `engine_mcp` (137), `engine_editor` (155), `engine_sprite` (23 scene, 31 destruction), `engine` area streaming (5) and destruction (6), and `engine_playtest` (4), all passing; clippy `-D warnings` on `engine_sprite` import-authoring and scene, `engine_scene`, `engine_editor` (native and wasm32), `engine_mcp` and the `engine` examples; the workspace check; and the browser export gates (painted, starter, lit, material, meadowbrook, wall, cooked, scripthit, cues, authored), each on WebGPU and WebGL2 with the backend asserted, plus native.
+    - **Remains:**
+      - **Still silent, as before:** a material's missing shader or texture (preflight refuses it), a file over export's size cap, a destructible's structure file, and a sound's optional sidecar.
+      - **Still named:** the registry difference, the non-UTF-8 wording, held-copy differences, held drafts unsaved, number spelling, the general `UnknownField` decision, and no Studio dry-run UI.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-73).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-74).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
