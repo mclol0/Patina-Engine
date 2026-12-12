@@ -50,6 +50,10 @@ fn as_json(p: &ValidationProblem) -> Value {
     if let Some(material) = &p.material {
         out["material"] = json!(material);
     }
+    if let Some(f) = &p.finding {
+        out["finding"] = json!({"code": f.code, "path": f.path, "expected": f.expected,
+            "got": f.got, "hint": f.hint});
+    }
     if let Some(param) = &p.parameter {
         out["parameter"] =
             json!({"name": param.name, "expected": param.expected, "got": param.got});
