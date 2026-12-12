@@ -18,6 +18,7 @@ pub mod anim;
 pub mod aseprite;
 pub mod atlas;
 pub mod camera;
+pub mod distortion;
 pub mod lighting;
 pub mod particles;
 pub mod postfx;
@@ -47,6 +48,9 @@ pub use atlas::{
     PackedAtlas2d, pack_sprite_atlas, slice_rgba8_grid,
 };
 pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
+pub use distortion::{
+    DISTORTION_2D_WGSL, Distortion2d, DistortionShape2d, GpuDistortion2d, MAX_DISTORTIONS_2D,
+};
 pub use lighting::{
     DynamicLighting2dFeature, GpuLight2d, GpuLighting2dBlock, Lighting2dSettings, MAX_LIGHTS_2D,
     MAX_SHADOW_SEGMENTS_2D, PointLight2d, ShadowSegment2d, generate_beveled_tile_normal_map_2d,

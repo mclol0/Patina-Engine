@@ -2747,3 +2747,254 @@ fn truetype_ttf_msdf_renders_razor_sharp_corners_curved_holes_outline_and_shadow
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_screen_space_shockwave_heat_haze_and_vortex_distortion() {
+    use engine_gpu_2d::Distortion2d;
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [20, 20, 20, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // High-contrast monochrome vertical stripes (8px wide) so chromatic aberration produces
+    // unmistakable |R - B| color fringes along refracted edges!
+    let white_tex = renderer
+        .register_rgba8_texture(&mut gpu, "dist_white", 2, 2, &[255u8; 16])
+        .unwrap();
+    let mut sprites = Vec::new();
+    for i in 0..20u32 {
+        let is_light = (i & 1) == 0;
+        let lum = if is_light { 0.94 } else { 0.08 };
+        let x = f32::from(u16::try_from(i * 8).unwrap_or(0));
+        let mut stripe = Sprite2d::new(white_tex, [x, 0.0], [8.0, 90.0]);
+        stripe.tint = [lum, lum, lum, 1.0];
+        stripe.layer = Layer2d::GROUND;
+        stripe.stable_id = u64::from(i + 1);
+        sprites.push(stripe);
+    }
+    // Crisp Layer2d::UI HUD bar across the top (must stay 100% undistorted on top of distortions!).
+    let mut ui_bar = Sprite2d::new(white_tex, [12.0, 2.0], [136.0, 8.0]);
+    ui_bar.tint = [0.15, 0.72, 0.95, 1.0];
+    ui_bar.layer = Layer2d::UI;
+    ui_bar.stable_id = 500;
+    sprites.push(ui_bar);
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    let pixel = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * W + x) * 4).unwrap();
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // Baseline frame with zero distortions (lazy distortion resources untouched).
+    let (base_tex, base_stats) = renderer
+        .render_scene_2d_with_fx(&mut gpu, &cam, &sprites, &[], &[], &[], &[], None, None)
+        .unwrap();
+    assert_eq!(base_stats.distortion_count, 0);
+    let base_rgba = gpu.readback_rgba8(base_tex).unwrap();
+
+    // 3 simultaneous screen-space distortion lenses in 1 instanced draw call:
+    // Left = shockwave ring (pure refraction + strong RGB chromatic aberration),
+    // Center = rising animated heat haze, Right = rotational vortex swirl.
+    let make_lenses = |time_secs: f32| -> [Distortion2d; 3] {
+        let mut ring = Distortion2d::shockwave_ring([34.0, 50.0], 24.0, 0.55, 9.0);
+        ring.chromatic_aberration_px = 3.5;
+        ring.rim_strength = 0.0;
+        let haze = Distortion2d::heat_haze([80.0, 50.0], [18.0, 22.0], 6.0, time_secs);
+        let mut swirl = Distortion2d::vortex_swirl([126.0, 50.0], 22.0, 11.0, time_secs);
+        swirl.rim_strength = 0.0;
+        [ring, haze, swirl]
+    };
+
+    let lenses_t0 = make_lenses(0.0);
+    let (dist_tex_t0, stats_t0) = renderer
+        .render_scene_2d_with_fx(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &lenses_t0,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(stats_t0.distortion_count, 3);
+    let dist_rgba_t0 = gpu.readback_rgba8(dist_tex_t0).unwrap();
+
+    let lenses_t2 = make_lenses(1.8);
+    let (dist_tex_t2, _) = renderer
+        .render_scene_2d_with_fx(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &lenses_t2,
+            None,
+            None,
+        )
+        .unwrap();
+    let dist_rgba_t2 = gpu.readback_rgba8(dist_tex_t2).unwrap();
+
+    let mut ring_warped_px = 0u32;
+    let mut chroma_fringe_px = 0u32;
+    let mut haze_anim_px = 0u32;
+    let mut swirl_warped_px = 0u32;
+    for y in 20..80 {
+        for x in 6..62 {
+            let a = pixel(&base_rgba, x, y);
+            let b = pixel(&dist_rgba_t0, x, y);
+            if a[0].abs_diff(b[0]) >= 30 || a[1].abs_diff(b[1]) >= 30 || a[2].abs_diff(b[2]) >= 30
+            {
+                ring_warped_px += 1;
+            }
+            if b[0].abs_diff(b[2]) >= 25 {
+                chroma_fringe_px += 1;
+            }
+        }
+        for x in 62..98 {
+            let b0 = pixel(&dist_rgba_t0, x, y);
+            let b2 = pixel(&dist_rgba_t2, x, y);
+            if b0[0].abs_diff(b2[0]) >= 25 {
+                haze_anim_px += 1;
+            }
+        }
+        for x in 104..150 {
+            let a = pixel(&base_rgba, x, y);
+            let b = pixel(&dist_rgba_t0, x, y);
+            if a[0].abs_diff(b[0]) >= 30 || a[1].abs_diff(b[1]) >= 30 {
+                swirl_warped_px += 1;
+            }
+        }
+    }
+
+    assert!(
+        ring_warped_px >= 200,
+        "shockwave ring must refract monochrome background stripes (ring_warped_px={ring_warped_px})"
+    );
+    assert!(
+        chroma_fringe_px >= 80,
+        "shockwave chromatic aberration must split R/B channels over monochrome stripes (chroma_fringe_px={chroma_fringe_px})"
+    );
+    assert!(
+        haze_anim_px >= 120,
+        "heat haze refraction must visibly animate across time_secs (haze_anim_px={haze_anim_px})"
+    );
+    assert!(
+        swirl_warped_px >= 200,
+        "vortex swirl must tangentially twist background stripes (swirl_warped_px={swirl_warped_px})"
+    );
+
+    // Pixels outside all distortion quads (bottom strip y=84..90) MUST stay 100% bit-identical!
+    let mut outside_diff = 0u8;
+    for y in 84..H {
+        for x in 0..W {
+            let a = pixel(&base_rgba, x, y);
+            let b = pixel(&dist_rgba_t0, x, y);
+            outside_diff = outside_diff
+                .max(a[0].abs_diff(b[0]))
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]));
+        }
+    }
+    assert_eq!(
+        outside_diff, 0,
+        "pixels outside distortion volumes must remain 100% bit-identical (diff={outside_diff})"
+    );
+
+    // Layer2d::UI HUD bar across the top MUST stay 100% crisp and undistorted!
+    let mut ui_diff = 0u8;
+    for y in 2..10 {
+        for x in 12..148 {
+            let a = pixel(&base_rgba, x, y);
+            let b = pixel(&dist_rgba_t0, x, y);
+            ui_diff = ui_diff
+                .max(a[0].abs_diff(b[0]))
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]));
+        }
+    }
+    assert_eq!(
+        ui_diff, 0,
+        "Layer2d::UI overlay must stay 100% undistorted above screen-space distortions (diff={ui_diff})"
+    );
+
+    // Live viewport resize roundtrip keeps distortion snapshot & bind group exact with zero leaks!
+    renderer.resize(&mut gpu, 128, 72).unwrap();
+    renderer
+        .render_scene_2d_with_fx(
+            &mut gpu,
+            &Camera2d {
+                center: [64.0, 36.0],
+                viewport_px: [128, 72],
+                snap_to_texels: true,
+            },
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &lenses_t0,
+            None,
+            None,
+        )
+        .unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (after_tex, _) = renderer
+        .render_scene_2d_with_fx(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            &[],
+            &[],
+            &lenses_t0,
+            None,
+            None,
+        )
+        .unwrap();
+    let after_rgba = gpu.readback_rgba8(after_tex).unwrap();
+    let max_resize_diff = dist_rgba_t0
+        .iter()
+        .zip(after_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "2D screen-space distortion must roundtrip resize bit-identically (diff={max_resize_diff})"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] distortion_2d_ok: backend={:?} ring_px={ring_warped_px} chroma_px={chroma_fringe_px} haze_anim_px={haze_anim_px} swirl_px={swirl_warped_px} ui_exact=true outside_exact=true resize_exact=true",
+        gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

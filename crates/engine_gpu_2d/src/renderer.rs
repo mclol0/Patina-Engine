@@ -17,6 +17,9 @@ use engine_gpu::{
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{Camera2d, Camera2dRig, Camera2dUniform};
+use crate::distortion::{
+    DISTORTION_2D_WGSL, Distortion2d, GpuDistortion2d, MAX_DISTORTIONS_2D,
+};
 use crate::lighting::{
     DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings,
     pack_raw_lights_with_normal_height, preprocess_lights_cpu,
@@ -304,6 +307,8 @@ pub struct FrameStats2d {
     pub sdf_glyph_draw_calls: u32,
     /// Total reflective 2D water regions rendered this frame.
     pub water_region_count: u32,
+    /// Total screen-space 2D refraction / distortion lenses rendered this frame.
+    pub distortion_count: u32,
     /// Active texture-table physical lowering.
     pub table_mode: ResourceTableMode,
     /// Whether the removable 2D lighting feature executed this frame.
@@ -1959,6 +1964,177 @@ impl Water2dResources {
     }
 }
 
+struct Distortion2dResources {
+    snapshot_tex: TextureHandle,
+    linear_sampler: SamplerHandle,
+    inst_buf: BufferHandle,
+    bgl: BindGroupLayoutHandle,
+    bg: BindGroupHandle,
+    shader: engine_gpu::ShaderHandle,
+    pipe: RenderPipelineHandle,
+}
+
+impl Distortion2dResources {
+    fn new(
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+        camera_bgl: BindGroupLayoutHandle,
+    ) -> Result<Self, GpuError> {
+        let snapshot_tex = gpu.create_texture(&TextureDesc {
+            label: "distortion2d_world_snapshot".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let linear_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "distortion2d_linear".to_owned(),
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let cap_bytes = u64::from(MAX_DISTORTIONS_2D)
+            * u64::try_from(std::mem::size_of::<GpuDistortion2d>()).unwrap_or(64);
+        let inst_buf = gpu.create_buffer(&BufferDesc {
+            label: "distortion2d_instances".to_owned(),
+            size_bytes: cap_bytes,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "distortion2d_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "distortion2d_bg".to_owned(),
+            layout: bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(snapshot_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        })?;
+        let shader = gpu.create_shader(&ShaderDesc {
+            label: "distortion2d_wgsl".to_owned(),
+            wgsl: DISTORTION_2D_WGSL.to_owned(),
+        })?;
+        let inst_layout = VertexBufferLayout {
+            array_stride: u64::try_from(std::mem::size_of::<GpuDistortion2d>()).unwrap_or(64),
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "distortion2d_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: vec![camera_bgl, bgl],
+            vertex_buffers: vec![inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        Ok(Self {
+            snapshot_tex,
+            linear_sampler,
+            inst_buf,
+            bgl,
+            bg,
+            shader,
+            pipe,
+        })
+    }
+
+    fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
+        let new_snap = gpu.create_texture(&TextureDesc {
+            label: "distortion2d_world_snapshot".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let new_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "distortion2d_bg".to_owned(),
+            layout: self.bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(new_snap),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+            ],
+        })?;
+        let old_bg = std::mem::replace(&mut self.bg, new_bg);
+        let old_snap = std::mem::replace(&mut self.snapshot_tex, new_snap);
+        gpu.destroy_bind_group(old_bg)?;
+        gpu.destroy_texture(old_snap)?;
+        Ok(())
+    }
+
+    fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        gpu.destroy_render_pipeline(self.pipe)?;
+        gpu.destroy_shader(self.shader)?;
+        gpu.destroy_bind_group(self.bg)?;
+        gpu.destroy_bind_group_layout(self.bgl)?;
+        gpu.destroy_buffer(self.inst_buf)?;
+        gpu.destroy_sampler(self.linear_sampler)?;
+        gpu.destroy_texture(self.snapshot_tex)?;
+        Ok(())
+    }
+}
+
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
 pub struct Renderer2d {
     config: Renderer2dConfig,
@@ -1994,6 +2170,7 @@ pub struct Renderer2d {
     retired_lighting: Vec<LightingResources>,
     postfx: PostFx2dResources,
     water: Option<Water2dResources>,
+    distortion: Option<Distortion2dResources>,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
 }
@@ -2425,6 +2602,7 @@ impl Renderer2d {
             retired_lighting: Vec::new(),
             postfx,
             water: None,
+            distortion: None,
             present_bgl,
             present_shader,
         })
@@ -2817,6 +2995,9 @@ impl Renderer2d {
         if let Some(water) = self.water.as_mut() {
             water.resize(gpu, new_w, new_h)?;
         }
+        if let Some(distortion) = self.distortion.as_mut() {
+            distortion.resize(gpu, new_w, new_h)?;
+        }
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
         let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
         let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
@@ -2900,6 +3081,7 @@ impl Renderer2d {
             shapes,
             &[],
             &[],
+            &[],
             lighting_settings,
             post_fx,
         )
@@ -2925,6 +3107,7 @@ impl Renderer2d {
             sprites,
             shapes,
             sdf_glyphs,
+            &[],
             &[],
             lighting_settings,
             post_fx,
@@ -2953,6 +3136,36 @@ impl Renderer2d {
             shapes,
             sdf_glyphs,
             water_regions,
+            &[],
+            lighting_settings,
+            post_fx,
+        )
+    }
+
+    /// Renders a complete 2D scene with interleaved sprites, SDF vector shapes, GPU SDF/MSDF text,
+    /// planar reflective 2D water regions, screen-space refraction / distortion lenses
+    /// (`Distortion2d`), optional dynamic 2D lighting, and optional 2D post-FX.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_2d_with_fx(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        water_regions: &[Water2dRegion],
+        distortions: &[Distortion2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            camera.to_uniform(),
+            sprites,
+            shapes,
+            sdf_glyphs,
+            water_regions,
+            distortions,
             lighting_settings,
             post_fx,
         )
@@ -2976,6 +3189,7 @@ impl Renderer2d {
             shapes,
             &[],
             &[],
+            &[],
             lighting_settings,
             post_fx,
         )
@@ -2990,6 +3204,7 @@ impl Renderer2d {
         shapes: &[VectorShape2d],
         sdf_glyphs: &[SdfGlyphQuad2d],
         water_regions: &[Water2dRegion],
+        distortions: &[Distortion2d],
         lighting_settings: Option<&Lighting2dSettings>,
         post_fx: Option<&PostFx2dSettings>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
@@ -3046,6 +3261,7 @@ impl Renderer2d {
         let postfx_active = post_fx.is_some_and(|p| !p.is_identity());
         let defer_ui_overlay = lighting_active
             || !water_regions.is_empty()
+            || !distortions.is_empty()
             || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
 
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
@@ -3307,6 +3523,28 @@ impl Renderer2d {
             }
         }
 
+        // Lazily initialize and upload screen-space 2D distortion lenses only when submitted.
+        let dist_cap = usize::try_from(MAX_DISTORTIONS_2D).unwrap_or(64);
+        let dist_count_usize = distortions.len().min(dist_cap);
+        let distortion_count = u32::try_from(dist_count_usize).unwrap_or(0);
+        if distortion_count > 0 {
+            if self.distortion.is_none() {
+                self.distortion = Some(Distortion2dResources::new(
+                    gpu,
+                    self.config.width,
+                    self.config.height,
+                    self.camera_bgl,
+                )?);
+            }
+            if let Some(dist) = self.distortion.as_ref() {
+                let dist_gpu: Vec<GpuDistortion2d> = distortions[..dist_count_usize]
+                    .iter()
+                    .map(Distortion2d::to_gpu)
+                    .collect();
+                gpu.write_buffer(dist.inst_buf, 0, bytemuck::cast_slice(&dist_gpu))?;
+            }
+        }
+
         // Upload lighting parameters if the removable lighting feature is active.
         if lighting_active && let Some(settings) = lighting_settings {
             let light_z = if normal_slice.is_some() {
@@ -3560,6 +3798,47 @@ impl Renderer2d {
             )?;
         }
 
+        // Run optional screen-space 2D shockwave / heat-haze / vortex refraction pass (before bloom & UI).
+        if distortion_count > 0
+            && let Some(dist) = self.distortion.as_ref()
+        {
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                output_tex,
+                0,
+                dist.snapshot_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            let d_pipe = dist.pipe;
+            let d_bg = dist.bg;
+            let d_buf = dist.inst_buf;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "distortion_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(output_tex),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(d_pipe)?;
+                    pass.set_bind_group(0, camera_bg)?;
+                    pass.set_bind_group(1, d_bg)?;
+                    pass.set_vertex_buffer(0, d_buf)?;
+                    pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                    pass.draw_indexed(0..6, 0, 0..distortion_count);
+                    Ok(())
+                },
+            )?;
+        }
+
         // Run optional 2D Post-FX bloom + color grading + vignette + screen flash/fade!
         if postfx_active && let Some(pfx) = post_fx {
             let from_lit = output_tex == self.lit_color;
@@ -3692,6 +3971,7 @@ impl Renderer2d {
                 sdf_glyph_count: u32::try_from(glyph_instances.len()).unwrap_or(u32::MAX),
                 sdf_glyph_draw_calls,
                 water_region_count,
+                distortion_count,
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
@@ -3770,6 +4050,9 @@ impl Renderer2d {
         }
         if let Some(water) = self.water.take() {
             water.destroy(gpu)?;
+        }
+        if let Some(distortion) = self.distortion.take() {
+            distortion.destroy(gpu)?;
         }
         self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
@@ -4078,6 +4361,27 @@ mod shader_tests {
         })
         .unwrap();
         water_val
+            .assert_struct_layout::<Camera2dUniform>(
+                "Camera2dUniform",
+                &[(
+                    "origin_inv_size",
+                    offset_of!(Camera2dUniform, origin_inv_size),
+                )],
+            )
+            .unwrap();
+
+        let dist_val = validate_contract(&ShaderContract {
+            name: "distortion_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: DISTORTION_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        dist_val
             .assert_struct_layout::<Camera2dUniform>(
                 "Camera2dUniform",
                 &[(
