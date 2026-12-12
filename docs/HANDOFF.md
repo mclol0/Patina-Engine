@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-43.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
+- **Current: destruction Phase 1 (hub #2587), items 42-44.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -500,6 +500,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - a second MCP stdio test: cook, five sledgehammer previews, the scene unchanged, Studio's preview equal, and refusals;
       - the Studio panel test, extended.
     - **Not done:** Phase 1's playable proof (sledgehammer a wall in a running game) needs bodies and rendering. Next is 2D A: rapier2d convex polygon colliders, approved in #2587, then loose pieces as Rapier2D bodies. Partial bond damage is not in the save diff yet.
+
+44. **Destruction Phase 1, 2D A seam: convex polygon colliders in rapier2d (approved in hub #2587).**
+    - `Shape::Polygon { points }` on `engine.rigid_body_2d` takes 3 to 16 corners in either winding. `check_polygon` refuses with a reason anything the solver would reshape: straight (under 2°), repeated or wrong-way corners, stars, tiny areas and out-of-range values. The solver gets the authored corners unchanged.
+    - `Shape` and `Collider2d` are no longer `Copy`.
+    - The reflected schema, the tooltip (for `docs_search`), Studio gizmos and MCP capture all handle polygons.
+    - Tests:
+      - `tests/polygon.rs`, 5 tests, native and wasip1 (added to the CI lines), with a pinned pile digest; mutation-checked;
+      - an MCP stdio test: discover, refuse, dry-run, apply, undo, redo, simulate and save;
+      - a Studio gizmo test.
+    - **Next:** loose destruction pieces as Rapier2D polygon bodies (2D A: side-view cooking, detach → spawn), then the Rapier 3D gates.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

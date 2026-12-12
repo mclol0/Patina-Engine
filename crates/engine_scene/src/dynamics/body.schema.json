@@ -61,6 +61,35 @@
                 "kind",
                 "radius"
               ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Convex polygon, pixels local to the body: 3 to 16 corners in order (either winding), no straight or repeated corners, within 8192 px.",
+              "properties": {
+                "kind": {
+                  "const": "polygon"
+                },
+                "points": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 16,
+                  "items": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "number",
+                      "minimum": -8192,
+                      "maximum": 8192
+                    }
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "points"
+              ]
             }
           ]
         },

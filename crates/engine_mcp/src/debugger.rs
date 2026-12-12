@@ -527,8 +527,20 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                         }
                     };
                     let offset = Vec2::from_array(body.collider.offset);
-                    match body.collider.shape {
-                        DynamicsShape::Box { half: ext } => {
+                    match &body.collider.shape {
+                        DynamicsShape::Polygon { points } => {
+                            let corners: Vec<Vec2> = points
+                                .iter()
+                                .map(|c| {
+                                    pos + rotate_2d(offset + Vec2::from_array(*c), rot) - focus
+                                        + half
+                                })
+                                .collect();
+                            for (i, a) in corners.iter().enumerate() {
+                                draw_line(&mut img, *a, corners[(i + 1) % corners.len()], color);
+                            }
+                        }
+                        &DynamicsShape::Box { half: ext } => {
                             let corners = [
                                 Vec2::new(-ext[0], -ext[1]),
                                 Vec2::new(ext[0], -ext[1]),
@@ -540,7 +552,7 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                                 draw_line(&mut img, corners[i], corners[(i + 1) % 4], color);
                             }
                         }
-                        DynamicsShape::Circle { radius } => {
+                        &DynamicsShape::Circle { radius } => {
                             let center = pos + rotate_2d(offset, rot) - focus + half;
                             let segs = 24u32;
                             let mut prev = center + rotate_2d(Vec2::new(radius, 0.0), rot);

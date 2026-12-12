@@ -6,9 +6,31 @@ The depot uses a kinematic forklift to push six crates across a six-plank hinged
 
 Enable the engine's `dynamic-physics` feature and install `DynamicsPlugin` after `Physics2dPlugin`. Use the existing kinematic controller for characters. With a rigid-body component on the same entity, its resolved position drives a position-based proxy each tick. The solver writes back only dynamic prop transforms. Fixed world geometry can provide colliders to both systems. Scene roots provide world-space poses. Metres stay inside the backend. The default scale is 32 logical pixels per metre and the depot runs at 60 Hz. Public lengths use pixels, velocities use pixels per second, impulses use kilogram-pixels per second, density uses kilograms per square metre and angles use radians.
 
-The scene registry exposes `engine.rigid_body_2d` and `engine.joint_2d` in Studio and MCP. The body settings specify a stable string ID, body kind, box half-extents or circle radius, local offset, sensor flag, friction, restitution, density, membership/mask, initial velocity, rotation lock and continuous collision detection. Contact filtering requires both masks to accept the other body. Hinge settings reference two body IDs and two pixel-space local anchors. Duplicate IDs, unsupported parents and missing endpoints surface in the `DynamicsIssues` resource. `docs_search`, `schema_describe`, `entity_get` and `transaction_apply` cover discovery, inspection, preview and editing. The stdio regression saves a modified ice surface and hinge after validating, undoing and redoing the edit.
+The scene registry exposes `engine.rigid_body_2d` and `engine.joint_2d` in Studio and MCP. The body settings specify a stable string ID, body kind, box half-extents, circle radius or convex polygon, local offset, sensor flag, friction, restitution, density, membership/mask, initial velocity, rotation lock and continuous collision detection. Contact filtering requires both masks to accept the other body. Hinge settings reference two body IDs and two pixel-space local anchors. Duplicate IDs, unsupported parents and missing endpoints surface in the `DynamicsIssues` resource. `docs_search`, `schema_describe`, `entity_get` and `transaction_apply` cover discovery, inspection, preview and editing. The stdio regression saves a modified ice surface and hinge after validating, undoing and redoing the edit.
 
 The physics world exposes sorted contact/sensor pairs and enter/exit events, raycasts, impulses, surface changes and kinematic targets through Patina types. Rapier 0.36.1 uses its single-threaded enhanced-determinism implementation. The default game dependency graph and Wasm exports exclude the solver. Patina Studio (`View → Physics gizmos`) renders rotated box/circle colliders (color-coded by dynamic/kinematic/fixed/sensor), Edit-mode velocity vectors, and hinge-joint anchor tethers/rings (flagging missing or misaligned endpoints), and steps an isolated 60 Hz `DynamicsWorld` during Play-In-Editor (`F5`) without mutating the authored scene. MCP's isolated `debug_session` runs the same fixed-tick solver, streams `dynamic_contact` events, reports `dynamics_issues`, renders matching collider/hinge gizmos into `capture` PNGs, and verifies deterministic `DBG-*` pin replays over stdio. [Rapier determinism](https://rapier.rs/docs/user_guides/rust/determinism/)
+
+## Convex polygon colliders
+
+A collider shape can be `{"kind":"polygon","points":[[x,y], ...]}`, giving corners in pixels local to the body (before `offset`), in either winding. `check_polygon` refuses with a reason anything the solver would reshape or reject:
+- fewer than 3 or more than 16 corners (`MAX_POLYGON_POINTS`);
+- a corner that is not finite or is beyond 8192 px;
+- repeated corners;
+- a corner that turns less than `MIN_POLYGON_TURN` (about 2°), which the solver would merge silently;
+- a corner that bends the wrong way;
+- a self-crossing outline (every corner must lie strictly inside every edge, which refuses stars);
+- an area below 0.01 px².
+
+The solver gets the authored corners unchanged, reversed to counter-clockwise when needed. Studio's physics gizmos and MCP capture PNGs draw the outline.
+
+`crates/engine_physics_rapier2d/tests/polygon.rs` covers:
+- each refusal;
+- a JSON round trip;
+- a square polygon that falls, rests and takes impulses like the box it describes;
+- a tilted triangle settling on an edge, with bit-identical traces for either winding;
+- a pinned 24-polygon pile digest, identical native and on `wasm32-wasip1`.
+
+Mutation checks: removing the convexity loop, or the winding fix, fails tests. Over stdio, the depot test turns a crate into a wedge. It discovers the shape in `schema_describe` and `docs_search`, checks that concave, straight and two-point outlines are refused with the reason, and dry-runs, applies, undoes and redoes the edit. It then steps the wedge in `debug_session` without issues and saves.
 
 ## Local measurements
 

@@ -196,7 +196,7 @@ Antigravity's instanced debris proof is on the `lean-graphics-first-slice` branc
 ## Seams at HEAD, reviewed
 
 - **3D scene:** `engine.transform` is 2D (`xy`, `z` for depth). There is no 3D transform or rotation component, no 3D scene component set, no Studio 3D editing and no MCP 3D tools. `engine_render`'s `mesh3d` feature renders meshes, but nothing drives it from scenes. The destruction model is dimension-agnostic and needs none of these to be tested. The 3D runtime needs all of them.
-- **Physics:** optional `engine_physics_rapier2d` (rapier2d 0.36.1, enhanced determinism, `solver` feature) is the 2D seam for 2D A. There is no 3D physics, and no `rapier3d` in any `Cargo.toml`.
+- **Physics:** optional `engine_physics_rapier2d` (rapier2d 0.36.1, enhanced determinism, `solver` feature) is the 2D seam for 2D A. It now has convex polygon colliders, built for 2D A rubble; see [dynamics](dynamics-spike.md#convex-polygon-colliders). There is no 3D physics, and no `rapier3d` in any `Cargo.toml`.
 - **Networking:** the dedicated server is authoritative, the lanes match the journal and chunk split above, interest filtering exists, and the QUIC, WebTransport and WebSocket transports are shared. Destruction adds events and records, not a transport.
 - **Save:** `engine_save::SaveArchive` stores game sections within `MAX_SAVE_BYTES`. The destruction save diff is one such section.
 

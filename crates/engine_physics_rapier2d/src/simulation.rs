@@ -1,5 +1,5 @@
 //! Solver boundary. Conversion into metres occurs only here; handles never escape.
-use super::{BodyKind, CollisionLayers, Joint2d, RigidBody2d, Shape, finite};
+use super::{BodyKind, CollisionLayers, Joint2d, RigidBody2d, Shape, finite, twice_area};
 use rapier2d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,11 +121,24 @@ impl DynamicsWorld {
         if def.lock_rotation {
             body = body.lock_rotations();
         }
-        let c = def.collider;
+        let c = &def.collider;
         let scale = self.settings.pixels_per_metre;
-        let collider = match c.shape {
+        let collider = match &c.shape {
             Shape::Box { half } => ColliderBuilder::cuboid(half[0] / scale, half[1] / scale),
             Shape::Circle { radius } => ColliderBuilder::ball(radius / scale),
+            Shape::Polygon { points } => {
+                // The solver wants counter-clockwise corners; validation already refused
+                // anything it would reshape, so this keeps every authored corner.
+                let mut metres: Vec<Vector> = points
+                    .iter()
+                    .map(|p| Vector::from_array(*p) / scale)
+                    .collect();
+                if twice_area(points) < 0. {
+                    metres.reverse();
+                }
+                ColliderBuilder::convex_polyline(metres)
+                    .ok_or_else(|| format!("the solver refused the polygon on {}", def.id))?
+            }
         }
         .translation(self.units(c.offset))
         .sensor(c.sensor)

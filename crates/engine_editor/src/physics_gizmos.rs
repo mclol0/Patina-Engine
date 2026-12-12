@@ -73,6 +73,21 @@ pub(crate) fn box_outline(
     corners.map(|corner| center + rotate_2d(local_center + corner, rotation))
 }
 
+/// A polygon collider's outline in world space, closed (the first corner repeats at the end).
+pub(crate) fn polygon_outline(
+    center: Vec2,
+    offset: [f32; 2],
+    points: &[[f32; 2]],
+    rotation: f32,
+) -> Vec<Vec2> {
+    let local_center = Vec2::from_array(offset);
+    points
+        .iter()
+        .chain(points.first())
+        .map(|p| center + rotate_2d(local_center + Vec2::from_array(*p), rotation))
+        .collect()
+}
+
 pub(crate) fn circle_outline(
     center: Vec2,
     offset: [f32; 2],
@@ -273,8 +288,21 @@ impl PhysicsGizmos {
             let width = if selected { 2.2 } else { 1.5 };
             let offset = item.body.collider.offset;
 
-            match item.body.collider.shape {
-                Shape::Box { half } => {
+            match &item.body.collider.shape {
+                Shape::Polygon { points } => {
+                    let outline = polygon_outline(item.position, offset, points, item.rotation);
+                    let pts: Vec<Pos2> = outline.iter().map(|&p| project(p)).collect();
+                    let poly = pts[..pts.len().saturating_sub(1)].to_vec();
+                    painter.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
+                    if selected {
+                        painter.add(egui::Shape::line(
+                            pts.clone(),
+                            Stroke::new(3.6, Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+                        ));
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(width, stroke_col)));
+                }
+                &Shape::Box { half } => {
                     let outline = box_outline(item.position, offset, half, item.rotation);
                     let pts: Vec<Pos2> = outline.iter().map(|&p| project(p)).collect();
                     let poly = pts[..4].to_vec();
@@ -287,7 +315,7 @@ impl PhysicsGizmos {
                     }
                     painter.add(egui::Shape::line(pts, Stroke::new(width, stroke_col)));
                 }
-                Shape::Circle { radius } => {
+                &Shape::Circle { radius } => {
                     let (ring, spoke) =
                         circle_outline(item.position, offset, radius, item.rotation);
                     let pts: Vec<Pos2> = ring.iter().map(|&p| project(p)).collect();
@@ -442,6 +470,25 @@ mod tests {
         // Local offset (0, 2) rotated +90 deg is (-2, 0) -> center (8, 20), spoke tip (8, 25).
         assert!((spoke[0] - Vec2::new(8.0, 20.0)).length() < 1e-4);
         assert!((spoke[1] - Vec2::new(8.0, 25.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn a_polygon_gizmo_closes_its_authored_corners_under_offset_and_rotation() {
+        let half_turn = std::f32::consts::FRAC_PI_2;
+        let wedge = [[-7.0, 5.0], [7.0, 5.0], [2.0, -6.0]];
+        let pts = polygon_outline(Vec2::new(10.0, 20.0), [4.0, 0.0], &wedge, half_turn);
+        assert_eq!(pts.len(), 4);
+        assert_eq!(pts[0], pts[3], "closed");
+        // Local (4 - 7, 5) = (-3, 5) rotated +90 deg is (-5, -3), so world (5, 17).
+        assert!(
+            (pts[0] - Vec2::new(5.0, 17.0)).length() < 1e-4,
+            "{:?}",
+            pts[0]
+        );
+        // Every authored corner is drawn, in order.
+        let unrotated = polygon_outline(Vec2::ZERO, [0.0, 0.0], &wedge, 0.0);
+        let corners: Vec<[f32; 2]> = unrotated[..3].iter().map(|p| p.to_array()).collect();
+        assert_eq!(corners, wedge);
     }
 
     #[test]

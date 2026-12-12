@@ -254,8 +254,8 @@ jobs:
         run: |
           cargo test --locked -p engine_camera -p engine_mesh --target wasm32-wasip1 --lib --tests
           cargo test --locked -p engine_ecs --target wasm32-wasip1 --lib physics2d
-          cargo test --locked -p engine_physics_rapier2d --features solver --test stack
-          cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack
+          cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon
+          cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling

@@ -7,7 +7,7 @@ const BODY_FIELD: FieldSpec = FieldSpec {
     name: "settings",
     label: "Rigid body",
     category: "Physics",
-    tooltip: "Stable body ID, movement authority, collider, contact layers and surface material.",
+    tooltip: "Stable body ID, movement authority, collider (box, circle or convex polygon), contact layers and surface material.",
     default_value: || json!(RigidBody2d::default()),
     step: None,
     hidden: false,

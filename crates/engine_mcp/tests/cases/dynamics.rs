@@ -166,3 +166,104 @@ fn depot_debugger_steps_dynamic_bodies_captures_gizmos_and_verifies_replay_over_
     // Authored scene document on disk was never mutated by the isolated physics preview.
     assert_eq!(fs::read_to_string(&scene_path).unwrap(), raw_depot);
 }
+
+#[test]
+fn a_convex_polygon_collider_is_discovered_edited_refused_undone_and_simulated_over_stdio() {
+    let root = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let scene_path = root.path().join("map.scene.json");
+    fs::write(
+        &scene_path,
+        include_str!("../../../../testdata/dynamics/depot.scene.json"),
+    )
+    .unwrap();
+    let body = "engine.rigid_body_2d";
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data_root.path());
+    let mut c = Client::launch(cmd);
+
+    // Discover: the reflected schema offers polygons, and docs_search finds them.
+    let info = c.call("schema_describe", json!({"component":body}), true);
+    let shapes =
+        info["fields"][0]["schema"]["properties"]["collider"]["properties"]["shape"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .clone();
+    let polygon = shapes
+        .iter()
+        .find(|s| s["properties"]["kind"]["const"] == "polygon")
+        .expect("polygon shape in the reflected schema");
+    assert_eq!(polygon["properties"]["points"]["maxItems"], 16);
+    let docs = c.call("docs_search", json!({"query":"convex polygon"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["component"] == body),
+        "{docs}"
+    );
+
+    // Read crate-5 and turn it into a wedge of rubble.
+    let get = json!({"entity":"13"});
+    let original = c.call("entity_get", get.clone(), true)["components"][body]["settings"].clone();
+    let mut wedge = original.clone();
+    wedge["collider"]["shape"] = json!({"kind":"polygon","points":[[-7,5],[7,5],[2,-6]]});
+    let edit = |value: &Value, revision: &str, dry_run: bool| {
+        json!({"label":"Rubble wedge","expected_revision":revision,"dry_run":dry_run,"edits":[
+            {"op":"component.set","entity":"13","component":body,"field":"settings","value":value}
+        ]})
+    };
+    // Refused with the reason, and nothing changes: concave, a straight corner, a star.
+    for (points, reason) in [
+        (json!([[0, 0], [8, 4], [0, 8], [3, 4]]), "wrong way"),
+        (json!([[0, 0], [4, 0], [8, 0], [0, 8]]), "straight"),
+        (json!([[0, 0], [1, 0]]), "3 to 16"),
+    ] {
+        let mut bad = original.clone();
+        bad["collider"]["shape"] = json!({"kind":"polygon","points":points});
+        let refused = c.call("transaction_apply", edit(&bad, "0", false), false);
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
+    assert_eq!(
+        c.call("transaction_apply", edit(&wedge, "0", true), true)["revision"],
+        "0"
+    );
+    assert_eq!(
+        c.call("entity_get", get.clone(), true)["components"][body]["settings"],
+        original
+    );
+    c.call("transaction_apply", edit(&wedge, "0", false), true);
+    assert_eq!(
+        c.call("entity_get", get.clone(), true)["components"][body]["settings"],
+        wedge
+    );
+    c.call("undo", revision(1), true);
+    assert_eq!(
+        c.call("entity_get", get.clone(), true)["components"][body]["settings"],
+        original
+    );
+    c.call("redo", revision(2), true);
+
+    // The solver takes it as authored: the wedge falls onto the crates without issues.
+    c.call("debug_session", json!({"op": "start", "hz": 60}), true);
+    c.call("debug_session", json!({"op": "step", "ticks": 90}), true);
+    let inspected = c.call(
+        "debug_session",
+        json!({"op": "inspect", "entity": "13", "log_limit": 64}),
+        true,
+    );
+    assert_eq!(inspected["dynamics_issues"], json!([]), "{inspected}");
+    let xy = &inspected["entity_detail"]["components"]["engine.transform"]["xy"];
+    let y = xy[1].as_f64().unwrap();
+    // The wedge's base is 5 px below its origin where the box's was 6 px, so it settles lower.
+    assert!(y > 113.5 && y < 125., "wedge rests on the crates, got {xy}");
+    c.call("debug_session", json!({"op": "stop"}), true);
+    c.call("scene_save", revision(3), true);
+    let stored = SceneDocument::load_from_path(&scene_path).unwrap();
+    assert_eq!(
+        stored.entities[&SceneEntityId(13)].components[body]["settings"],
+        wedge
+    );
+}
