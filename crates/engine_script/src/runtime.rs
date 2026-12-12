@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 
 use crate::ast::{BinOp, UnaryOp};
 use crate::compiler::{CompiledBehavior, IrExpr, IrExprKind, IrStmt};
-use crate::types::{CAMERA_SHAKE_ACTION, DiagnosticSeverity, ScriptDiagnostic, ScriptValue, Span};
+use crate::types::{
+    CAMERA_SHAKE_ACTION, DiagnosticSeverity, ScriptDiagnostic, ScriptType, ScriptValue, Span,
+};
 
 /// Deepest a handler may nest blocks, expressions and procedure calls while it runs, whatever
 /// its [`ExecutionLimits`]: each level is a native stack frame, so the cap keeps a script that
@@ -501,22 +503,7 @@ impl ScriptRuntime {
             state.insert(sf.stable_id.clone(), sf.default_value.clone());
         }
         for (ov_key, ov_val) in &param_overrides {
-            let Some(pf) = beh
-                .params
-                .values()
-                .find(|p| p.stable_id == *ov_key || p.authored_name == *ov_key)
-            else {
-                return Err(format!(
-                    "Unknown parameter `{ov_key}` on behavior `{asset_id}`."
-                ));
-            };
-            if ov_val.script_type() != pf.ty {
-                return Err(format!(
-                    "Invalid parameter `{ov_key}` on `{asset_id}`: got `{}`, expected `{}`.",
-                    ov_val.script_type().display_name(),
-                    pf.ty.display_name()
-                ));
-            }
+            check_override(beh, ov_key, ov_val).map_err(|e| e.message(ov_key, asset_id))?;
         }
         let mut params = BTreeMap::new();
         for pf in beh.params.values() {
@@ -1963,16 +1950,96 @@ fn def_behavior_asset() -> Value {
     json!("behaviors/guide.pscript")
 }
 
-static PATINA_BEHAVIOR_FIELDS: &[FieldSpec] = &[FieldSpec {
-    name: "asset",
-    label: "Behavior script",
-    tooltip: "Project-relative `.pscript` asset controlling this object's events and dialogue.",
-    category: "Behavior",
-    default_value: def_behavior_asset,
-    step: None,
-    hidden: false,
-    kind: FieldKind::Asset { kind: "pscript" },
-}];
+/// Why a parameter override does not fit the behavior it is given to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverrideError {
+    /// The behavior declares no parameter by that stable ID or authored name.
+    Unknown,
+    /// The value's type is not the parameter's declared type.
+    WrongType {
+        got: ScriptType,
+        expected: ScriptType,
+    },
+}
+
+impl OverrideError {
+    /// What [`ScriptRuntime::spawn_instance`] says, for override `key` on behavior `asset_id`.
+    pub fn message(&self, key: &str, asset_id: &str) -> String {
+        match self {
+            Self::Unknown => format!("Unknown parameter `{key}` on behavior `{asset_id}`."),
+            Self::WrongType { got, expected } => format!(
+                "Invalid parameter `{key}` on `{asset_id}`: got `{}`, expected `{}`.",
+                got.display_name(),
+                expected.display_name()
+            ),
+        }
+    }
+}
+
+/// Whether override `key` = `value` fits `beh`: a parameter it declares, by stable ID or
+/// authored name, of the value's type. The one rule [`ScriptRuntime::spawn_instance`] applies,
+/// so validation can judge an override without starting an instance.
+pub fn check_override(
+    beh: &CompiledBehavior,
+    key: &str,
+    value: &ScriptValue,
+) -> Result<(), OverrideError> {
+    let pf = beh
+        .params
+        .values()
+        .find(|p| p.stable_id == key || p.authored_name == key)
+        .ok_or(OverrideError::Unknown)?;
+    if value.script_type() == pf.ty {
+        Ok(())
+    } else {
+        Err(OverrideError::WrongType {
+            got: value.script_type(),
+            expected: pf.ty.clone(),
+        })
+    }
+}
+
+fn def_behavior_params() -> Value {
+    json!({})
+}
+
+/// The `params` field's shape: an object (or null, read as none). What each value must be is
+/// judged against the script it is given to ([`crate::scene_play::param_problems`]).
+static PATINA_BEHAVIOR_PARAMS: engine_scene::registry::JsonField =
+    engine_scene::registry::JsonField {
+        id: "patina.behavior.params",
+        schema: || {
+            json!({"type": "object", "description": "Parameter overrides by name: a bool, whole number or text each, of the type the script declares.",
+            "additionalProperties": {"type": ["boolean", "integer", "string"]}})
+        },
+        validate: |v| match v {
+            Value::Object(_) | Value::Null => Ok(()),
+            other => Err(format!("expected an object, got {}", json_kind(other))),
+        },
+    };
+
+static PATINA_BEHAVIOR_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        name: "asset",
+        label: "Behavior script",
+        tooltip: "Project-relative `.pscript` asset controlling this object's events and dialogue.",
+        category: "Behavior",
+        default_value: def_behavior_asset,
+        step: None,
+        hidden: false,
+        kind: FieldKind::Asset { kind: "pscript" },
+    },
+    FieldSpec {
+        name: "params",
+        label: "Parameters",
+        tooltip: "Overrides for the script's `param` values, by name. Each must be a parameter the script declares, of its type.",
+        category: "Behavior",
+        default_value: def_behavior_params,
+        step: None,
+        hidden: false,
+        kind: FieldKind::ValidatedJson(&PATINA_BEHAVIOR_PARAMS),
+    },
+];
 
 /// Returns the `ComponentDescriptor` for `"patina.behavior"` to register in `engine_scene::ComponentRegistry`.
 /// A JSON value's kind, for error messages.

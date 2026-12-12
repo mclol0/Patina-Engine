@@ -44,6 +44,160 @@ pub fn json_to_script_value(value: &Value) -> Result<ScriptValue, String> {
     }
 }
 
+/// Why export refuses one override in `patina.behavior.params`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamFault {
+    /// Not a bool, whole number or text ([`json_to_script_value`]'s error).
+    NotAValue(String),
+    /// Not a parameter of the script, or not of its type ([`crate::runtime::check_override`]).
+    Override(crate::runtime::OverrideError),
+}
+
+/// One refused override: its name, its authored value and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamProblem {
+    pub name: String,
+    pub value: Value,
+    pub fault: ParamFault,
+}
+
+impl ParamProblem {
+    /// What export says when it refuses this override on `entity`, whose script is `asset`.
+    pub fn refusal(&self, entity: u64, asset: &str) -> String {
+        match &self.fault {
+            ParamFault::NotAValue(e) => {
+                format!("Entity {entity} behavior parameter {}: {e}", self.name)
+            }
+            ParamFault::Override(e) => format!("Entity {entity}: {}", e.message(&self.name, asset)),
+        }
+    }
+}
+
+/// Every override in `params` that export refuses for `behavior`, in name order: the
+/// conversion [`attachments`] makes, then the rule [`ScriptRuntime::spawn_instance`] applies.
+/// Judges only; compiles and runs nothing.
+pub fn param_problems(
+    behavior: &CompiledBehavior,
+    params: &serde_json::Map<String, Value>,
+) -> Vec<ParamProblem> {
+    let mut out = Vec::new();
+    for (name, value) in params {
+        let fault = match json_to_script_value(value) {
+            Err(e) => ParamFault::NotAValue(e),
+            Ok(v) => match crate::runtime::check_override(behavior, name, &v) {
+                Ok(()) => continue,
+                Err(e) => ParamFault::Override(e),
+            },
+        };
+        out.push(ParamProblem {
+            name: name.clone(),
+            value: value.clone(),
+            fault,
+        });
+    }
+    out
+}
+
+/// One problem for each override export refuses ([`param_problems`]), on each entity whose
+/// `patina.behavior`, resolved through its prefab, has a script `behavior` returns: the host's
+/// compiled copy (Studio: the one its Play registers; MCP: the project file, compiled as export
+/// compiles it). A script it does not return is missing or does not compile, which is reported
+/// already; a `params` that is not an object is reported by the component's validation.
+pub fn param_validation<'a>(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    behavior: &dyn Fn(&str) -> Option<&'a CompiledBehavior>,
+    out: &mut Vec<engine_scene::preview::ValidationProblem>,
+) {
+    use crate::runtime::OverrideError;
+    use engine_scene::preview::{
+        ProblemParameter, ProblemSeverity, SCRIPT_PARAM_INVALID, SCRIPT_PARAM_UNKNOWN,
+        ValidationProblem,
+    };
+    let default = registry.get("patina.behavior").and_then(|d| {
+        (d.default_json)()
+            .get("asset")
+            .and_then(|a| a.as_str().map(str::to_owned))
+    });
+    for (&id, record) in &doc.entities {
+        let Ok(resolved) = record.resolve_components(registry, prefabs) else {
+            continue;
+        };
+        let Some(component) = resolved.get("patina.behavior") else {
+            continue;
+        };
+        let Some(Value::Object(params)) = component.get("params") else {
+            continue;
+        };
+        let asset = match component.get("asset") {
+            Some(Value::String(asset)) => asset.clone(),
+            None => match &default {
+                Some(asset) => asset.clone(),
+                None => continue,
+            },
+            Some(_) => continue,
+        };
+        let Some(compiled) = behavior(&asset) else {
+            continue;
+        };
+        for p in param_problems(compiled, params) {
+            let name = &p.name;
+            let (code, message, expected, got) = match &p.fault {
+                ParamFault::NotAValue(e) => (
+                    SCRIPT_PARAM_INVALID,
+                    format!(
+                        "Entity #{}'s parameter `{name}` for `{asset}` cannot be used: {e}. Play and export refuse this map; fix it in the Inspector.",
+                        id.0
+                    ),
+                    Some(if p.value.is_number() {
+                        "a whole number".to_owned()
+                    } else {
+                        "a bool, whole number or text".to_owned()
+                    }),
+                    p.value.to_string(),
+                ),
+                ParamFault::Override(OverrideError::Unknown) => (
+                    SCRIPT_PARAM_UNKNOWN,
+                    format!(
+                        "Entity #{}'s script `{asset}` has no parameter `{name}`, so Play and export refuse this map. Remove it, or correct its name, in the Inspector.",
+                        id.0
+                    ),
+                    None,
+                    json_to_script_value(&p.value)
+                        .map(|v| v.script_type().display_name())
+                        .unwrap_or_default(),
+                ),
+                ParamFault::Override(OverrideError::WrongType { got, expected }) => (
+                    SCRIPT_PARAM_INVALID,
+                    format!(
+                        "Entity #{}'s parameter `{name}` is {}, but `{asset}` declares it {}, so Play and export refuse this map. Fix it in the Inspector.",
+                        id.0,
+                        got.display_name(),
+                        expected.display_name()
+                    ),
+                    Some(expected.display_name()),
+                    got.display_name(),
+                ),
+            };
+            out.push(ValidationProblem {
+                severity: ProblemSeverity::Error,
+                message,
+                entity: Some(id),
+                asset_ref: Some(asset.clone()),
+                code: Some(code),
+                diagnostic: None,
+                asset_kind: None,
+                parameter: Some(ProblemParameter {
+                    name: name.clone(),
+                    expected,
+                    got,
+                }),
+            });
+        }
+    }
+}
+
 /// One scripted entity: its scene ID, its `.pscript` asset and its parameter overrides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Attachment {
@@ -76,6 +230,15 @@ pub fn attachments(
             .ok_or_else(|| format!("Entity {} has a behavior with no script asset", id.0))?
             .to_owned();
         let mut params = BTreeMap::new();
+        if let Some(value) = behavior
+            .get("params")
+            .filter(|v| !v.is_object() && !v.is_null())
+        {
+            // The field's own validation, as Studio's Play judges it.
+            registry
+                .validate_property("patina.behavior", "params", value)
+                .map_err(|e| format!("Entity {}: {e}", id.0))?;
+        }
         if let Some(obj) = behavior.get("params").and_then(Value::as_object) {
             for (name, value) in obj {
                 let value = json_to_script_value(value)
@@ -177,11 +340,27 @@ pub fn check_scripts(
 /// script is set aside and the rest checked again, so one broken script does not hide another.
 /// A linking error is charged to the scripts that were linked (`extends`).
 pub fn failing_scripts(sources: &BTreeMap<String, String>) -> BTreeMap<String, ScriptsError> {
+    compiled_scripts(sources).1
+}
+
+/// [`failing_scripts`], with what the rest compile to: each script export accepts, compiled
+/// as export compiles it, and each it refuses, with why.
+pub fn compiled_scripts(
+    sources: &BTreeMap<String, String>,
+) -> (
+    BTreeMap<String, CompiledBehavior>,
+    BTreeMap<String, ScriptsError>,
+) {
     let mut left = sources.clone();
     let mut failing = BTreeMap::new();
+    let mut compiled = BTreeMap::new();
     while !left.is_empty() {
-        let Err(error) = check_scripts(&left) else {
-            break;
+        let error = match check_scripts(&left) {
+            Ok(artifacts) => {
+                compiled = artifacts;
+                break;
+            }
+            Err(error) => error,
         };
         let blamed = match &error.path {
             Some(path) => vec![path.clone()],
@@ -193,7 +372,20 @@ pub fn failing_scripts(sources: &BTreeMap<String, String>) -> BTreeMap<String, S
             failing.insert(path, error.clone());
         }
     }
-    failing
+    (compiled, failing)
+}
+
+/// How a host's compiled copy of a script stands for validation: refused on its first error,
+/// as Studio's Play refuses it, else compiling.
+pub fn held_check(result: &crate::CompileResult) -> engine_scene::preview::ScriptCheck {
+    match result
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == DiagnosticSeverity::Error)
+    {
+        Some(error) => engine_scene::preview::ScriptCheck::Fails(diagnostic_problem(error)),
+        None => engine_scene::preview::ScriptCheck::Compiles,
+    }
 }
 
 /// `error` as a validation problem's diagnostic: its compiler code and location when it has
@@ -377,6 +569,52 @@ mod tests {
             )]))
             .is_empty()
         );
+    }
+
+    /// Validation's judgement of each override is the one export makes: the same refusals,
+    /// in the same words, from `attachments` and `spawn_instance`.
+    #[test]
+    fn param_problems_refuse_what_play_and_export_refuse() {
+        let source = "object P\n  param visits: Int = 0\n  param greeting: Text = \"Hi\"\nend\n";
+        let sources = BTreeMap::from([("p.pscript".to_owned(), source.to_owned())]);
+        let compiled = check_scripts(&sources)
+            .unwrap()
+            .remove("p.pscript")
+            .unwrap();
+        let params = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert!(
+            param_problems(
+                &compiled,
+                &params(serde_json::json!({"visits": 2, "greeting": "Yo"}))
+            )
+            .is_empty()
+        );
+        for (given, said) in [
+            (
+                serde_json::json!({"vists": 2}),
+                "Entity 7: Unknown parameter `vists` on behavior `p.pscript`.",
+            ),
+            (
+                serde_json::json!({"visits": "2"}),
+                "Entity 7: Invalid parameter `visits` on `p.pscript`: got `Text`, expected `Int`.",
+            ),
+            (
+                serde_json::json!({"visits": 2.5}),
+                "Entity 7 behavior parameter visits: expected a whole number, got 2.5",
+            ),
+        ] {
+            let found = param_problems(&compiled, &params(given.clone()));
+            assert_eq!(found.len(), 1, "{given}");
+            assert_eq!(found[0].refusal(7, "p.pscript"), said);
+            // What the runtime itself says, for the overrides it can be given.
+            if let Ok(value) = json_to_script_value(&found[0].value) {
+                let mut rt = ScriptRuntime::new();
+                rt.register_behavior(compiled.clone());
+                let overrides = BTreeMap::from([(found[0].name.clone(), value)]);
+                let refused = rt.spawn_instance(7, "p.pscript", overrides).unwrap_err();
+                assert_eq!(format!("Entity 7: {refused}"), said);
+            }
+        }
     }
 
     #[test]

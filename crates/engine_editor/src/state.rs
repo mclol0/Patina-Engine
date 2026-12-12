@@ -1247,16 +1247,10 @@ impl StudioState {
     /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
-        // A script Studio holds is judged as its Play judges it: by the copy's first error.
+        // A script Studio holds is judged as its Play judges it: by the copy's first error, and
+        // its parameters against the artifact Play registers.
         let documents = &self.scripts.documents;
-        let held = |rel: &str| {
-            documents.get(rel).map(|doc| match doc.first_error() {
-                Some(error) => engine_scene::preview::ScriptCheck::Fails(
-                    engine_script::scene_play::diagnostic_problem(error),
-                ),
-                None => engine_scene::preview::ScriptCheck::Compiles,
-            })
-        };
+        let held = |rel: &str| documents.get(rel).map(|doc| &doc.compile);
         #[cfg(target_family = "wasm")]
         {
             let mut problems =
@@ -1267,7 +1261,10 @@ impl StudioState {
                     .map(|rel| {
                         (
                             rel.clone(),
-                            held(rel).unwrap_or(engine_scene::preview::ScriptCheck::Missing),
+                            held(rel).map_or(
+                                engine_scene::preview::ScriptCheck::Missing,
+                                engine_script::scene_play::held_check,
+                            ),
                         )
                     })
                     .collect()
@@ -1277,6 +1274,14 @@ impl StudioState {
                 &self.registry,
                 &self.prefabs,
                 &mut check,
+                &mut problems,
+            );
+            let behavior = |rel: &str| held(rel).and_then(|copy| copy.artifact.as_ref());
+            engine_script::scene_play::param_validation(
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+                &behavior,
                 &mut problems,
             );
             self.problems = problems;
@@ -3615,6 +3620,24 @@ impl StudioState {
 
             let mut overrides = BTreeMap::new();
             if let Some(obj) = beh_val.get("params").and_then(Value::as_object) {
+                // Judged as export judges them, against the artifact Play registers below.
+                let refused = sdoc.compile.artifact.as_ref().and_then(|art| {
+                    engine_script::scene_play::param_problems(art, obj)
+                        .into_iter()
+                        .next()
+                });
+                if let Some(problem) = refused {
+                    let reason = problem.refusal(eid.0, &asset_path);
+                    let banner = format!("Play didn't start: {reason}");
+                    self.scripts.blocked_play_banner = Some(banner.clone());
+                    self.last_error_banner = Some(banner.clone());
+                    self.log(LogLevel::Error, banner);
+                    return Err(SceneSdkError::ValidationFailed {
+                        component: "patina.behavior".to_owned(),
+                        field: "params".to_owned(),
+                        reason,
+                    });
+                }
                 for (k, v) in obj {
                     if let Some(sv) = json_to_script_value(v) {
                         overrides.insert(k.clone(), sv);
@@ -3723,7 +3746,11 @@ impl StudioState {
             }
         }
         for (eid, asset_path, overrides) in attached_behaviors {
-            let _ = script_runtime.spawn_instance(eid.0, &asset_path, overrides);
+            // Parameters were judged before Play started; any other refusal is said, not
+            // dropped.
+            if let Err(e) = script_runtime.spawn_instance(eid.0, &asset_path, overrides) {
+                self.log(LogLevel::Error, format!("Entity {}: {e}", eid.0));
+            }
         }
 
         let mut npc_patrols = HashMap::new();

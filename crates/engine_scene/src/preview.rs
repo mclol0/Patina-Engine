@@ -111,6 +111,20 @@ pub struct ValidationProblem {
     /// For [`ASSET_MISSING`], the kind of file the entity names: `material`, `audio` or
     /// `image`.
     pub asset_kind: Option<&'static str>,
+    /// For [`SCRIPT_PARAM_UNKNOWN`] and [`SCRIPT_PARAM_INVALID`], the parameter override.
+    pub parameter: Option<ProblemParameter>,
+}
+
+/// A behavior's parameter override that Play and export refuse, carried by a validation problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemParameter {
+    /// The override's name, as authored in `patina.behavior.params`.
+    pub name: String,
+    /// What the script takes there: the declared type (`Int`, `Text`, `Bool`, ...), or which
+    /// values a parameter can hold; `None` when the script declares no such parameter.
+    pub expected: Option<String>,
+    /// The override as authored: its type when it has one, else its JSON text.
+    pub got: String,
 }
 
 /// A compiler diagnostic carried by a validation problem.
@@ -151,6 +165,16 @@ pub const SCRIPT_MISSING: &str = "scene.script_missing";
 /// a script or a sprite source (a material, a sound or an image), and the project has no such
 /// file, so export refuses the scene. `asset_ref` is the file's path and `asset_kind` its kind.
 pub const ASSET_MISSING: &str = "scene.asset_missing";
+
+/// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
+/// declare, so Play and export refuse the scene. `asset_ref` is the script, `parameter` the
+/// override.
+pub const SCRIPT_PARAM_UNKNOWN: &str = "scene.script_param_unknown";
+
+/// Problem code: an entity's `patina.behavior.params` gives a parameter a value Play and
+/// export refuse: not a bool, whole number or text, or not the type the script declares. Also
+/// a `params` that is not an object, with no `parameter`. `asset_ref` is the script.
+pub const SCRIPT_PARAM_INVALID: &str = "scene.script_param_invalid";
 
 /// One problem for each entity whose behavior script, resolved through its prefab as Play
 /// resolves it, `check` reports missing ([`SCRIPT_MISSING`]) or failing to compile
@@ -251,6 +275,7 @@ pub fn script_problems(
             code: Some(code),
             diagnostic,
             asset_kind: None,
+            parameter: None,
         });
     }
 }
@@ -288,6 +313,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     code: None,
                     diagnostic: None,
                     asset_kind: None,
+                    parameter: None,
                     severity: ProblemSeverity::Error,
                     message: format!("Entity {} references missing prefab `{pid}`", id.0),
                     entity: Some(id),
@@ -302,14 +328,23 @@ impl SceneValidator for BuiltInSceneValidator {
                         match registry.get(comp_id) {
                             Some(desc) => {
                                 if let Err(err) = desc.validate_object(val) {
+                                    // A behavior's `params` that is not an object: Play and
+                                    // export refuse it, so it carries the parameter code.
+                                    let params = matches!(&err,
+                                        crate::SceneSdkError::ValidationFailed { component, field, .. }
+                                            if component == "patina.behavior" && field == "params");
                                     out.push(ValidationProblem {
-                                        code: None,
+                                        code: params.then_some(SCRIPT_PARAM_INVALID),
                                         diagnostic: None,
                                         asset_kind: None,
+                                        parameter: None,
                                         severity: ProblemSeverity::Error,
                                         message: err.to_string(),
                                         entity: Some(id),
-                                        asset_ref: None,
+                                        asset_ref: params
+                                            .then(|| val.get("asset").and_then(|a| a.as_str()))
+                                            .flatten()
+                                            .map(str::to_owned),
                                     });
                                 }
                             }
@@ -317,6 +352,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                 code: None,
                                 diagnostic: None,
                                 asset_kind: None,
+                                parameter: None,
                                 severity: ProblemSeverity::Error,
                                 message: format!(
                                     "Entity {} uses unregistered component `{comp_id}`",
@@ -332,6 +368,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     code: None,
                     diagnostic: None,
                     asset_kind: None,
+                    parameter: None,
                     severity: ProblemSeverity::Error,
                     message: err.to_string(),
                     entity: Some(id),

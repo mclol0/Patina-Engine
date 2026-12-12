@@ -49,6 +49,10 @@ pub(crate) fn problem_json(p: &ValidationProblem) -> Value {
     if let Some(kind) = p.asset_kind {
         out["asset_kind"] = json!(kind);
     }
+    if let Some(param) = &p.parameter {
+        out["parameter"] =
+            json!({"name": param.name, "expected": param.expected, "got": param.got});
+    }
     out
 }
 
