@@ -107,7 +107,12 @@ pub use text::{
     FONT_ADVANCE_X, FONT_ATLAS_COLS, FONT_ATLAS_ROWS, FONT_CELL_H, FONT_CELL_W, FONT_LINE_HEIGHT,
     PixelFont2d, TextAlign2d, TextStyle2d,
 };
-pub use tilemap::{TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK, TilemapChunk2d};
+pub use tilemap::{
+    AnimatedTileRule2d, AutoTileMode2d, AutoTileRuleSet2d, BIT_E, BIT_N, BIT_NE, BIT_NW, BIT_S,
+    BIT_SE, BIT_SW, BIT_W, BLOB47_CANONICAL_MASKS, TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK,
+    TileProjection2d, TilemapChunk2d, blob47_index_from_neighbors, canonicalize_blob47_mask,
+    cardinal16_index_from_neighbors, generate_blob47_tileset_rgba8,
+};
 pub use ttf_msdf::{
     MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_COMPOSITE_DEPTH, MAX_TTF_CONTOURS, MAX_TTF_GLYPHS,
     MAX_TTF_KERN_PAIRS, MAX_TTF_POINTS, MAX_TTF_TABLES, MsdfBakeConfig2d, MsdfFont2d,

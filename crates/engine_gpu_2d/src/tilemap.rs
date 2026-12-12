@@ -1,6 +1,8 @@
-//! Frustum-culled 2D tilemap chunks and exposed-edge wall shadow-occluder extraction.
+//! Frustum-culled 2D tilemap chunks, 16-edge & 47-blob auto-tiling, fixed-tick animated tiles,
+//! orthogonal/isometric/hexagonal projection & picking, and exposed-edge wall shadow occluders.
 
 use engine_gpu::{BlendMode, TextureSlotHandle};
+use serde::{Deserialize, Serialize};
 
 use crate::camera::Camera2d;
 use crate::lighting::ShadowSegment2d;
@@ -14,10 +16,296 @@ pub const TILE_FLIP_Y: u16 = 0x4000;
 /// Mask extracting the 1-based tileset index (`0` = empty cell).
 pub const TILE_ID_MASK: u16 = 0x3FFF;
 
+/// North neighbor bit for auto-tiling masks (`1 << 0`).
+pub const BIT_N: u8 = 1 << 0;
+/// North-East diagonal neighbor bit (`1 << 1`, active only when `BIT_N` and `BIT_E` are set).
+pub const BIT_NE: u8 = 1 << 1;
+/// East neighbor bit (`1 << 2`).
+pub const BIT_E: u8 = 1 << 2;
+/// South-East diagonal neighbor bit (`1 << 3`, active only when `BIT_S` and `BIT_E` are set).
+pub const BIT_SE: u8 = 1 << 3;
+/// South neighbor bit (`1 << 4`).
+pub const BIT_S: u8 = 1 << 4;
+/// South-West diagonal neighbor bit (`1 << 5`, active only when `BIT_S` and `BIT_W` are set).
+pub const BIT_SW: u8 = 1 << 5;
+/// West neighbor bit (`1 << 6`).
+pub const BIT_W: u8 = 1 << 6;
+/// North-West diagonal neighbor bit (`1 << 7`, active only when `BIT_N` and `BIT_W` are set).
+pub const BIT_NW: u8 = 1 << 7;
+
+/// Masks an 8-neighbor bitmask so diagonal corners are retained only when both adjacent cardinal
+/// neighbors are also set (producing exactly 47 canonical states).
+#[must_use]
+pub const fn canonicalize_blob47_mask(raw_8bit: u8) -> u8 {
+    let mut m = raw_8bit & (BIT_N | BIT_E | BIT_S | BIT_W);
+    if (raw_8bit & BIT_NE) != 0 && (m & (BIT_N | BIT_E)) == (BIT_N | BIT_E) {
+        m |= BIT_NE;
+    }
+    if (raw_8bit & BIT_SE) != 0 && (m & (BIT_S | BIT_E)) == (BIT_S | BIT_E) {
+        m |= BIT_SE;
+    }
+    if (raw_8bit & BIT_SW) != 0 && (m & (BIT_S | BIT_W)) == (BIT_S | BIT_W) {
+        m |= BIT_SW;
+    }
+    if (raw_8bit & BIT_NW) != 0 && (m & (BIT_N | BIT_W)) == (BIT_N | BIT_W) {
+        m |= BIT_NW;
+    }
+    m
+}
+
+/// Compile-time table of all 47 canonical corner-gated 8-neighbor bitmasks in ascending order.
+pub const BLOB47_CANONICAL_MASKS: [u8; 47] = {
+    let mut masks = [0u8; 47];
+    let mut count = 0usize;
+    let mut raw = 0u16;
+    while raw < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let b = raw as u8;
+        if canonicalize_blob47_mask(b) == b {
+            masks[count] = b;
+            count += 1;
+        }
+        raw += 1;
+    }
+    assert!(count == 47);
+    masks
+};
+
+const BLOB47_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut raw = 0u16;
+    while raw < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let c = canonicalize_blob47_mask(raw as u8);
+        let mut idx = 0usize;
+        while idx < 47 {
+            if BLOB47_CANONICAL_MASKS[idx] == c {
+                #[allow(clippy::cast_possible_truncation)]
+                let idx_u8 = idx as u8;
+                lut[raw as usize] = idx_u8;
+                break;
+            }
+            idx += 1;
+        }
+        raw += 1;
+    }
+    lut
+};
+
+/// Maps any 8-bit neighbor bitmask (`BIT_N | BIT_NE | ... | BIT_NW`) to its canonical `0..47`
+/// 47-blob auto-tile index in `O(1)`.
+#[must_use]
+pub const fn blob47_index_from_neighbors(raw_8bit: u8) -> u8 {
+    BLOB47_LUT[raw_8bit as usize]
+}
+
+/// Packs 4 cardinal neighbor booleans `(north, east, south, west)` into a `0..16` Wang edge index.
+#[must_use]
+pub const fn cardinal16_index_from_neighbors(north: bool, east: bool, south: bool, west: bool) -> u8 {
+    (north as u8) | ((east as u8) << 1) | ((south as u8) << 2) | ((west as u8) << 3)
+}
+
+/// Auto-tiling rule resolution mode for [`AutoTileRuleSet2d`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AutoTileMode2d {
+    /// 4-neighbor cardinal bitmask (`16` variants: `N=1, E=2, S=4, W=8`).
+    Cardinal16,
+    /// 8-neighbor corner-aware blob bitmask (`47` canonical variants via [`blob47_index_from_neighbors`]).
+    Blob47,
+}
+
+/// Maps a logical terrain ID (`terrain_id > 0`) to resolved 1-based tileset IDs via 16-edge or
+/// 47-blob auto-tiling rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoTileRuleSet2d {
+    /// Logical terrain ID in the authored terrain grid (`1..`).
+    pub terrain_id: u16,
+    /// Resolution mode (`Cardinal16` or `Blob47`).
+    pub mode: AutoTileMode2d,
+    /// Base 1-based tileset ID added to the canonical variant index (`0..16` or `0..47`) when
+    /// `variant_tiles` is empty or shorter than the variant index.
+    pub base_tile_id: u16,
+    /// Optional explicit lookup table mapping canonical variant index -> 1-based packed tile ID
+    /// (may include `TILE_FLIP_X` / `TILE_FLIP_Y`).
+    pub variant_tiles: Vec<u16>,
+    /// Whether cells outside chunk boundaries are treated as matching neighbors (seamless chunk borders).
+    pub out_of_bounds_connects: bool,
+}
+
+impl AutoTileRuleSet2d {
+    /// Creates a sequential 16-tile cardinal rule set starting at 1-based `base_tile_id`.
+    #[must_use]
+    pub fn cardinal16_sequential(terrain_id: u16, base_tile_id: u16) -> Self {
+        Self {
+            terrain_id,
+            mode: AutoTileMode2d::Cardinal16,
+            base_tile_id: base_tile_id.max(1),
+            variant_tiles: Vec::new(),
+            out_of_bounds_connects: false,
+        }
+    }
+
+    /// Creates a sequential 47-tile blob rule set starting at 1-based `base_tile_id`.
+    #[must_use]
+    pub fn blob47_sequential(terrain_id: u16, base_tile_id: u16) -> Self {
+        Self {
+            terrain_id,
+            mode: AutoTileMode2d::Blob47,
+            base_tile_id: base_tile_id.max(1),
+            variant_tiles: Vec::new(),
+            out_of_bounds_connects: false,
+        }
+    }
+
+    /// Resolves the packed tile ID for an 8-bit neighbor bitmask.
+    #[must_use]
+    pub fn resolve_mask(&self, raw_8bit: u8) -> u16 {
+        let variant = match self.mode {
+            AutoTileMode2d::Cardinal16 => cardinal16_index_from_neighbors(
+                (raw_8bit & BIT_N) != 0,
+                (raw_8bit & BIT_E) != 0,
+                (raw_8bit & BIT_S) != 0,
+                (raw_8bit & BIT_W) != 0,
+            ),
+            AutoTileMode2d::Blob47 => blob47_index_from_neighbors(raw_8bit),
+        };
+        let idx = usize::from(variant);
+        if let Some(&mapped) = self.variant_tiles.get(idx) {
+            mapped
+        } else {
+            self.base_tile_id.saturating_add(u16::from(variant)) & TILE_ID_MASK
+        }
+    }
+}
+
+/// Deterministic `u64` fixed-tick tile animation rule mapping a base 1-based tile ID to cycling frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnimatedTileRule2d {
+    /// Base 1-based tile ID stored in [`TilemapChunk2d::tiles`] that triggers this animation.
+    pub base_tile_id: u16,
+    /// Ordered sequence of `(tile_id, duration_ticks)` frames (`duration_ticks` clamped `>= 1`).
+    pub frames: Vec<(u16, u64)>,
+}
+
+impl AnimatedTileRule2d {
+    /// Creates a uniform-duration animated tile rule cycling `frame_tile_ids` every `ticks_per_frame`.
+    #[must_use]
+    pub fn uniform(base_tile_id: u16, frame_tile_ids: &[u16], ticks_per_frame: u64) -> Self {
+        let dur = ticks_per_frame.max(1);
+        Self {
+            base_tile_id: base_tile_id & TILE_ID_MASK,
+            frames: frame_tile_ids
+                .iter()
+                .map(|&id| (id & TILE_ID_MASK, dur))
+                .collect(),
+        }
+    }
+
+    /// Resolves the active 1-based tile ID at deterministic simulation tick `tick` (pointer-width clean).
+    #[must_use]
+    pub fn resolve_tile_id(&self, tick: u64) -> u16 {
+        if self.frames.is_empty() {
+            return self.base_tile_id;
+        }
+        let mut total = 0u64;
+        for &(_, dur) in &self.frames {
+            total = total.saturating_add(dur.max(1));
+        }
+        if total == 0 {
+            return self.base_tile_id;
+        }
+        let mut phase = tick % total;
+        for &(tile_id, dur) in &self.frames {
+            let d = dur.max(1);
+            if phase < d {
+                return tile_id;
+            }
+            phase -= d;
+        }
+        self.frames[0].0
+    }
+}
+
+/// Grid coordinate projection supported by [`TilemapChunk2d`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TileProjection2d {
+    /// Standard top-down / side-scrolling rectangular tile grid.
+    #[default]
+    Orthogonal,
+    /// Classic 2:1 isometric diamond projection (`x = (col - row) * w/2`, `y = (col + row) * h/2`).
+    IsometricDiamond,
+    /// Pointy-top odd-row offset hexagonal grid (`row_step = 0.75 * h`, odd rows shifted `+0.5 * w`).
+    HexPointyTop,
+    /// Flat-top odd-column offset hexagonal grid (`col_step = 0.75 * w`, odd cols shifted `+0.5 * h`).
+    HexFlatTop,
+}
+
+/// Generates an `8×6` (48-slot) procedural RGBA8 tileset atlas visualizing all 47 canonical
+/// [`AutoTileMode2d::Blob47`] masks (slots `0..47`) with crisp exterior borders, inner corner
+/// notches, and interior fill for instant prototyping and live GPU verification.
+#[must_use]
+pub fn generate_blob47_tileset_rgba8(
+    tile_px: u32,
+    fill_rgba: [u8; 4],
+    border_rgba: [u8; 4],
+) -> (u32, u32, Vec<u8>) {
+    let tp = tile_px.clamp(8, 64);
+    let cols = 8u32;
+    let rows = 6u32;
+    let w = cols * tp;
+    let h = rows * tp;
+    let mut buf = vec![0u8; usize::try_from(u64::from(w) * u64::from(h) * 4).unwrap_or(0)];
+    let bw = (tp / 5).max(2);
+
+    for (variant, &mask) in BLOB47_CANONICAL_MASKS.iter().enumerate() {
+        let v_u32 = u32::try_from(variant).unwrap_or(0);
+        let ac = v_u32 % cols;
+        let ar = v_u32 / cols;
+        let has_n = (mask & BIT_N) != 0;
+        let has_e = (mask & BIT_E) != 0;
+        let has_s = (mask & BIT_S) != 0;
+        let has_w = (mask & BIT_W) != 0;
+        let has_ne = (mask & BIT_NE) != 0;
+        let has_se = (mask & BIT_SE) != 0;
+        let has_sw = (mask & BIT_SW) != 0;
+        let has_nw = (mask & BIT_NW) != 0;
+
+        for ly in 0..tp {
+            for lx in 0..tp {
+                let near_n = ly < bw;
+                let near_s = ly >= tp - bw;
+                let near_w = lx < bw;
+                let near_e = lx >= tp - bw;
+                let is_outer_edge = (!has_n && near_n)
+                    || (!has_s && near_s)
+                    || (!has_w && near_w)
+                    || (!has_e && near_e);
+                let is_inner_corner = (has_n && has_e && !has_ne && near_n && near_e)
+                    || (has_s && has_e && !has_se && near_s && near_e)
+                    || (has_s && has_w && !has_sw && near_s && near_w)
+                    || (has_n && has_w && !has_nw && near_n && near_w);
+                let px = if is_outer_edge || is_inner_corner {
+                    border_rgba
+                } else {
+                    fill_rgba
+                };
+                let gx = ac * tp + lx;
+                let gy = ar * tp + ly;
+                if let Ok(off) = usize::try_from((u64::from(gy) * u64::from(w) + u64::from(gx)) * 4)
+                    && off + 4 <= buf.len()
+                {
+                    buf[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+    }
+    (w, h, buf)
+}
+
 /// A rectangular 2D tilemap chunk referencing a uniform grid tileset texture atlas.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TilemapChunk2d {
-    /// World-space top-left origin `(x, y)` in pixels.
+    /// World-space top-left origin `(x, y)` in pixels (anchor of cell `(0, 0)`).
     pub origin_px: [f32; 2],
     /// Rendered tile width and height in world pixels.
     pub tile_size_px: [f32; 2],
@@ -31,6 +319,8 @@ pub struct TilemapChunk2d {
     pub tileset_rows: u32,
     /// Logical texture slot for the tileset atlas.
     pub texture: TextureSlotHandle,
+    /// Optional tangent-space normal map atlas matching `texture` for 2D bumped dynamic lighting.
+    pub normal_texture: Option<TextureSlotHandle>,
     /// Render layer (default [`Layer2d::GROUND`]).
     pub layer: Layer2d,
     /// Blend pipeline (default [`BlendMode::Opaque`]).
@@ -60,6 +350,7 @@ impl TilemapChunk2d {
             tileset_cols: tileset_cols.max(1),
             tileset_rows: tileset_rows.max(1),
             texture,
+            normal_texture: None,
             layer: Layer2d::GROUND,
             blend: BlendMode::Opaque,
             tiles: vec![0; total],
@@ -87,6 +378,225 @@ impl TilemapChunk2d {
             .ok()
             .and_then(|idx| self.tiles.get(idx).copied())
             .unwrap_or(0)
+    }
+
+    /// Resolves a logical row-major `terrain_grid` (`cols * rows`, `0` = empty) into auto-tiled
+    /// atlas indices using `rules` ([`AutoTileMode2d::Cardinal16`] and/or [`AutoTileMode2d::Blob47`]).
+    ///
+    /// Returns the number of non-empty tiles written.
+    pub fn apply_auto_tile_rules(
+        &mut self,
+        terrain_grid: &[u16],
+        rules: &[AutoTileRuleSet2d],
+    ) -> u32 {
+        let cols_u64 = u64::from(self.cols);
+        let rows_u64 = u64::from(self.rows);
+        let read_terrain = |c: i64, r: i64, default_oob: bool, target: u16| -> bool {
+            if c < 0 || r < 0 {
+                return default_oob;
+            }
+            let (Ok(cu), Ok(ru)) = (u64::try_from(c), u64::try_from(r)) else {
+                return default_oob;
+            };
+            if cu >= cols_u64 || ru >= rows_u64 {
+                return default_oob;
+            }
+            usize::try_from(ru * cols_u64 + cu)
+                .ok()
+                .and_then(|i| terrain_grid.get(i).copied())
+                == Some(target)
+        };
+
+        let mut written = 0u32;
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let idx = usize::try_from(u64::from(row) * cols_u64 + u64::from(col)).unwrap_or(0);
+                let tid = terrain_grid.get(idx).copied().unwrap_or(0);
+                if tid == 0 {
+                    self.set_tile(col, row, 0);
+                    continue;
+                }
+                if let Some(rule) = rules.iter().find(|r| r.terrain_id == tid) {
+                    let ci = i64::from(col);
+                    let ri = i64::from(row);
+                    let oob = rule.out_of_bounds_connects;
+                    let mut mask = 0u8;
+                    if read_terrain(ci, ri - 1, oob, tid) {
+                        mask |= BIT_N;
+                    }
+                    if read_terrain(ci + 1, ri - 1, oob, tid) {
+                        mask |= BIT_NE;
+                    }
+                    if read_terrain(ci + 1, ri, oob, tid) {
+                        mask |= BIT_E;
+                    }
+                    if read_terrain(ci + 1, ri + 1, oob, tid) {
+                        mask |= BIT_SE;
+                    }
+                    if read_terrain(ci, ri + 1, oob, tid) {
+                        mask |= BIT_S;
+                    }
+                    if read_terrain(ci - 1, ri + 1, oob, tid) {
+                        mask |= BIT_SW;
+                    }
+                    if read_terrain(ci - 1, ri, oob, tid) {
+                        mask |= BIT_W;
+                    }
+                    if read_terrain(ci - 1, ri - 1, oob, tid) {
+                        mask |= BIT_NW;
+                    }
+                    self.set_tile(col, row, rule.resolve_mask(mask));
+                } else {
+                    self.set_tile(col, row, tid & TILE_ID_MASK);
+                }
+                written = written.saturating_add(1);
+            }
+        }
+        written
+    }
+
+    /// Computes the world-space top-left sprite position `[x, y]` of cell `(col, row)` under `projection`.
+    #[must_use]
+    pub fn cell_to_world_px(
+        &self,
+        col: u32,
+        row: u32,
+        projection: TileProjection2d,
+    ) -> [f32; 2] {
+        let tw = self.tile_size_px[0];
+        let th = self.tile_size_px[1];
+        #[allow(clippy::cast_precision_loss)]
+        let cf = col as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let rf = row as f32;
+        match projection {
+            TileProjection2d::Orthogonal => [self.origin_px[0] + cf * tw, self.origin_px[1] + rf * th],
+            TileProjection2d::IsometricDiamond => [
+                self.origin_px[0] + (cf - rf) * (tw * 0.5),
+                self.origin_px[1] + (cf + rf) * (th * 0.5),
+            ],
+            TileProjection2d::HexPointyTop => {
+                let row_shift = if (row & 1) != 0 { tw * 0.5 } else { 0.0 };
+                [
+                    self.origin_px[0] + cf * tw + row_shift,
+                    self.origin_px[1] + rf * (th * 0.75),
+                ]
+            }
+            TileProjection2d::HexFlatTop => {
+                let col_shift = if (col & 1) != 0 { th * 0.5 } else { 0.0 };
+                [
+                    self.origin_px[0] + cf * (tw * 0.75),
+                    self.origin_px[1] + rf * th + col_shift,
+                ]
+            }
+        }
+    }
+
+    /// Computes the world-space center `[cx, cy]` of cell `(col, row)` under `projection`.
+    #[must_use]
+    pub fn cell_center_world_px(
+        &self,
+        col: u32,
+        row: u32,
+        projection: TileProjection2d,
+    ) -> [f32; 2] {
+        let tl = self.cell_to_world_px(col, row, projection);
+        [tl[0] + self.tile_size_px[0] * 0.5, tl[1] + self.tile_size_px[1] * 0.5]
+    }
+
+    /// Exact inverse pick from world pixel `world_px` to cell `(col, row)` under `projection`
+    /// (`None` if outside chunk bounds).
+    #[must_use]
+    pub fn world_to_cell(
+        &self,
+        world_px: [f32; 2],
+        projection: TileProjection2d,
+    ) -> Option<(u32, u32)> {
+        if self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let tw = f64::from(self.tile_size_px[0].max(1.0));
+        let th = f64::from(self.tile_size_px[1].max(1.0));
+        let dx = f64::from(world_px[0]) - f64::from(self.origin_px[0]);
+        let dy = f64::from(world_px[1]) - f64::from(self.origin_px[1]);
+
+        let (ci, ri): (i64, i64) = match projection {
+            TileProjection2d::Orthogonal => {
+                #[allow(clippy::cast_possible_truncation)]
+                let c = (dx / tw).floor() as i64;
+                #[allow(clippy::cast_possible_truncation)]
+                let r = (dy / th).floor() as i64;
+                (c, r)
+            }
+            TileProjection2d::IsometricDiamond => {
+                // Cell (c, r) center is at ((c - r) * tw/2 + tw/2, (c + r) * th/2 + th/2).
+                let cx = (dx - tw * 0.5) / (tw * 0.5);
+                let cy = (dy - th * 0.5) / (th * 0.5);
+                let cf = 0.5 * (cx + cy);
+                let rf = 0.5 * (cy - cx);
+                #[allow(clippy::cast_possible_truncation)]
+                let c = cf.round() as i64;
+                #[allow(clippy::cast_possible_truncation)]
+                let r = rf.round() as i64;
+                (c, r)
+            }
+            TileProjection2d::HexPointyTop => {
+                // Nearest cell center search around approximate offset row/col (exact Voronoi hex!).
+                #[allow(clippy::cast_possible_truncation)]
+                let approx_r = ((dy - th * 0.5) / (th * 0.75)).round() as i64;
+                let mut best: Option<(i64, i64, f64)> = None;
+                for r in (approx_r - 1)..=(approx_r + 1) {
+                    let shift = if (r & 1) != 0 { tw * 0.5 } else { 0.0 };
+                    #[allow(clippy::cast_possible_truncation)]
+                    let approx_c = ((dx - tw * 0.5 - shift) / tw).round() as i64;
+                    for c in (approx_c - 1)..=(approx_c + 1) {
+                        #[allow(clippy::cast_precision_loss)]
+                        let ccx = (c as f64) * tw + shift + tw * 0.5;
+                        #[allow(clippy::cast_precision_loss)]
+                        let ccy = (r as f64) * (th * 0.75) + th * 0.5;
+                        let ex = (dx - ccx) / tw;
+                        let ey = (dy - ccy) / th;
+                        let d2 = ex * ex + ey * ey;
+                        if best.is_none_or(|(_, _, bd)| d2 < bd) {
+                            best = Some((c, r, d2));
+                        }
+                    }
+                }
+                let (c, r, _) = best?;
+                (c, r)
+            }
+            TileProjection2d::HexFlatTop => {
+                #[allow(clippy::cast_possible_truncation)]
+                let approx_c = ((dx - tw * 0.5) / (tw * 0.75)).round() as i64;
+                let mut best: Option<(i64, i64, f64)> = None;
+                for c in (approx_c - 1)..=(approx_c + 1) {
+                    let shift = if (c & 1) != 0 { th * 0.5 } else { 0.0 };
+                    #[allow(clippy::cast_possible_truncation)]
+                    let approx_r = ((dy - th * 0.5 - shift) / th).round() as i64;
+                    for r in (approx_r - 1)..=(approx_r + 1) {
+                        #[allow(clippy::cast_precision_loss)]
+                        let ccx = (c as f64) * (tw * 0.75) + tw * 0.5;
+                        #[allow(clippy::cast_precision_loss)]
+                        let ccy = (r as f64) * th + shift + th * 0.5;
+                        let ex = (dx - ccx) / tw;
+                        let ey = (dy - ccy) / th;
+                        let d2 = ex * ex + ey * ey;
+                        if best.is_none_or(|(_, _, bd)| d2 < bd) {
+                            best = Some((c, r, d2));
+                        }
+                    }
+                }
+                let (c, r, _) = best?;
+                (c, r)
+            }
+        };
+
+        if ci < 0 || ri < 0 {
+            return None;
+        }
+        let cu = u32::try_from(ci).ok()?;
+        let ru = u32::try_from(ri).ok()?;
+        (cu < self.cols && ru < self.rows).then_some((cu, ru))
     }
 
     fn visible_cell_bounds(&self, camera: &Camera2d) -> Option<(u32, u32, u32, u32)> {
@@ -131,13 +641,62 @@ impl TilemapChunk2d {
         Some((c0, c1, r0, r1))
     }
 
-    /// Emits frustum-culled [`Sprite2d`] instances for every non-empty tile intersecting `camera`.
+    /// Emits frustum-culled [`Sprite2d`] instances for every non-empty orthogonal tile intersecting `camera`.
     ///
     /// Returns the number of sprites appended to `out`.
     pub fn emit_visible_sprites(&self, camera: &Camera2d, out: &mut Vec<Sprite2d>) -> u32 {
-        let Some((c0, c1, r0, r1)) = self.visible_cell_bounds(camera) else {
+        self.emit_visible_sprites_projected(TileProjection2d::Orthogonal, camera, &[], 0, out)
+    }
+
+    /// Emits frustum-culled orthogonal [`Sprite2d`] instances with deterministic `u64` fixed-tick
+    /// tile animations (`anim_rules`, evaluated at `tick`).
+    pub fn emit_visible_sprites_animated(
+        &self,
+        camera: &Camera2d,
+        anim_rules: &[AnimatedTileRule2d],
+        tick: u64,
+        out: &mut Vec<Sprite2d>,
+    ) -> u32 {
+        self.emit_visible_sprites_projected(
+            TileProjection2d::Orthogonal,
+            camera,
+            anim_rules,
+            tick,
+            out,
+        )
+    }
+
+    /// Emits frustum-culled [`Sprite2d`] instances under `projection` (`Orthogonal`,
+    /// `IsometricDiamond`, `HexPointyTop`, or `HexFlatTop`) with optional deterministic `u64`
+    /// animated tiles (`anim_rules` evaluated at `tick`).
+    pub fn emit_visible_sprites_projected(
+        &self,
+        projection: TileProjection2d,
+        camera: &Camera2d,
+        anim_rules: &[AnimatedTileRule2d],
+        tick: u64,
+        out: &mut Vec<Sprite2d>,
+    ) -> u32 {
+        if self.cols == 0 || self.rows == 0 {
             return 0;
+        }
+        let resolved = camera.resolve();
+        let view_min_x = resolved.origin[0];
+        let view_min_y = resolved.origin[1];
+        #[allow(clippy::cast_precision_loss)]
+        let view_max_x = view_min_x + (camera.viewport_px[0].max(1) as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let view_max_y = view_min_y + (camera.viewport_px[1].max(1) as f32);
+
+        let (c0, c1, r0, r1) = if matches!(projection, TileProjection2d::Orthogonal) {
+            let Some(bounds) = self.visible_cell_bounds(camera) else {
+                return 0;
+            };
+            bounds
+        } else {
+            (0, self.cols, 0, self.rows)
         };
+
         let tw = self.tile_size_px[0];
         let th = self.tile_size_px[1];
         #[allow(clippy::cast_precision_loss)]
@@ -147,15 +706,28 @@ impl TilemapChunk2d {
         let mut emitted = 0u32;
 
         for row in r0..r1 {
-            #[allow(clippy::cast_precision_loss)]
-            let py = self.origin_px[1] + (row as f32) * th;
             for col in c0..c1 {
                 let raw = self.get_tile(col, row);
-                let id = raw & TILE_ID_MASK;
-                if id == 0 {
+                let base_id = raw & TILE_ID_MASK;
+                if base_id == 0 {
                     continue;
                 }
-                let zero_idx = u32::from(id - 1);
+                let [px, py] = self.cell_to_world_px(col, row, projection);
+                if px + tw <= view_min_x
+                    || px >= view_max_x
+                    || py + th <= view_min_y
+                    || py >= view_max_y
+                {
+                    continue;
+                }
+                let resolved_id = anim_rules
+                    .iter()
+                    .find(|r| r.base_tile_id == base_id)
+                    .map_or(base_id, |r| r.resolve_tile_id(tick));
+                if resolved_id == 0 {
+                    continue;
+                }
+                let zero_idx = u32::from(resolved_id - 1);
                 let atlas_col = zero_idx % self.tileset_cols;
                 let atlas_row = (zero_idx / self.tileset_cols) % self.tileset_rows;
                 #[allow(clippy::cast_precision_loss)]
@@ -165,12 +737,11 @@ impl TilemapChunk2d {
                 let u1 = u0 + inv_atlas_w;
                 let v1 = v0 + inv_atlas_h;
 
-                #[allow(clippy::cast_precision_loss)]
-                let px = self.origin_px[0] + (col as f32) * tw;
                 let mut sp = Sprite2d::new(self.texture, [px, py], [tw, th]);
                 sp.uv_rect = [u0, v0, u1, v1];
                 sp.flip_x = (raw & TILE_FLIP_X) != 0;
                 sp.flip_y = (raw & TILE_FLIP_Y) != 0;
+                sp.normal_texture = self.normal_texture;
                 sp.layer = self.layer;
                 sp.blend = self.blend;
                 sp.sort_y = py + th;
@@ -256,12 +827,9 @@ mod tests {
             2,
             TextureSlotHandle::invalid(),
         );
-        // Visible floor tile at (1, 1) -> tile ID 2 (top-right atlas cell, flipped X)
         chunk.set_tile(1, 1, 2 | TILE_FLIP_X);
-        // Two adjacent solid wall tiles at (3, 2) and (4, 2) -> 6 exposed perimeter edges (not 8!)
         chunk.set_tile(3, 2, 4);
         chunk.set_tile(4, 2, 4);
-        // Offscreen tile at (18, 8) -> x=288..304 (outside 160x90 camera)
         chunk.set_tile(18, 8, 1);
 
         let cam = Camera2d {
@@ -283,5 +851,96 @@ mod tests {
             6,
             "two adjacent solid wall tiles share 1 internal edge -> exactly 6 exposed shadow segments"
         );
+    }
+
+    #[test]
+    fn blob47_cardinal16_animated_tiles_and_isometric_hex_roundtrip_picking() {
+        // 1. All 47 canonical blob indices are distinct and roundtrip bijectively.
+        let mut seen = [false; 47];
+        for (i, &m) in BLOB47_CANONICAL_MASKS.iter().enumerate() {
+            assert_eq!(canonicalize_blob47_mask(m), m);
+            let idx = usize::from(blob47_index_from_neighbors(m));
+            assert_eq!(idx, i);
+            seen[idx] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+        // Diagonal bit without both adjacent cardinals collapses to cardinal-only mask!
+        assert_eq!(
+            blob47_index_from_neighbors(BIT_N | BIT_NE),
+            blob47_index_from_neighbors(BIT_N)
+        );
+        assert_ne!(
+            blob47_index_from_neighbors(BIT_N | BIT_E | BIT_NE),
+            blob47_index_from_neighbors(BIT_N | BIT_E)
+        );
+        // Full 8-neighbor interior is index 46 (mask 255); isolated island is index 0 (mask 0).
+        assert_eq!(blob47_index_from_neighbors(0), 0);
+        assert_eq!(blob47_index_from_neighbors(255), 46);
+
+        // 2. Apply Blob47 auto-tiling onto a 3x3 L-shape with an inner corner notch!
+        let mut chunk = TilemapChunk2d::new(
+            [0.0, 0.0],
+            [16.0, 16.0],
+            3,
+            3,
+            8,
+            6,
+            TextureSlotHandle::invalid(),
+        );
+        #[rustfmt::skip]
+        let terrain = [
+            1, 1, 1,
+            1, 1, 0,
+            1, 1, 1,
+        ];
+        let rule = AutoTileRuleSet2d::blob47_sequential(1, 1);
+        assert_eq!(chunk.apply_auto_tile_rules(&terrain, &[rule]), 8);
+        // Center (1,1) has N, S, W, NW, SW (no E) -> distinct from full interior!
+        assert_ne!(chunk.get_tile(1, 1), 47);
+        // (1,0) has E, S, W, SW (no SE because (2,1)==0!) -> inner notch distinct from full SE!
+        assert_eq!(
+            chunk.get_tile(1, 0),
+            u16::from(blob47_index_from_neighbors(BIT_E | BIT_S | BIT_W | BIT_SW)) + 1
+        );
+
+        // 3. Fixed-tick animated tiles cycle deterministically with u64 ticks.
+        let anim = AnimatedTileRule2d {
+            base_tile_id: 10,
+            frames: vec![(10, 4), (11, 6), (12, 2)],
+        };
+        assert_eq!(anim.resolve_tile_id(0), 10);
+        assert_eq!(anim.resolve_tile_id(3), 10);
+        assert_eq!(anim.resolve_tile_id(4), 11);
+        assert_eq!(anim.resolve_tile_id(9), 11);
+        assert_eq!(anim.resolve_tile_id(10), 12);
+        assert_eq!(anim.resolve_tile_id(12), 10);
+
+        // 4. Exact inverse world_to_cell roundtrips across Orthogonal, IsometricDiamond, HexPointyTop & HexFlatTop!
+        let proj_chunk = TilemapChunk2d::new(
+            [64.0, 16.0],
+            [24.0, 12.0],
+            6,
+            6,
+            4,
+            4,
+            TextureSlotHandle::invalid(),
+        );
+        for proj in [
+            TileProjection2d::Orthogonal,
+            TileProjection2d::IsometricDiamond,
+            TileProjection2d::HexPointyTop,
+            TileProjection2d::HexFlatTop,
+        ] {
+            for r in 0..6u32 {
+                for c in 0..6u32 {
+                    let center = proj_chunk.cell_center_world_px(c, r, proj);
+                    assert_eq!(
+                        proj_chunk.world_to_cell(center, proj),
+                        Some((c, r)),
+                        "failed exact center roundtrip for {proj:?} at ({c}, {r})"
+                    );
+                }
+            }
+        }
     }
 }

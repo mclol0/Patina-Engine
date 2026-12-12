@@ -4640,3 +4640,247 @@ fn live_2d_visibility_polygon_fog_of_war_iris_wipe_resize_and_recovery() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_autotile_blob47_animated_tiles_isometric_hex_and_picking() {
+    use engine_gpu_2d::{
+        AnimatedTileRule2d, AutoTileRuleSet2d, TileProjection2d, TilemapChunk2d,
+        generate_blob47_tileset_rgba8,
+    };
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [14, 18, 30, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * W + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // --- 1. Live 47-Blob Auto-Tiling with exterior edges, seamless interior, and inner corner notch! ---
+    let fill_col = [42, 168, 86, 255];
+    let border_col = [240, 210, 62, 255];
+    let (aw, ah, atlas_rgba) = generate_blob47_tileset_rgba8(16, fill_col, border_col);
+    let blob_tex = renderer
+        .register_rgba8_texture(&mut gpu, "blob47_atlas", aw, ah, &atlas_rgba)
+        .unwrap();
+
+    let mut chunk = TilemapChunk2d::new([16.0, 12.0], [16.0, 16.0], 5, 4, 8, 6, blob_tex);
+    #[rustfmt::skip]
+    let terrain = [
+        1, 1, 1, 1, 1,
+        1, 1, 1, 0, 0,
+        1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1,
+    ];
+    let rule = AutoTileRuleSet2d::blob47_sequential(1, 1);
+    assert_eq!(chunk.apply_auto_tile_rules(&terrain, &[rule]), 18);
+
+    let mut sprites = Vec::new();
+    let emitted = chunk.emit_visible_sprites(&cam, &mut sprites);
+    assert_eq!(emitted, 18);
+    let (tex_blob, stats_blob) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    assert_eq!(stats_blob.sprite_draw_calls, 1, "entire blob47 tilemap batches in 1 draw call");
+    let rgba_blob = gpu.readback_rgba8(tex_blob).unwrap();
+
+    // Top outer edge of cell (1, 0) at (32+8, 12+1) -> gold border!
+    assert_eq!(px(&rgba_blob, 40, 13), border_col, "top outer edge must show gold border");
+    // Shared seam between interior cells (1, 2) and (2, 2) at (48, 52) -> seamless emerald fill!
+    assert_eq!(px(&rgba_blob, 48, 52), fill_col, "shared interior seam must have zero border");
+    // Inner concave corner notch on cell (2, 2) NE corner (connecting N=(2,1) and E=(3,2), missing NE=(3,1))!
+    // Cell (2, 2) spans x=[48..64), y=[44..60); NE inner notch is at (62, 45)!
+    assert_eq!(
+        px(&rgba_blob, 62, 45),
+        border_col,
+        "inner concave corner notch of 47-blob tile (2,2) must render gold"
+    );
+    // Empty hole at (3, 1) center (72, 36) -> dark clear background!
+    assert_eq!(px(&rgba_blob, 72, 36), [14, 18, 30, 255]);
+
+    // --- 2. Fixed-Tick u64 Animated Tiles (4-color cycling atlas) ---
+    let palette4: [[u8; 4]; 4] = [
+        [40, 210, 240, 255],  // frame 0: cyan
+        [245, 200, 45, 255],  // frame 1: gold
+        [232, 58, 72, 255],   // frame 2: crimson
+        [168, 80, 235, 255],  // frame 3: violet
+    ];
+    let mut anim_atlas = vec![0u8; 64 * 16 * 4];
+    for (slot, &col) in palette4.iter().enumerate() {
+        for y in 0..16usize {
+            for x in 0..16usize {
+                let off = (y * 64 + slot * 16 + x) * 4;
+                anim_atlas[off..off + 4].copy_from_slice(&col);
+            }
+        }
+    }
+    let anim_tex = renderer
+        .register_rgba8_texture(&mut gpu, "anim_tiles_4", 64, 16, &anim_atlas)
+        .unwrap();
+    let mut anim_chunk = TilemapChunk2d::new([20.0, 20.0], [16.0, 16.0], 2, 2, 4, 1, anim_tex);
+    anim_chunk.set_tile(0, 0, 1);
+    anim_chunk.set_tile(1, 0, 1);
+    let anim_rule = [AnimatedTileRule2d::uniform(1, &[1, 2, 3, 4], 5)];
+
+    for (tick, expected) in [
+        (0u64, palette4[0]),
+        (5, palette4[1]),
+        (10, palette4[2]),
+        (15, palette4[3]),
+        (20, palette4[0]),
+    ] {
+        let mut s = Vec::new();
+        anim_chunk.emit_visible_sprites_animated(&cam, &anim_rule, tick, &mut s);
+        let (t, _) = renderer.render(&mut gpu, &cam, &s, None).unwrap();
+        let rb = gpu.readback_rgba8(t).unwrap();
+        assert_eq!(
+            px(&rb, 28, 28),
+            expected,
+            "animated tile at tick={tick} must match exact frame color"
+        );
+    }
+
+    // --- 3. Isometric Diamond (2:1) & Pointy-Top Hexagonal Live Projection + Exact Picking ---
+    // Authentic isometric & hex tilesets mask transparent corners around each diamond/hexagon.
+    let mut diamond_atlas = vec![0u8; 96 * 12 * 4];
+    for (slot, &col) in palette4.iter().enumerate() {
+        for y in 0..12u16 {
+            for x in 0..24u16 {
+                let u = (f32::from(x) + 0.5) / 24.0 - 0.5;
+                let v = (f32::from(y) + 0.5) / 12.0 - 0.5;
+                if u.abs() + v.abs() <= 0.48 {
+                    let off = (usize::from(y) * 96 + slot * 24 + usize::from(x)) * 4;
+                    diamond_atlas[off..off + 4].copy_from_slice(&col);
+                }
+            }
+        }
+    }
+    let diamond_tex = renderer
+        .register_rgba8_texture(&mut gpu, "iso_diamond_4", 96, 12, &diamond_atlas)
+        .unwrap();
+    let mut iso_chunk = TilemapChunk2d::new([68.0, 14.0], [24.0, 12.0], 3, 3, 4, 1, diamond_tex);
+    iso_chunk.blend = engine_gpu::BlendMode::AlphaBlend;
+    for r in 0..3u32 {
+        for c in 0..3u32 {
+            let tid = u16::try_from(((r * 3 + c) % 4) + 1).unwrap();
+            iso_chunk.set_tile(c, r, tid);
+        }
+    }
+    let mut iso_sprites = Vec::new();
+    let iso_emitted = iso_chunk.emit_visible_sprites_projected(
+        TileProjection2d::IsometricDiamond,
+        &cam,
+        &[],
+        0,
+        &mut iso_sprites,
+    );
+    assert_eq!(iso_emitted, 9);
+    let (tex_iso, _) = renderer.render(&mut gpu, &cam, &iso_sprites, None).unwrap();
+    let rgba_iso = gpu.readback_rgba8(tex_iso).unwrap();
+    for r in 0..3u32 {
+        for c in 0..3u32 {
+            let center = iso_chunk.cell_center_world_px(c, r, TileProjection2d::IsometricDiamond);
+            assert_eq!(
+                iso_chunk.world_to_cell(center, TileProjection2d::IsometricDiamond),
+                Some((c, r))
+            );
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let sx = center[0].round() as u32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let sy = center[1].round() as u32;
+            let expected = palette4[usize::try_from((r * 3 + c) % 4).unwrap()];
+            assert_eq!(
+                px(&rgba_iso, sx, sy),
+                expected,
+                "isometric cell ({c},{r}) rendered center ({sx},{sy}) must match tile color"
+            );
+        }
+    }
+
+    let mut hex_atlas = vec![0u8; 80 * 20 * 4];
+    for (slot, &col) in palette4.iter().enumerate() {
+        for y in 0..20u16 {
+            for x in 0..20u16 {
+                let dx = ((f32::from(x) + 0.5) / 20.0 - 0.5).abs();
+                let dy = ((f32::from(y) + 0.5) / 20.0 - 0.5).abs();
+                if dx <= 0.48 && (dx * 0.5 + dy) <= 0.48 {
+                    let off = (usize::from(y) * 80 + slot * 20 + usize::from(x)) * 4;
+                    hex_atlas[off..off + 4].copy_from_slice(&col);
+                }
+            }
+        }
+    }
+    let hex_tex = renderer
+        .register_rgba8_texture(&mut gpu, "hex_pointy_4", 80, 20, &hex_atlas)
+        .unwrap();
+    let mut hex_chunk = TilemapChunk2d::new([26.0, 12.0], [20.0, 20.0], 3, 3, 4, 1, hex_tex);
+    hex_chunk.blend = engine_gpu::BlendMode::AlphaBlend;
+    for r in 0..3u32 {
+        for c in 0..3u32 {
+            let tid = u16::try_from(((r * 3 + c) % 4) + 1).unwrap();
+            hex_chunk.set_tile(c, r, tid);
+        }
+    }
+    let mut hex_sprites = Vec::new();
+    let hex_emitted = hex_chunk.emit_visible_sprites_projected(
+        TileProjection2d::HexPointyTop,
+        &cam,
+        &[],
+        0,
+        &mut hex_sprites,
+    );
+    assert_eq!(hex_emitted, 9);
+    let (tex_hex, _) = renderer.render(&mut gpu, &cam, &hex_sprites, None).unwrap();
+    let rgba_hex = gpu.readback_rgba8(tex_hex).unwrap();
+    for r in 0..3u32 {
+        for c in 0..3u32 {
+            let center = hex_chunk.cell_center_world_px(c, r, TileProjection2d::HexPointyTop);
+            assert_eq!(
+                hex_chunk.world_to_cell(center, TileProjection2d::HexPointyTop),
+                Some((c, r))
+            );
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let sx = center[0].round() as u32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let sy = center[1].round() as u32;
+            let expected = palette4[usize::try_from((r * 3 + c) % 4).unwrap()];
+            assert_eq!(
+                px(&rgba_hex, sx, sy),
+                expected,
+                "hex cell ({c},{r}) rendered center ({sx},{sy}) must match tile color"
+            );
+        }
+    }
+
+    eprintln!(
+        "[gpu_2d_proof] autotile_blob47_anim_iso_hex_ok: backend={:?} blob_tiles=18 blob_draws={} anim_ticks=5 iso_tiles={iso_emitted} hex_tiles={hex_emitted}",
+        gpu.capabilities().backend,
+        stats_blob.sprite_draw_calls,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
