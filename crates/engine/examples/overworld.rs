@@ -532,13 +532,13 @@ struct UseCameraRig(bool);
 
 /// `--camera-rig` on the command line or `OVERWORLD_CAMERA_RIG` = `1`/`true` (native only).
 fn camera_rig_requested() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         std::env::args().skip(1).any(|a| a == "--camera-rig")
             || std::env::var("OVERWORLD_CAMERA_RIG")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     {
         false
     }
@@ -763,7 +763,7 @@ fn follow_camera(world: &mut World, res: &mut Resources) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn parse_capture_path() -> Option<String> {
     let mut capture = std::env::var("OVERWORLD_CAPTURE")
         .ok()
@@ -779,7 +779,7 @@ fn parse_capture_path() -> Option<String> {
     capture
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn bmp(size: UVec2, rgba: &[u8]) -> Vec<u8> {
     let row = (size.x * 3).div_ceil(4) * 4;
     let data = row * size.y;
@@ -806,7 +806,7 @@ fn bmp(size: UVec2, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn capture_system(
     path: String,
     at_frame: u64,
@@ -860,7 +860,7 @@ fn capture_system(
 }
 
 fn main() {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let capture_path = parse_capture_path();
 
     let mut app = App::new(AppConfig {
@@ -920,7 +920,7 @@ fn main() {
         }
     });
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     if let Some(path) = capture_path {
         app.add_render_system(capture_system(path, 30));
     }

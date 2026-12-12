@@ -261,9 +261,9 @@ fn main() {
         },
         ..Default::default()
     });
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let root = std::env::var("PATINA_ASEPRITE_ROOT").unwrap_or_else(|_| "testdata/aseprite".into());
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let root = "assets".to_owned();
     app.add_plugin(PlatformPlugin {
         window: WindowConfig {

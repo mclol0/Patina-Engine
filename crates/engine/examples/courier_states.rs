@@ -176,7 +176,7 @@ fn main() {
         },
         ..Default::default()
     });
-    let base = if cfg!(target_arch = "wasm32") {
+    let base = if cfg!(target_family = "wasm") {
         "assets"
     } else {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/animator")

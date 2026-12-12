@@ -81,7 +81,7 @@ pub use engine_debug as debug;
 
 #[cfg(feature = "dynamic-physics")]
 pub use engine_physics_rapier2d as dynamics;
-#[cfg(all(feature = "steam", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "steam", not(target_family = "wasm")))]
 pub use engine_steam as steam;
 
 /// Commonly used types re-exported for ergonomic app setup.

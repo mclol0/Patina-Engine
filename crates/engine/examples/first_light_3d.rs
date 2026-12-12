@@ -982,7 +982,7 @@ where
     hour
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(target_family = "wasm", test))]
 fn parse_query_smoke_clock_hour(url: &str) -> Option<f32> {
     let no_frag = url.split('#').next().unwrap_or(url);
     let (_, query) = no_frag.split_once('?')?;
@@ -993,7 +993,7 @@ fn parse_query_smoke_clock_hour(url: &str) -> Option<f32> {
     resolve_smoke_clock_from_raw_values(None, vals)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 mod wasm_doc_url {
     use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -1013,13 +1013,13 @@ mod wasm_doc_url {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn parse_smoke_clock_hour() -> Option<f32> {
     let url = wasm_doc_url::current_url()?;
     parse_query_smoke_clock_hour(&url)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn parse_smoke_clock_hour() -> Option<f32> {
     let env_raw = std::env::var("FIRST_LIGHT_3D_SMOKE_CLOCK").ok();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -1041,7 +1041,7 @@ fn parse_smoke_clock_hour() -> Option<f32> {
     resolve_smoke_clock_from_raw_values(env_raw.as_deref(), cli_vals)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn parse_capture_path() -> Option<String> {
     let mut capture = std::env::var("FIRST_LIGHT_3D_CAPTURE")
         .ok()
@@ -1120,7 +1120,7 @@ fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn capture_system(
     path: String,
     at_frame: u64,
@@ -1174,7 +1174,7 @@ fn capture_system(
 }
 
 fn main() {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let capture_path = parse_capture_path();
 
     let mut app = App::new(AppConfig {
@@ -1302,7 +1302,7 @@ fn main() {
         }
     });
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     if let Some(path) = capture_path {
         app.add_render_system(capture_system(path, 8));
     }

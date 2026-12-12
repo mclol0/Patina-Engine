@@ -956,7 +956,7 @@ fn handle_event(event: &UiEvent, demo: &mut Demo, tree: &mut UiTree, audio: &mut
 
 /// Native-only: renders frame `at_frame` into an offscreen texture, saves it as a BMP and
 /// exits (for screenshots and CI artefacts).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn capture_system(
     path: String,
     at_frame: u64,
@@ -1011,7 +1011,7 @@ fn capture_system(
 }
 
 /// A 24-bit bottom-up BMP.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn bmp(size: UVec2, rgba: &[u8]) -> Vec<u8> {
     let row = (size.x * 3).div_ceil(4) * 4;
     let data = row * size.y;
@@ -1038,7 +1038,7 @@ fn bmp(size: UVec2, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn parse_example_flags() -> (bool, Option<String>) {
     let mut muted = ["KEEPKIN_MUTE", "PATINA_MUTE"]
         .iter()
@@ -1065,9 +1065,9 @@ fn parse_example_flags() -> (bool, Option<String>) {
 }
 
 pub fn main() {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let (muted, capture_path) = parse_example_flags();
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let muted = false;
 
     let mut app = App::new(AppConfig {
@@ -1126,7 +1126,7 @@ pub fn main() {
         }
     });
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     if let Some(path) = capture_path {
         app.add_render_system(capture_system(path, 90));
     }

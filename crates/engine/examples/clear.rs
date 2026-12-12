@@ -154,7 +154,7 @@ fn spawn_wgpu_init(
     slot: SharedInitSlot,
 ) {
     let fut = async move {
-        let backends = if cfg!(target_arch = "wasm32") {
+        let backends = if cfg!(target_family = "wasm") {
             wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
         } else {
             wgpu::Backends::PRIMARY
@@ -178,7 +178,7 @@ fn spawn_wgpu_init(
             .await
             .expect("No suitable WebGPU / WebGL2 / native GPU adapter found");
 
-        let required_limits = if cfg!(target_arch = "wasm32") {
+        let required_limits = if cfg!(target_family = "wasm") {
             wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
         } else {
             wgpu::Limits::default()
@@ -236,10 +236,10 @@ fn spawn_wgpu_init(
         });
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pollster::block_on(fut);
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     wasm_bindgen_futures::spawn_local(fut);
 }
 

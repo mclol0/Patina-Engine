@@ -1,4 +1,4 @@
-#![cfg(all(feature = "scene", feature = "tilemap", not(target_arch = "wasm32")))]
+#![cfg(all(feature = "scene", feature = "tilemap", not(target_family = "wasm")))]
 
 use engine::{
     assets::{AssetManifest, AssetPlugin, AssetServer},
