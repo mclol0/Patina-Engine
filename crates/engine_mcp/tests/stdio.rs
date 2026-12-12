@@ -383,6 +383,8 @@ mod validate;
 #[path = "cases/file_ops.rs"]
 mod file_ops;
 
+#[path = "cases/file_caps.rs"]
+mod file_caps;
 #[path = "cases/material_files.rs"]
 mod material_files;
 #[path = "cases/material_invalid.rs"]

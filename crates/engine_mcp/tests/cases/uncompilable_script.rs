@@ -43,6 +43,10 @@ fn as_json(p: &ValidationProblem) -> Value {
     if let Some(kind) = p.asset_kind {
         out["asset_kind"] = json!(kind);
     }
+    if let Some(size) = &p.size {
+        // Decimal strings, as revisions are: a u64 can exceed a JSON reader's exact integers.
+        out["size"] = json!({"bytes": size.bytes.to_string(), "cap": size.cap.to_string()});
+    }
     if let Some(material) = &p.material {
         out["material"] = json!(material);
     }
