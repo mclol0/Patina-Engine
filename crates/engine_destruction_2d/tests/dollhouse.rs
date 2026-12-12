@@ -200,15 +200,43 @@ fn the_dollhouse_stands_until_a_support_is_cut_then_fails_and_settles_into_rubbl
         "one joint in reach: {:?}",
         g.journal
     );
-    g.run(1800);
-    // The cut left the floor and roof cantilevered off the right column. They failed under
-    // load one joint per analysis, the floor's first, and then the left side came loose.
+    // The cut leaves the floor and roof cantilevered off the right column. For a while the
+    // floor's joint only sags: it creeps toward failure while everything still stands.
+    g.run(40);
+    assert!(g.broken_by_load().is_empty(), "{:?}", g.journal);
+    let strain = g.set.get(g.view.id()).unwrap().strain(BondId(12)).unwrap();
+    assert!(strain > 0.0 && strain < 1.0, "sagging: {strain}");
+    assert_eq!(g.view.state(PieceId(10)), Some(PieceState::Intact));
+    // Studio and MCP draw it: the pieces at the creeping joint are tinted toward red and
+    // lowered, by the same cues; the far column is calm and stays put.
+    let structure = g.set.get(g.view.id()).unwrap();
+    let mut bodies = g.view.bodies(&g.world);
+    g.view
+        .cue(&mut bodies, structure, g.set.analysis(g.view.id()));
+    let cue = |p: u32| {
+        bodies
+            .iter()
+            .find(|b| b.piece == Some(PieceId(p)))
+            .unwrap()
+            .clone()
+    };
+    let (joint, calm) = (cue(12), cue(5));
+    assert!(joint.stress > 1.0 && joint.sag_px > 0.0, "{joint:?}");
+    assert_ne!(joint.colour(), PieceState::Intact.debug_colour());
+    assert!(calm.stress < 0.5 && calm.sag_px == 0.0, "{calm:?}");
+    assert_eq!(calm.colour(), PieceState::Intact.debug_colour());
+    let before = g.world.state("destruct-42-p12").unwrap().position;
+    assert_eq!(joint.position, before, "sag is drawn, never simulated");
+    g.run(1760);
+    // Then it gives way, and one joint at a time, the floor's first and then the roof's,
+    // and the left side comes loose.
     assert_eq!(
         g.broken_by_load(),
-        [(121, 12), (122, 26)],
+        [(209, 12), (255, 26)],
         "{:?}",
         g.journal
     );
+    assert!(209 - 120 > u64::from(engine_destruction::SAG_TICKS) / 4);
     let detached: Vec<&Vec<PieceId>> = g
         .journal
         .iter()
@@ -392,7 +420,7 @@ fn the_same_cut_gives_the_same_ruin_on_every_target() {
     assert_eq!(first, RUIN_PIN, "{:#x}", first.1);
 }
 /// Pinned from native x86_64; `wasm32-wasip1` must give the same.
-const RUIN_PIN: (usize, u64) = (5, 0x7d78_9d79_0db1_8b26);
+const RUIN_PIN: (usize, u64) = (5, 0xa7da_3d46_e54d_b03a);
 
 const TOWER_SEGMENTS: u32 = 22;
 
@@ -650,3 +678,25 @@ fn the_same_toppled_tower_gives_the_same_ruin_on_every_target() {
 }
 /// Pinned from native x86_64; `wasm32-wasip1` must give the same.
 const PANCAKE_PIN: (usize, u64) = (33, 0x7a49_148a_99b8_ada6);
+
+#[test]
+fn the_dollhouse_fixture_file_is_this_dollhouse() {
+    // MCP and Studio tests load the dollhouse from this file; it must not drift.
+    if std::env::var_os("PATINA_WRITE_FIXTURES").is_some() {
+        let json = serde_json::to_string_pretty(&dollhouse()).unwrap();
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../testdata/destruction/dollhouse.structure.json"
+            ),
+            json + "\n",
+        )
+        .unwrap();
+        return;
+    }
+    let file: StructureDef = serde_json::from_str(include_str!(
+        "../../../testdata/destruction/dollhouse.structure.json"
+    ))
+    .unwrap();
+    assert_eq!(file, dollhouse(), "regenerate with PATINA_WRITE_FIXTURES=1");
+}

@@ -47,7 +47,26 @@ All IDs and counts are fixed-width. Nothing stored or sent is `usize`.
 
 **One corner pillar does not cheat.** A 6 m × 6 m × 0.2 m concrete floor on four corner pillars puts a quarter of its weight on each, in compression. On one corner pillar, the floor is still connected to the ground, but that pillar's joint would have to carry the floor's weight times about 4 m in bending. That is roughly 50 times what the joint can take, so the bond is overloaded. A light wooden tabletop on one leg does hold, because the numbers say it can. Tests: `crates/engine_destruction/tests/support_graph.rs`.
 
-**Progressive failure.** `Structure::fail_overloaded` breaks the single worst overloaded bond of a finished analysis, with ties going to the lower bond ID. Loads re-solve before the next failure, so a cut support makes a structure fail one joint at a time over a few ticks instead of shattering at once. `StructureSet::settle(tick)` acts once on each finished analysis, lowest structure first: it reports loose islands, then fails the worst bond and marks the structure dirty. A settled world does no work. `StructureSet::damage` applies a hit and marks the structure dirty only if a bond broke. On the fixture, the floor on one corner pillar fails at that joint and comes loose as one section; the four-pillar floor never fails.
+**Progressive failure: sag, then give way.**
+- **Creep:** an overloaded joint does not snap at once. Each fixed tick, every intact bond the current analysis finds overloaded gains strain: `(utilisation - 1) / SAG_TICKS`, with the rate capped at `MAX_SAG_RATE`. When strain reaches 1, the most strained bond breaks (ties go to the lower bond ID) and the structure is marked dirty. Loads re-solve before the next joint can fail.
+- **Timing:** at twice its capacity a joint lasts about a second at 60 Hz (`SAG_TICKS = 60`). Even a hopeless overload lasts a quarter second. The floor "thinks about it", then goes, one joint at a time.
+- **No recovery:** strain does not heal.
+- **Settling:** `StructureSet::settle(tick)` runs every tick. It reports loose islands once per finished analysis, then lets overloaded joints creep while that analysis is current.
+  - A structure that holds costs nothing.
+  - A sagging one costs one pass over its overloaded joints.
+  - `Structure::fail_overloaded`, an immediate break, stays available to games that want it.
+- **Hits:** `StructureSet::damage` applies a hit and marks the structure dirty only if a bond broke.
+- **Fixtures:**
+  - The floor on one corner pillar sags for more than a quarter second at that joint, then comes loose as one section.
+  - The four-pillar floor never fails.
+  - In the dollhouse, the cut at tick 120 leaves the floor joint creeping (strain between 0 and 1 at tick 160, everything still standing). It gives way at 209, the roof's joint at 255, and the left side comes loose at 256.
+- **Not saved yet:** strain is deterministic simulation state. It belongs in the planned save diff, and is not in a save yet.
+
+**Stress and sag cues, drawn only.**
+- `SideView2d::cue` gives each intact piece the highest utilisation of its intact joints (`stress`). It also gives a sag offset (`sag_px`): its most strained joint's strain times `SAG_DRAW_M` (0.15 m).
+- `DrawBody::colour` tints pieces past half their capacity toward red, full red at capacity.
+- Studio's gizmos and MCP's capture draw these cues the same way. `debug_session inspect` reports each structure's `max_stress` and `sagging` count, and Studio's panel shows them in Play.
+- Sag never moves a body, collision or a digest.
 
 **Budgeted and dirty-only.** `Analyzer::step(structure, units)` advances by a budget of work units, where one unit is one piece visited by one pass. Budgets are counts, not time, so they behave the same on every target. A budgeted run gives exactly the one-shot result, compared by value and by digest. If the structure changes during an analysis, the analysis restarts on the new revision. `StructureSet::tick(budget)` analyses dirty structures, lowest ID first. Breaking a bond marks only that structure dirty.
 
@@ -210,7 +229,6 @@ The Phase 0 corner-pillar house is in the tests.
 
 **Not done yet:**
 - debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
-- stress cues and sag;
 - rendering, and the save diff for bodies.
 
 ## Command shapes (Studio and MCP)

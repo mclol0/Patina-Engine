@@ -1311,6 +1311,7 @@ dependencies = [
  "engine_physics_rapier2d",
  "engine_scene",
  "glam 0.34.3",
+ "serde_json",
 ]
 
 [[package]]

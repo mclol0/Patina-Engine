@@ -25,8 +25,8 @@
 #[cfg(feature = "ecs")]
 pub mod runtime;
 use engine_destruction::{
-    Budgets, Hit, Issue, JournalEvent, PieceId, PieceShape, Role, StructureDef, StructureId,
-    journal::DamageKind,
+    Analysis, BondId, Budgets, Hit, Issue, JournalEvent, PieceId, PieceShape, Role, Structure,
+    StructureDef, StructureId, journal::DamageKind,
 };
 use engine_physics_rapier2d::{
     BodyKind, Collider2d, CompoundBody2d, DynamicsWorld, PART_MASS_KG, Part2d, RigidBody2d, Shape,
@@ -42,6 +42,10 @@ pub const DEBRIS_MIN_J: f64 = 50.0;
 /// Share of a falling section's kinetic energy that a struck joint takes as damage; the rest
 /// is lost to the solver's contact.
 pub const DEBRIS_SHARE: f64 = 0.5;
+
+/// How far a piece whose joint is about to give way is drawn sagging, metres. Drawing only:
+/// sag never moves a body or feeds the simulation.
+pub const SAG_DRAW_M: f64 = 0.15;
 
 /// Most debris hits one fixed tick deals, across every structure in a world.
 pub const MAX_DEBRIS_HITS: u32 = 16;
@@ -103,9 +107,45 @@ pub struct DrawBody {
     pub id: String,
     /// Intact, Waiting, Falling or Rubble.
     pub state: PieceState,
+    /// The piece, for intact and waiting pieces.
+    pub piece: Option<PieceId>,
     pub position: [f32; 2],
     pub rotation: f32,
     pub boxes: Vec<DrawBox>,
+    /// Stress cue: the highest utilisation of the piece's intact joints (1 is at capacity).
+    /// Zero without a current analysis ([`SideView2d::cue`]).
+    pub stress: f32,
+    /// Sag cue: how far to draw the piece lowered, pixels down, as its most strained joint
+    /// creeps toward giving way. Drawing only.
+    pub sag_px: f32,
+}
+
+impl DrawBody {
+    /// The colour to draw it: [`PieceState::debug_colour`], tinted toward red for intact
+    /// pieces whose joints carry more than half their capacity, full red at capacity.
+    #[must_use]
+    pub fn colour(&self) -> [u8; 4] {
+        let base = self.state.debug_colour();
+        if self.state != PieceState::Intact || self.stress <= 0.5 {
+            return base;
+        }
+        let t = ((self.stress - 0.5) * 2.0).clamp(0.0, 1.0);
+        let red = [230.0f32, 60.0, 40.0];
+        let mut out = base;
+        for i in 0..3 {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a blend of two 0..=255 values, rounded and clamped"
+            )]
+            {
+                out[i] = (f32::from(base[i]) + (red[i] - f32::from(base[i])) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
 }
 
 struct Piece {
@@ -128,6 +168,8 @@ pub struct SideView2d {
     rubble: BTreeMap<String, (CompoundBody2d, Vec<PieceId>)>,
     /// Each structural piece's joint contacts, metres.
     joints: BTreeMap<PieceId, Vec<[f64; 3]>>,
+    /// Each structural piece's joints.
+    bonds: BTreeMap<PieceId, Vec<BondId>>,
     /// Bumped whenever a body changes kind, so hosts republish collision only then.
     changes: u64,
     /// Falling sections' velocities after the previous step: pixels and radians per second.
@@ -195,12 +237,14 @@ impl SideView2d {
             waiting: VecDeque::new(),
             rubble: BTreeMap::new(),
             joints: BTreeMap::new(),
+            bonds: BTreeMap::new(),
             speed: BTreeMap::new(),
             changes: 0,
         };
         for b in &def.bonds {
             for p in [b.a, b.b] {
                 view.joints.entry(p).or_default().push(b.contact);
+                view.bonds.entry(p).or_default().push(b.id);
             }
         }
         for (i, p) in def.pieces.iter().enumerate() {
@@ -378,12 +422,15 @@ impl SideView2d {
             out.push(DrawBody {
                 id: body,
                 state: *state,
+                piece: Some(*id),
                 position: pose.position,
                 rotation: pose.rotation,
                 boxes: vec![DrawBox {
                     half,
                     offset: [0.0; 2],
                 }],
+                stress: 0.0,
+                sag_px: 0.0,
             });
         }
         for (sections, state) in [
@@ -408,13 +455,67 @@ impl SideView2d {
                 out.push(DrawBody {
                     id: id.clone(),
                     state,
+                    piece: None,
                     position: pose.position,
                     rotation: pose.rotation,
                     boxes,
+                    stress: 0.0,
+                    sag_px: 0.0,
                 });
             }
         }
         out
+    }
+
+    /// Intact and waiting pieces as [`DrawBody`]s without solver poses, for cue summaries.
+    #[must_use]
+    pub fn bodies_without_poses(&self) -> Vec<DrawBody> {
+        self.state
+            .iter()
+            .filter(|(_, s)| matches!(s, PieceState::Intact | PieceState::Waiting))
+            .map(|(id, s)| DrawBody {
+                id: self.piece_body(*id),
+                state: *s,
+                piece: Some(*id),
+                position: [0.0; 2],
+                rotation: 0.0,
+                boxes: Vec::new(),
+                stress: 0.0,
+                sag_px: 0.0,
+            })
+            .collect()
+    }
+
+    /// Fill in `bodies`' stress and sag cues from `structure`'s current `analysis` and its
+    /// joints' strain. Drawing only; bodies of other structures are left alone.
+    pub fn cue(&self, bodies: &mut [DrawBody], structure: &Structure, analysis: Option<&Analysis>) {
+        for body in bodies {
+            let Some(piece) = body.piece else {
+                continue;
+            };
+            let Some(bonds) = self.bonds.get(&piece) else {
+                continue;
+            };
+            let mut stress = 0.0f64;
+            let mut strain = 0.0f64;
+            for b in bonds {
+                if structure.is_intact(*b) != Some(true) {
+                    continue;
+                }
+                if let Some(load) = analysis.and_then(|a| a.load(*b)) {
+                    stress = stress.max(load.utilisation);
+                }
+                strain = strain.max(structure.strain(*b).unwrap_or(0.0));
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "cues are drawn; utilisation and a few pixels of sag fit f32"
+            )]
+            {
+                body.stress = stress.min(1.0e6) as f32;
+                body.sag_px = (strain.clamp(0.0, 1.0) * SAG_DRAW_M * self.ppm) as f32;
+            }
+        }
     }
 
     /// Apply this structure's journal events: each detached island becomes a falling

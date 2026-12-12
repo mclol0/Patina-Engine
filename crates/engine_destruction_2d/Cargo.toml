@@ -21,3 +21,6 @@ engine_core = { workspace = true, optional = true }
 engine_ecs = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
 engine_scene = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

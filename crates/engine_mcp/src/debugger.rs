@@ -257,6 +257,8 @@ impl IsolatedSim {
                     "falling": s.falling,
                     "waiting": s.waiting,
                     "rubble": s.rubble,
+                    "max_stress": s.max_stress,
+                    "sagging": s.sagging,
                 })
             })
             .collect();
@@ -718,11 +720,12 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                 }
             }
         }
-        // Destruction bodies, in the colours Studio's gizmos draw.
+        // Destruction bodies, in the colours Studio's gizmos draw: stressed pieces tint red and
+        // sagging ones are drawn lowered.
         if let Some((d, dynamics)) = sim.destruction() {
             for body in d.bodies(dynamics) {
-                let color = body.state.debug_colour();
-                let pos = Vec2::from_array(body.position);
+                let color = body.colour();
+                let pos = Vec2::from_array(body.position) + Vec2::new(0.0, body.sag_px);
                 for b in &body.boxes {
                     let c = pos + rotate_2d(Vec2::from_array(b.offset), body.rotation);
                     let h = Vec2::from_array(b.half);

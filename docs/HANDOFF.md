@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-48.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
+- **Current: destruction Phase 1 (hub #2587), items 42-49.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -543,7 +543,17 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The destruction runtime publishes intact, waiting and rubble boxes to layer `COLLISION_LAYER` at session start and whenever a body changes. Characters, `move_and_slide`, overlaps and raycasts see them.
     - Studio's Play walker checks the same boxes.
     - **Proof:** the `engine_ecs` test (blocked at a step, jump, stand on it), the runtime test (wall blocks; rubble republished; a dropped character lands), the MCP runner's `collision_blocked` at the face, and the Studio walker stopping at the face. Mutation-checked.
-    - **Next:** stress cues and sag, rendering, then the Rapier 3D gates.
+    - **Next:** see item 49.
+49. **Destruction 2D A: cut supports sag before they give way, with stress cues (hub #2587).**
+    - **Core creep:** overloaded joints gain `(u - 1) / SAG_TICKS` strain per tick (rate capped at `MAX_SAG_RATE`) and the most strained breaks at 1. `settle` runs it every tick while the analysis is current, and a structure that holds still costs nothing.
+    - **Cues for drawing:** `SideView2d::cue` gives stress (utilisation) and sag (strain × 0.15 m). Studio gizmos and MCP capture draw them the same way (`DrawBody::colour`); inspect and the panel report `max_stress` and `sagging`. They are never simulated.
+    - Structure files are named by their entity in a running world, so file-backed destructibles take hits.
+    - **Proof:**
+      - the one-pillar floor sags for more than a quarter second before failing;
+      - the dollhouse holds 89 ticks after the cut, with strain and red, lowered pieces at the creeping joint, then fails joint by joint; re-pinned native and wasip1;
+      - MCP loads the dollhouse from `testdata/destruction/dollhouse.structure.json` (tested to match the code fixture), cuts a column, inspects 26 pieces standing and sagging, then sees it give way.
+    - **2D A gate (support cut, sag, pancake, climbable rubble):** all four are covered by tests in Studio's Play, MCP and the runtime. Rendering beyond debug boxes, and the save diff, are still open.
+    - **Next:** rendering, then the Rapier 3D gates.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

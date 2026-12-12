@@ -2,7 +2,6 @@
 use crate::{StudioState, state::extract_xy};
 use egui::{Color32, Pos2, Rect, Stroke, Ui};
 use engine_core::Transform;
-use engine_destruction_2d::PieceState;
 use engine_physics_rapier2d::{BodyKind, Joint2d, RigidBody2d, Shape};
 use engine_scene::SceneEntityId;
 use glam::Vec2;
@@ -52,21 +51,20 @@ pub(crate) struct ScenePhysicsGizmos {
     pub joints: Vec<JointGizmo>,
 }
 
-/// Every destruction box in the running Play session, as a closed world-space outline.
-pub(crate) fn destruction_outlines(studio: &StudioState) -> Vec<(PieceState, [Vec2; 5])> {
+/// Every destruction box in the running Play session, as a closed world-space outline in
+/// its cue colour: stressed pieces tint red and sagging pieces are drawn lowered.
+pub(crate) fn destruction_outlines(studio: &StudioState) -> Vec<([u8; 4], [Vec2; 5])> {
     let Some((d, sim)) = studio.play_destruction() else {
         return Vec::new();
     };
     d.bodies(sim)
         .into_iter()
         .flat_map(|body| {
-            let centre = Vec2::from_array(body.position);
-            body.boxes.into_iter().map(move |b| {
-                (
-                    body.state,
-                    box_outline(centre, b.offset, b.half, body.rotation),
-                )
-            })
+            let centre = Vec2::from_array(body.position) + Vec2::new(0.0, body.sag_px);
+            let colour = body.colour();
+            body.boxes
+                .into_iter()
+                .map(move |b| (colour, box_outline(centre, b.offset, b.half, body.rotation)))
         })
         .collect()
 }
@@ -296,8 +294,8 @@ impl PhysicsGizmos {
             let screen = studio.camera.world_to_screen(p, viewport, tile) / ppp;
             rect.min + egui::vec2(screen.x, screen.y)
         };
-        for (body, outline) in destruction_outlines(studio) {
-            let [r, g, b, _] = body.debug_colour();
+        for (colour, outline) in destruction_outlines(studio) {
+            let [r, g, b, _] = colour;
             let pts: Vec<Pos2> = outline.iter().map(|&p| project(p)).collect();
             painter.add(egui::Shape::line(
                 pts,

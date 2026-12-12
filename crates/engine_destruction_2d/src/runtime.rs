@@ -36,7 +36,7 @@ pub struct Skipped {
 }
 
 /// One structure's state at a glance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StructureSummary {
     pub structure: StructureId,
     /// Structural pieces still part of the structure.
@@ -47,6 +47,10 @@ pub struct StructureSummary {
     pub waiting: u32,
     /// Sections settled into rubble.
     pub rubble: u32,
+    /// The highest utilisation of any intact joint (1 is at capacity).
+    pub max_stress: f32,
+    /// Intact pieces whose joints are creeping toward giving way.
+    pub sagging: u32,
 }
 
 /// Every side-view destructible in one running world.
@@ -173,10 +177,18 @@ impl Destruction2d {
         self.views.get(&id)
     }
 
-    /// Every destruction body in `sim`, by structure, for drawing.
+    /// Every destruction body in `sim`, by structure, for drawing, with stress and sag cues.
     #[must_use]
     pub fn bodies(&self, sim: &DynamicsWorld) -> Vec<DrawBody> {
-        self.views.values().flat_map(|v| v.bodies(sim)).collect()
+        let mut out = Vec::new();
+        for (id, v) in &self.views {
+            let mut bodies = v.bodies(sim);
+            if let Some(s) = self.set.get(*id) {
+                v.cue(&mut bodies, s, self.set.analysis(*id));
+            }
+            out.extend(bodies);
+        }
+        out
     }
 
     /// Hit destructible `structure` at world pixel `at_px` with `amount` joules of `kind`,
@@ -247,12 +259,21 @@ impl Destruction2d {
     pub fn summary(&self) -> Vec<StructureSummary> {
         self.views
             .iter()
-            .map(|(id, v)| StructureSummary {
-                structure: *id,
-                intact: v.intact(),
-                falling: v.active(),
-                waiting: v.waiting(),
-                rubble: v.rubble(),
+            .map(|(id, v)| {
+                let mut bodies = v.bodies_without_poses();
+                if let Some(s) = self.set.get(*id) {
+                    v.cue(&mut bodies, s, self.set.analysis(*id));
+                }
+                StructureSummary {
+                    structure: *id,
+                    intact: v.intact(),
+                    falling: v.active(),
+                    waiting: v.waiting(),
+                    rubble: v.rubble(),
+                    max_stress: bodies.iter().map(|b| b.stress).fold(0.0, f32::max),
+                    sagging: u32::try_from(bodies.iter().filter(|b| b.sag_px > 0.0).count())
+                        .unwrap_or(u32::MAX),
+                }
             })
             .collect()
     }

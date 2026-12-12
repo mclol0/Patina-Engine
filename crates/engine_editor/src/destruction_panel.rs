@@ -223,6 +223,13 @@ impl Panel {
                         "In Play: {} pieces standing, {} falling, {} waiting, {} rubble.",
                         s.intact, s.falling, s.waiting, s.rubble
                     ));
+                    if s.sagging > 0 || s.max_stress > 0.5 {
+                        ui.label(format!(
+                            "Worst joint at {:.0}% of capacity; {} pieces sagging.",
+                            s.max_stress * 100.0,
+                            s.sagging
+                        ));
+                    }
                 }
                 if let Some(Err(e) | Ok(e)) = &self.played {
                     ui.label(e);

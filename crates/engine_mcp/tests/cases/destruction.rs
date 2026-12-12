@@ -568,6 +568,11 @@ fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a
     let wall = &inspect["destruction"]["structures"][0];
     assert_eq!(wall["entity"], e);
     assert_eq!(wall["intact"], 210, "{inspect}");
+    assert!(
+        wall["max_stress"].as_f64().unwrap() < 1.0,
+        "a standing wall holds"
+    );
+    assert_eq!(wall["sagging"], 0);
     assert_eq!(inspect["destruction"]["skipped"], json!([]));
     let blow = json!({"op":"hit","entity":e,"position":[160.0,88.0],"kind":"melee","amount":400.0});
     let mut partial = blow.clone();
@@ -749,5 +754,84 @@ fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a
             .unwrap()
             .iter()
             .all(|a| a["revision"] == "0")
+    );
+}
+
+#[test]
+fn a_cut_dollhouse_sags_over_mcp_before_it_gives_way() {
+    let root = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("dollhouse.structure.json"),
+        include_str!("../../../../testdata/destruction/dollhouse.structure.json"),
+    )
+    .unwrap();
+    let mut doc = SceneDocument::new_template("Street", 16);
+    let id = doc.allocate_entity_id();
+    let mut components = std::collections::BTreeMap::new();
+    components.insert("engine.transform".to_owned(), json!({"xy": [400.0, 300.0]}));
+    components.insert(
+        "engine.destructible".to_owned(),
+        json!({"preset":"structural","material":"concrete",
+            "structure":"dollhouse.structure.json","recipe":null}),
+    );
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            id,
+            prefab: None,
+            components,
+        },
+    );
+    doc.save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let e = id.0.to_string();
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data_root.path());
+    let mut c = Client::launch(cmd);
+    c.call("debug_session", json!({"op":"start","hz":60}), true);
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    assert_eq!(inspect["destruction"]["skipped"], json!([]), "{inspect}");
+    let house = &inspect["destruction"]["structures"][0];
+    assert_eq!(
+        (house["entity"].as_str(), house["intact"].as_u64()),
+        (Some(e.as_str()), Some(26))
+    );
+    assert_eq!(house["sagging"], 0);
+
+    // A sledgehammer through the left ground-floor column's middle joint, 1 m up.
+    c.call(
+        "debug_session",
+        json!({"op":"hit","entity":e,"position":[400.0 - 2.2 * 32.0, 300.0 - 32.0],"kind":"melee","amount":400.0}),
+        true,
+    );
+    c.call("debug_session", json!({"op":"step","ticks":40}), true);
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    let house = &inspect["destruction"]["structures"][0];
+    assert_eq!(house["intact"], 26, "still standing: {inspect}");
+    assert!(
+        house["sagging"].as_u64().unwrap() > 0,
+        "but sagging: {inspect}"
+    );
+    assert!(house["max_stress"].as_f64().unwrap() > 1.0, "{inspect}");
+
+    // Then it gives way.
+    let later = c.call("debug_session", json!({"op":"step","ticks":200}), true);
+    let kinds: Vec<&str> = later["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["kind"] == "destruction")
+        .map(|ev| ev["event"]["event"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"bond_broken") && kinds.contains(&"detached"),
+        "{kinds:?}"
+    );
+    let inspect = c.call("debug_session", json!({"op":"inspect"}), true);
+    assert_eq!(
+        inspect["destruction"]["structures"][0]["intact"], 12,
+        "{inspect}"
     );
 }

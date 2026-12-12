@@ -510,7 +510,12 @@ pub fn cooked(
         .filter(|f| f.severity == Severity::Error)
         .collect();
     match loaded {
-        Some((_, def)) if errors.is_empty() => Ok(def),
+        // A structure file may be shared by several entities: in a running world each is
+        // its own structure, named by its entity.
+        Some((_, def)) if errors.is_empty() => Ok(StructureDef {
+            id: StructureId(id),
+            ..def
+        }),
         _ if errors.is_empty() => Err(vec![Finding {
             severity: Severity::Error,
             code: "destruction.not_cooked",
