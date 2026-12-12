@@ -84,6 +84,9 @@ pub use engine_debug as debug;
 pub use engine_destruction as destruction;
 #[cfg(feature = "dynamic-physics")]
 pub use engine_physics_rapier2d as dynamics;
+/// Side-view destruction in a game (`destruction-2d` feature, off by default).
+#[cfg(feature = "destruction-2d")]
+pub mod destruction2d;
 #[cfg(all(feature = "steam", not(target_family = "wasm")))]
 pub use engine_steam as steam;
 

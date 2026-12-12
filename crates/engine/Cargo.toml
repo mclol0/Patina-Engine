@@ -21,6 +21,9 @@ dynamic-physics = ["dep:engine_physics_rapier2d", "engine_physics_rapier2d/solve
 # Optional structural destruction (docs/destruction.md). Off by default and in no other
 # feature; tools/check_destruction_off.sh proves the default build does not link it.
 destruction = ["dep:engine_destruction", "engine_destruction/side-view-2d", "engine_destruction/structure-3d"]
+# Side-view destruction in a game: the same runtime as Studio's Play and MCP's debug_session,
+# drawn as crops of each destructible's own sprite. Off by default (tools/check_destruction_off.sh).
+destruction-2d = ["destruction", "dynamic-physics", "scene", "render", "assets", "dep:engine_destruction_2d", "engine_destruction_2d/ecs", "engine_scene?/destruction"]
 default = ["platform", "assets", "input", "scene", "script", "camera", "render", "sprites", "tilemap", "text", "ui", "audio"]
 platform = ["dep:engine_platform"]
 # Optional Linux XDG Desktop Portal D-Bus query for `engine_platform::prefers_reduced_motion`.
@@ -61,6 +64,7 @@ mesh3d = ["dep:engine_mesh", "render", "engine_render/mesh3d"]
 [dependencies]
 engine_physics_rapier2d = { workspace = true, optional = true }
 engine_destruction = { workspace = true, optional = true }
+engine_destruction_2d = { workspace = true, optional = true }
 engine_ai = { workspace = true, optional = true }
 engine_timeline = { workspace = true, optional = true }
 engine_terrain = { workspace = true, optional = true }
