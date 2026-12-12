@@ -47,6 +47,10 @@ use crate::dof_fxaa::{
     DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,
     FxaaUniform3d,
 };
+use crate::foliage3d::{
+    FOLIAGE_3D_WGSL, FoliageField3d, FoliageInstanceGpu3d, FoliageUniform3d, FoliageVertex3d,
+    MAX_FOLIAGE_INSTANCES_3D, generate_grass_tuft_mesh_3d,
+};
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,
@@ -730,6 +734,8 @@ pub struct Scene3d {
     pub dof: DepthOfField3dSettings,
     /// Edge-aware FXAA 3.11 post-process anti-aliasing settings (`enabled: false` by default).
     pub fxaa: Fxaa3dSettings,
+    /// Optional camera-relative `f64` GPU wind-animated instanced foliage/grass meadows (up to 4 fields).
+    pub foliage_fields: Vec<FoliageField3d>,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -769,6 +775,7 @@ impl Default for Scene3d {
             volumetric_light: VolumetricLight3dSettings::default(),
             dof: DepthOfField3dSettings::default(),
             fxaa: Fxaa3dSettings::default(),
+            foliage_fields: Vec::new(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -892,6 +899,10 @@ pub struct Frame3dStats {
     pub dof_enabled: bool,
     /// Whether edge-aware FXAA 3.11 anti-aliasing executed this frame.
     pub fxaa_enabled: bool,
+    /// Total hardware-instanced wind-animated 3D foliage tufts rendered this frame.
+    pub foliage_instances_drawn: u32,
+    /// Total foliage tufts frustum- or distance-culled before GPU upload.
+    pub foliage_instances_culled: u32,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -2733,6 +2744,19 @@ struct Fxaa3dResources {
 }
 
 #[derive(Debug)]
+struct Foliage3dResources {
+    tuft_vtx_buf: BufferHandle,
+    tuft_idx_buf: BufferHandle,
+    tuft_idx_count: u32,
+    inst_buf: BufferHandle,
+    field_ubos: [BufferHandle; 4],
+    bgl: engine_gpu::BindGroupLayoutHandle,
+    field_bgs: [BindGroupHandle; 4],
+    shader: ShaderHandle,
+    pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
 enum ProbePrefilterBackend {
     Compute {
         staging_buf: BufferHandle,
@@ -2933,6 +2957,7 @@ pub struct Renderer3d {
     volumetric: Option<Volumetric3dResources>,
     dof: Option<Dof3dResources>,
     fxaa: Option<Fxaa3dResources>,
+    foliage: Option<Foliage3dResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -5742,6 +5767,7 @@ impl Renderer3d {
             volumetric: None,
             dof: None,
             fxaa: None,
+            foliage: None,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -8728,6 +8754,196 @@ impl Renderer3d {
         Ok(())
     }
 
+    fn ensure_foliage_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.foliage.is_some() {
+            return Ok(());
+        }
+        let hdr_format = if self.used_hdr_float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        let (tuft_verts, tuft_indices) = generate_grass_tuft_mesh_3d();
+        let tuft_idx_count = u32::try_from(tuft_indices.len()).unwrap_or(0);
+        let tuft_vtx_buf = gpu.create_buffer_init(
+            "foliage3d_tuft_vbo",
+            BufferUsage::VERTEX,
+            bytemuck::cast_slice(&tuft_verts),
+        )?;
+        let tuft_idx_buf = gpu.create_buffer_init(
+            "foliage3d_tuft_ibo",
+            BufferUsage::INDEX,
+            bytemuck::cast_slice(&tuft_indices),
+        )?;
+        let inst_cap_bytes = u64::from(MAX_FOLIAGE_INSTANCES_3D)
+            .checked_mul(u64::try_from(std::mem::size_of::<FoliageInstanceGpu3d>()).unwrap_or(48))
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "foliage3d::inst_cap_bytes",
+            })?;
+        let inst_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
+            label: "foliage3d_instances".to_owned(),
+            size_bytes: inst_cap_bytes,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "foliage3d_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::DepthTexture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::ComparisonSampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let mut ubos_vec = Vec::with_capacity(4);
+        let mut bgs_vec = Vec::with_capacity(4);
+        for slot in 0..4u32 {
+            let ubo = gpu.create_buffer_init(
+                format!("foliage3d_field{slot}_ubo"),
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+                bytemuck::bytes_of(&FoliageUniform3d::default()),
+            )?;
+            let bg = gpu.create_bind_group(&BindGroupDesc {
+                label: format!("foliage3d_field{slot}_bg"),
+                layout: bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: self.frame_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(self.shadow_depth_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(self.shadow_sampler),
+                    },
+                ],
+            })?;
+            ubos_vec.push(ubo);
+            bgs_vec.push(bg);
+        }
+        let field_ubos: [BufferHandle; 4] = ubos_vec.try_into().map_err(|_| {
+            GpuError::InvalidDescriptor {
+                field: "foliage3d_field_ubos",
+                detail: "expected 4 foliage field UBOs".to_owned(),
+            }
+        })?;
+        let field_bgs: [BindGroupHandle; 4] = bgs_vec.try_into().map_err(|_| {
+            GpuError::InvalidDescriptor {
+                field: "foliage3d_field_bgs",
+                detail: "expected 4 foliage field bind groups".to_owned(),
+            }
+        })?;
+        let shader = gpu.create_shader(&ShaderDesc {
+            label: "foliage_3d".to_owned(),
+            wgsl: FOLIAGE_3D_WGSL.to_owned(),
+        })?;
+        let vtx_layout = VertexBufferLayout {
+            array_stride: u64::try_from(std::mem::size_of::<FoliageVertex3d>()).unwrap_or(32),
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x3,
+                },
+            ],
+        };
+        let inst_layout = VertexBufferLayout {
+            array_stride: u64::try_from(std::mem::size_of::<FoliageInstanceGpu3d>()).unwrap_or(48),
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 4,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 5,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "foliage_3d_pipeline".to_owned(),
+            shader,
+            vertex_entry: "vs_foliage".to_owned(),
+            fragment_entry: Some("fs_foliage".to_owned()),
+            bind_group_layouts: vec![bgl],
+            vertex_buffers: vec![vtx_layout, inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: self.active_msaa_samples,
+        })?;
+
+        self.foliage = Some(Foliage3dResources {
+            tuft_vtx_buf,
+            tuft_idx_buf,
+            tuft_idx_count,
+            inst_buf,
+            field_ubos,
+            bgl,
+            field_bgs,
+            shader,
+            pipeline,
+        });
+        Ok(())
+    }
+
     fn pack_object_uniform(
         &self,
         model: Mat4,
@@ -9548,6 +9764,64 @@ impl Renderer3d {
             }
         }
 
+        // 4g. Prepare camera-relative GPU wind-animated 3D foliage meadows (lazy GPU init).
+        let mut foliage_ranges: Vec<(usize, u32, u32)> = Vec::new();
+        let mut foliage_instances_drawn = 0u32;
+        let mut foliage_instances_culled = 0u32;
+        if !scene.foliage_fields.is_empty() && !scene.debug_view.is_diagnostic() {
+            let max_total = usize::try_from(MAX_FOLIAGE_INSTANCES_3D).unwrap_or(4_096);
+            let mut packed_fol: Vec<FoliageInstanceGpu3d> = Vec::new();
+            let active_fields = scene.foliage_fields.len().min(4);
+            for (field_slot, field) in scene.foliage_fields[..active_fields].iter().enumerate() {
+                let start_u32 = u32::try_from(packed_fol.len()).unwrap_or(0);
+                let max_d_sq = if field.max_draw_distance > 0.0 {
+                    field.max_draw_distance * field.max_draw_distance
+                } else {
+                    f32::INFINITY
+                };
+                for inst in &field.instances {
+                    if packed_fol.len() >= max_total {
+                        foliage_instances_culled = foliage_instances_culled.saturating_add(1);
+                        continue;
+                    }
+                    let rel = scene.camera.relative_position(inst.position_world);
+                    let bound_r = (inst.scale.max(0.1) * inst.height_scale.max(0.1))
+                        .max(inst.scale.max(0.1))
+                        * 1.35;
+                    if rel.length_squared() > max_d_sq
+                        || !frustum_planes.sphere_visible(
+                            (rel + Vec3::new(0.0, bound_r * 0.4, 0.0)).to_array(),
+                            bound_r,
+                        )
+                    {
+                        foliage_instances_culled = foliage_instances_culled.saturating_add(1);
+                        continue;
+                    }
+                    packed_fol.push(field.pack_instance_gpu(inst, &scene.camera));
+                }
+                let end_u32 = u32::try_from(packed_fol.len()).unwrap_or(start_u32);
+                if end_u32 > start_u32 {
+                    foliage_ranges.push((field_slot, start_u32, end_u32));
+                }
+            }
+            if !packed_fol.is_empty() {
+                self.ensure_foliage_resources(gpu)?;
+                if let Some(fol) = &self.foliage {
+                    gpu.write_buffer(fol.inst_buf, 0, bytemuck::cast_slice(&packed_fol))?;
+                    for &(slot, _, _) in &foliage_ranges {
+                        let fu = scene.foliage_fields[slot].to_uniform(
+                            &scene.camera,
+                            self.hdr_encode_scale,
+                            shadows_enabled,
+                            scene.fog.height_base_world,
+                        );
+                        gpu.write_buffer(fol.field_ubos[slot], 0, bytemuck::bytes_of(&fu))?;
+                    }
+                }
+                foliage_instances_drawn = u32::try_from(packed_fol.len()).unwrap_or(0);
+            }
+        }
+
         // 5. Record GPU passes
         let mut enc = gpu.create_encoder("renderer3d_frame");
         let mut shadow_draws = 0u32;
@@ -10174,6 +10448,20 @@ impl Renderer3d {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
                         outline_draws += 1;
                     }
+                }
+            }
+
+            // Hardware-instanced GPU wind-animated 3D foliage/grass meadows (MSAA-resolved, depth-writing, CSM-shadowed)
+            if !foliage_ranges.is_empty()
+                && let Some(fol) = &self.foliage
+            {
+                pass.set_pipeline(fol.pipeline)?;
+                pass.set_vertex_buffer(0, fol.tuft_vtx_buf)?;
+                pass.set_vertex_buffer(1, fol.inst_buf)?;
+                pass.set_index_buffer(fol.tuft_idx_buf, IndexFormat::Uint32)?;
+                for &(slot, start, end) in &foliage_ranges {
+                    pass.set_bind_group(0, fol.field_bgs[slot])?;
+                    pass.draw_indexed(0..fol.tuft_idx_count, 0, start..end);
                 }
             }
 
@@ -11186,6 +11474,8 @@ impl Renderer3d {
                 volumetric_light_enabled,
                 dof_enabled,
                 fxaa_enabled,
+                foliage_instances_drawn,
+                foliage_instances_culled,
                 material_bind_group_switches,
                 active_features,
             },
@@ -11240,6 +11530,20 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        if let Some(fol) = self.foliage.take() {
+            gpu.destroy_render_pipeline(fol.pipeline)?;
+            gpu.destroy_shader(fol.shader)?;
+            for bg in fol.field_bgs {
+                gpu.destroy_bind_group(bg)?;
+            }
+            gpu.destroy_bind_group_layout(fol.bgl)?;
+            for ubo in fol.field_ubos {
+                gpu.destroy_buffer(ubo)?;
+            }
+            gpu.destroy_buffer(fol.inst_buf)?;
+            gpu.destroy_buffer(fol.tuft_idx_buf)?;
+            gpu.destroy_buffer(fol.tuft_vtx_buf)?;
+        }
         if let Some(fxaa) = self.fxaa.take() {
             if let Some(p) = fxaa.fxaa_present_pipeline {
                 gpu.destroy_render_pipeline(p)?;
@@ -12273,6 +12577,47 @@ mod shader_contract_tests {
                         offset_of!(FxaaUniform3d, inv_wh_thresh_min),
                     ),
                     ("subpix_pad", offset_of!(FxaaUniform3d, subpix_pad)),
+                ],
+            )
+            .unwrap();
+
+        let foliage_val = validate_contract(&ShaderContract {
+            name: "foliage_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: FOLIAGE_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_foliage"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_foliage"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("foliage_3d must validate for GLSL ES 3.00");
+        foliage_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        foliage_val
+            .assert_struct_layout::<FoliageUniform3d>(
+                "FoliageUniform3d",
+                &[
+                    (
+                        "wind_dir_strength_time",
+                        offset_of!(FoliageUniform3d, wind_dir_strength_time),
+                    ),
+                    (
+                        "wind_freq_gust_cel_sub",
+                        offset_of!(FoliageUniform3d, wind_freq_gust_cel_sub),
+                    ),
+                    (
+                        "trample_rel_radius",
+                        offset_of!(FoliageUniform3d, trample_rel_radius),
+                    ),
+                    (
+                        "trample_hdr_shadow_fog",
+                        offset_of!(FoliageUniform3d, trample_hdr_shadow_fog),
+                    ),
+                    ("root_color_ao", offset_of!(FoliageUniform3d, root_color_ao)),
+                    ("tip_color_pad", offset_of!(FoliageUniform3d, tip_color_pad)),
+                    ("dist_fade_pad", offset_of!(FoliageUniform3d, dist_fade_pad)),
                 ],
             )
             .unwrap();

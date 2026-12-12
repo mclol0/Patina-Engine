@@ -40,6 +40,7 @@ pub mod culling;
 pub mod debug_lines;
 pub mod decals;
 pub mod dof_fxaa;
+pub mod foliage3d;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
@@ -83,6 +84,11 @@ pub use decals::{
 pub use dof_fxaa::{
     DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,
     FxaaUniform3d,
+};
+pub use foliage3d::{
+    FOLIAGE_3D_WGSL, FoliageField3d, FoliageInstance3d, FoliageInstanceGpu3d,
+    FoliageScatterConfig3d, FoliageUniform3d, FoliageVertex3d, MAX_FOLIAGE_INSTANCES_3D,
+    generate_grass_tuft_mesh_3d,
 };
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use gltf_glb::{

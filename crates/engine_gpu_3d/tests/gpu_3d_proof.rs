@@ -289,6 +289,7 @@ fn build_showcase_scene(
         volumetric_light: engine_gpu_3d::VolumetricLight3dSettings::default(),
         dof: engine_gpu_3d::DepthOfField3dSettings::default(),
         fxaa: engine_gpu_3d::Fxaa3dSettings::default(),
+        foliage_fields: Vec::new(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -5475,6 +5476,299 @@ fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
     eprintln!(
         "[gpu_3d_proof] live_dof_fxaa_ok: backend={:?} near_blur_px={near_blur_px} focus_max_diff={focus_max_diff} far_blur_px={far_blur_px} fxaa_edge_px={fxaa_edge_px} flat_sky_diff={flat_sky_diff} 100km_exact=true resize_exact=true",
         gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            shadow_map_size: 512,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            enable_hiz_occlusion: false,
+            msaa_samples: 4,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create Renderer3d");
+
+    // Gentle rolling dirt heightfield meadow anchored at (-8, 0, -8) spanning 16x16 m.
+    let terrain0 = Heightfield3d::generate_procedural_hills(
+        17,
+        17,
+        1.0,
+        [-8.0, 0.0, -8.0],
+        1.1,
+        1337,
+    );
+    let terrain_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "foliage_meadow_terrain",
+            &terrain0.build_mesh(TerrainChunkConfig3d::default()),
+        )
+        .expect("upload meadow terrain");
+    let canopy_mesh = renderer
+        .upload_mesh(&mut gpu, "foliage_shadow_canopy", &generate_box([2.2, 0.3, 2.2]))
+        .expect("upload shadow canopy");
+
+    let dirt_mat = Material3d::pbr([0.34, 0.21, 0.12], 0.0, 0.92);
+    let stone_mat = Material3d::pbr([0.28, 0.28, 0.30], 0.0, 0.85);
+
+    let center_y0 = terrain0.sample_height_world(0.0, 0.0).unwrap_or(0.5);
+
+    let scatter_cfg = engine_gpu_3d::FoliageScatterConfig3d {
+        count: 900,
+        seed: 777,
+        min_height_world: f64::NEG_INFINITY,
+        max_height_world: f64::INFINITY,
+        max_slope: 0.55,
+        scale_range: [0.95, 1.45],
+        height_scale_range: [0.95, 1.40],
+        base_embed_y: 0.04,
+    };
+    let base_field = engine_gpu_3d::FoliageField3d::scatter_on_heightfield(&terrain0, &scatter_cfg);
+    assert!(
+        base_field.instances.len() >= 600,
+        "scatter must populate dense meadow, got {}",
+        base_field.instances.len()
+    );
+
+    let build_scene = |offset: [f64; 3],
+                       time_secs: f32,
+                       trample: bool,
+                       with_shadow_canopy: bool|
+     -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        let mut field = base_field.clone();
+        field.origin_world = shift(field.origin_world);
+        for inst in &mut field.instances {
+            inst.position_world = shift(inst.position_world);
+        }
+        field.wind_strength = 0.48;
+        field.wind_speed = 2.6;
+        field.time_secs = time_secs;
+        field.root_color = [0.05, 0.28, 0.06];
+        field.tip_color = [0.24, 0.82, 0.16];
+        field.subsurface_strength = 0.75;
+        if trample {
+            field.trample_world = Some(shift([0.0, center_y0, 0.0]));
+            field.trample_radius = 2.8;
+            field.trample_strength = 1.6;
+        }
+
+        let mut items = vec![DrawItem3d {
+            mesh: terrain_mesh,
+            position_world: shift([-8.0, 0.0, -8.0]),
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: dirt_mat,
+            casts_shadow: false,
+            skin_joint_base: None,
+        }];
+        if with_shadow_canopy {
+            // Suspended directly above the meadow center along the sun vector to cast a crisp CSM shadow onto grass!
+            items.push(DrawItem3d {
+                mesh: canopy_mesh,
+                position_world: shift([0.8, center_y0 + 3.8, -0.6]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: stone_mat,
+                casts_shadow: true,
+                skin_joint_base: None,
+            });
+        }
+
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, center_y0 + 3.4, 7.2]),
+                target_world: shift([0.0, center_y0 + 0.4, -0.5]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 48.0_f32.to_radians(),
+                near: 0.2,
+                far: 120.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.25, 0.94, -0.22],
+                color: [1.0, 0.96, 0.86],
+                intensity: 3.0,
+                shadow_extent: 12.0,
+                shadow_far_extent: 28.0,
+                csm_split_distance: 20.0,
+                csm_max_distance: 55.0,
+                shadow_distance: 22.0,
+                shadow_focus_world: shift([0.0, center_y0, 0.0]),
+                stabilize_texels: false,
+            },
+            sky_horizon: [0.46, 0.68, 0.94],
+            sky_zenith: [0.10, 0.26, 0.62],
+            ground_ambient: [0.08, 0.12, 0.08],
+            foliage_fields: vec![field],
+            items,
+            ..Scene3d::default()
+        }
+    };
+
+    let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * w + x) * 4).expect("pixel index");
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // 1. Render dense sunlit meadow at t=0.0.
+    let scene_t0 = build_scene([0.0, 0.0, 0.0], 0.0, false, false);
+    let (stats_t0, _) = renderer
+        .render_frame(&mut gpu, &scene_t0, None)
+        .expect("render meadow t0");
+    assert!(
+        stats_t0.foliage_instances_drawn >= 300,
+        "must draw hundreds of frustum-visible grass tufts in 1 draw call, got {}",
+        stats_t0.foliage_instances_drawn
+    );
+    let rgba_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 2. Render wind-animated meadow at t=2.2.
+    let scene_t2 = build_scene([0.0, 0.0, 0.0], 2.2, false, false);
+    renderer
+        .render_frame(&mut gpu, &scene_t2, None)
+        .expect("render meadow t2");
+    let rgba_t2 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 3. Render interactive player trample parting the center grass!
+    let scene_trample = build_scene([0.0, 0.0, 0.0], 0.0, true, false);
+    renderer
+        .render_frame(&mut gpu, &scene_trample, None)
+        .expect("render meadow trampled");
+    let rgba_trample = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 4. Render overhead shadow canopy casting CSM shadow across the grass blades!
+    let scene_shadow = build_scene([0.0, 0.0, 0.0], 0.0, false, true);
+    renderer
+        .render_frame(&mut gpu, &scene_shadow, None)
+        .expect("render meadow shadowed");
+    let rgba_shadow = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut grass_green_px = 0u32;
+    let mut wind_anim_px = 0u32;
+    let mut trample_diff_px = 0u32;
+    let mut shadow_dark_px = 0u32;
+    for y in (h / 3)..h {
+        for x in 0..w {
+            let p0 = pixel_at(&rgba_t0, x, y);
+            let p2 = pixel_at(&rgba_t2, x, y);
+            let pt = pixel_at(&rgba_trample, x, y);
+            let ps = pixel_at(&rgba_shadow, x, y);
+            let is_grass = p0[1] > p0[0].saturating_add(16) && p0[1] > p0[2].saturating_add(16);
+            if is_grass {
+                grass_green_px = grass_green_px.saturating_add(1);
+                if p0[1] > ps[1].saturating_add(24) {
+                    shadow_dark_px = shadow_dark_px.saturating_add(1);
+                }
+            }
+            let d_wind = p0[0]
+                .abs_diff(p2[0])
+                .max(p0[1].abs_diff(p2[1]))
+                .max(p0[2].abs_diff(p2[2]));
+            if d_wind >= 18 {
+                wind_anim_px = wind_anim_px.saturating_add(1);
+            }
+            if (w / 4..3 * w / 4).contains(&x) && (h / 2..h).contains(&y) {
+                let d_tr = p0[0]
+                    .abs_diff(pt[0])
+                    .max(p0[1].abs_diff(pt[1]))
+                    .max(p0[2].abs_diff(pt[2]));
+                if d_tr >= 20 {
+                    trample_diff_px = trample_diff_px.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    assert!(
+        grass_green_px >= 6000,
+        "instanced foliage meadow must cover terrain with lush green blades (grass_green_px={grass_green_px})"
+    );
+    assert!(
+        wind_anim_px >= 1200,
+        "GPU wind waves must visibly bend grass blades across time_secs (wind_anim_px={wind_anim_px})"
+    );
+    assert!(
+        trample_diff_px >= 300,
+        "interactive player trample must visibly part grass blades at meadow center (trample_diff_px={trample_diff_px})"
+    );
+    assert!(
+        shadow_dark_px >= 350,
+        "4-cascade CSM shadow map must visibly darken shadowed grass blades (shadow_dark_px={shadow_dark_px})"
+    );
+
+    // 5. +100 km camera-relative bit-identity (terrain + scattered foliage + wind phase + trample + CSM shadow)!
+    let far_offset = [100_000.0, -5_000.0, 100_000.0];
+    let scene_far = build_scene(far_offset, 2.2, true, true);
+    let scene_orig_full = build_scene([0.0, 0.0, 0.0], 2.2, true, true);
+    renderer
+        .render_frame(&mut gpu, &scene_orig_full, None)
+        .expect("render origin full foliage");
+    let rgba_orig_full = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    renderer
+        .render_frame(&mut gpu, &scene_far, None)
+        .expect("render +100km full foliage");
+    let rgba_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = rgba_orig_full
+        .iter()
+        .zip(rgba_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "wind-animated foliage + trample + CSM shadows must be 100% bit-identical at +100 km (max_diff={max_100km_diff})"
+    );
+
+    // 6. Live viewport resize roundtrip keeps foliage exact with zero reallocations or leaks!
+    renderer.resize(&mut gpu, 240, 136).unwrap();
+    renderer.render_frame(&mut gpu, &scene_orig_full, None).unwrap();
+    renderer.resize(&mut gpu, w, h).unwrap();
+    renderer.render_frame(&mut gpu, &scene_orig_full, None).unwrap();
+    let rgba_after_resize = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_resize_diff = rgba_orig_full
+        .iter()
+        .zip(rgba_after_resize.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "wind-animated foliage must roundtrip resize bit-identically (max_diff={max_resize_diff})"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_foliage_ok: backend={:?} msaa={} drawn={} culled={} green_px={grass_green_px} wind_px={wind_anim_px} trample_px={trample_diff_px} shadow_px={shadow_dark_px} 100km_exact=true resize_exact=true",
+        gpu.capabilities().backend,
+        stats_t0.msaa_samples,
+        stats_t0.foliage_instances_drawn,
+        stats_t0.foliage_instances_culled,
     );
 
     renderer.destroy(&mut gpu).unwrap();
