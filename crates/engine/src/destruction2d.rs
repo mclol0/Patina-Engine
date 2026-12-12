@@ -12,7 +12,8 @@ use crate::dynamics::DynamicsWorld;
 use crate::render::{Sprite, SpriteRect};
 use engine_destruction::{Issue, PieceId, StructureId};
 pub use engine_destruction_2d::runtime::{
-    Destruction2d, Destruction2dPlugin, DestructionEvents, Skipped, StructureSummary,
+    Destruction2d, Destruction2dPlugin, DestructionEvents, DestructionSave, Skipped,
+    StructureSummary,
 };
 pub use engine_destruction_2d::{DrawBody, PieceState};
 use glam::{Quat, Vec2, Vec3};
@@ -126,6 +127,83 @@ pub fn start(
     }
     res.insert(sprites);
     Ok(skipped)
+}
+
+/// Where a game keeps destruction in its save's game state (`engine_save`'s
+/// `WorldSnapshot::state`), as the text [`save`] returns.
+pub const SAVE_KEY: &str = "engine.destruction_2d";
+
+/// Destruction as it is now, as text for a game save: the runtime record
+/// ([`DestructionSave`], `PDR1`) in lowercase hex. `None` when destruction is not running.
+pub fn save(res: &Resources) -> Result<Option<String>, Issue> {
+    let (Some(d), Some(sim)) = (res.get::<Destruction2d>(), res.get::<DynamicsWorld>()) else {
+        return Ok(None);
+    };
+    let bytes = d.save(sim)?.encode()?;
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for b in bytes {
+        text.push(char::from(HEX[usize::from(b >> 4)]));
+        text.push(char::from(HEX[usize::from(b & 0xf)]));
+    }
+    Ok(Some(text))
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+fn bad_text(expected: &str, got: String) -> Issue {
+    Issue {
+        code: "destruction.bad_save",
+        path: SAVE_KEY.into(),
+        expected: expected.into(),
+        got,
+        hint: "Pass the text destruction2d::save wrote, unchanged.".into(),
+    }
+}
+
+/// Load text [`save`] wrote into destruction freshly [`start`]ed on the same scene, before
+/// its first tick. Refused, changing nothing, as [`Destruction2d::restore`] refuses, for
+/// text that is not lowercase hex, or without a running destruction
+/// (`destruction.no_dynamics`). Characters collide with the loaded pieces at once, and the
+/// pieces are drawn where they were saved from the next frame.
+pub fn load(res: &mut Resources, text: &str) -> Result<(), Issue> {
+    if !text.len().is_multiple_of(2) {
+        return Err(bad_text(
+            "an even number of hex digits",
+            format!("{} characters", text.len()),
+        ));
+    }
+    let digit = |c: u8| HEX.iter().position(|h| *h == c);
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    for (i, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else {
+            return Err(bad_text(
+                "lowercase hex digits",
+                format!("{:?} at byte {i}", String::from_utf8_lossy(pair)),
+            ));
+        };
+        // Both digits are below 16.
+        bytes.push(u8::try_from(hi * 16 + lo).map_err(|_| bad_text("hex", String::new()))?);
+    }
+    let record = DestructionSave::decode(&bytes)?;
+    let running = res.contains::<DynamicsWorld>() && res.contains::<Destruction2d>();
+    let (true, Some(mut sim), Some(mut d)) = (
+        running,
+        running.then(|| res.remove::<DynamicsWorld>()).flatten(),
+        running.then(|| res.remove::<Destruction2d>()).flatten(),
+    ) else {
+        return Err(Issue {
+            code: "destruction.no_dynamics",
+            path: "resources.Destruction2d".into(),
+            expected: "destruction started with destruction2d::start".into(),
+            got: "no running destruction".into(),
+            hint: "Start destruction after the scene loads, then load the save.".into(),
+        });
+    };
+    let out = d.restore(&mut sim, &record);
+    res.insert(sim);
+    res.insert(d);
+    out?;
+    engine_destruction_2d::runtime::publish_collision(res)
 }
 
 /// Draws destruction bodies each frame from the solver's poses ([`sync_destruction_sprites`]).
@@ -257,6 +335,7 @@ mod tests {
     use super::*;
     use crate::dynamics::Settings;
     use crate::scene_sdk::{ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument};
+    use engine_destruction::StructureId;
 
     fn source(pivot: Vec2, frame: SpriteRect) -> Source {
         Source {
@@ -370,6 +449,82 @@ mod tests {
         );
         sync_destruction_sprites(&mut world, &mut res);
         assert!(res.get::<DestructionSprites>().unwrap().drawn().is_empty());
+    }
+
+    #[test]
+    fn save_text_is_hex_of_the_record_and_bad_text_is_refused() {
+        let (mut world, mut res, ids, _) = wall(0.0);
+        assert_eq!(save(&res).unwrap(), None, "nothing running yet");
+        let err = load(&mut res, "").unwrap_err();
+        assert_eq!(err.code, "destruction.bad_save");
+        start(&mut world, &mut res, &ids, None).unwrap();
+        let text = save(&res).unwrap().unwrap();
+        assert!(text.starts_with("5044523101"), "PDR1 version 1: {text}");
+        for (bad, got) in [
+            (&text[1..], "characters"),
+            (&text.to_uppercase()[..], "at byte"),
+            ("zz", "at byte 0"),
+        ] {
+            let err = load(&mut res, bad).unwrap_err();
+            assert_eq!(err.code, "destruction.bad_save");
+            assert!(err.got.contains(got), "{err:?}");
+        }
+        load(&mut res, &text).unwrap();
+        // Without a running destruction, nothing to load into, and nothing is lost.
+        let mut res = Resources::default();
+        res.insert(DynamicsWorld::new(Settings::default()).unwrap());
+        let err = load(&mut res, &text).unwrap_err();
+        assert_eq!(err.code, "destruction.no_dynamics");
+        assert!(res.contains::<DynamicsWorld>());
+    }
+
+    /// The text rides in a game save's state through `engine_save`'s archive bytes.
+    #[cfg(feature = "save")]
+    #[test]
+    fn save_text_round_trips_through_an_engine_save_archive() {
+        use engine_save::{SaveArchive, SaveHeader, WorldSnapshot};
+        let (mut world, mut res, ids, _) = wall(0.0);
+        start(&mut world, &mut res, &ids, None).unwrap();
+        let structure = StructureId(*ids.keys().next().unwrap());
+        res.get_mut::<Destruction2d>()
+            .unwrap()
+            .hit(
+                structure,
+                engine_destruction::journal::DamageKind::Explosive,
+                60_000.0,
+                [140.0, 150.0],
+                1,
+            )
+            .unwrap();
+        for _ in 0..10 {
+            res.get_mut::<DynamicsWorld>().unwrap().step();
+            engine_destruction_2d::runtime::step_destruction(&mut world, &mut res);
+        }
+        let text = save(&res).unwrap().unwrap();
+        let archive = SaveArchive {
+            header: SaveHeader {
+                game_id: "breaking-wall".into(),
+                game_version: "1".into(),
+                schema_version: 1,
+                label: "mid-blast".into(),
+                saved_unix_seconds: 0,
+            },
+            world: WorldSnapshot {
+                ticks: 10,
+                active_area: "yard".into(),
+                state: serde_json::json!({ SAVE_KEY: text }),
+                areas: Default::default(),
+            },
+            thumbnail: None,
+        };
+        let back = SaveArchive::decode(&archive.encode().unwrap()).unwrap();
+        let loaded = back.world.state[SAVE_KEY].as_str().unwrap();
+        let (mut world, mut res2, ids, _) = wall(0.0);
+        start(&mut world, &mut res2, &ids, None).unwrap();
+        load(&mut res2, loaded).unwrap();
+        assert_eq!(save(&res2).unwrap().unwrap(), text);
+        let summary = |r: &Resources| r.get::<Destruction2d>().unwrap().summary();
+        assert_eq!(summary(&res2), summary(&res));
     }
 
     #[test]

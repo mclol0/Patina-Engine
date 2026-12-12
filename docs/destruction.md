@@ -239,9 +239,21 @@ The Phase 0 corner-pillar house is in the tests.
   - Engine unit tests: the crop maths, a rotated destructible keeping its sprite, and the refusal without dynamics.
 - **Studio and MCP:** Play and `debug_session` run this runtime and draw its bodies as coloured boxes (`capture`, physics gizmos). They do not yet draw the art crops.
 
+**Game saves (`PDR1`):** a running `Destruction2d` saves as one record, `DestructionSave`: the runtime's tick and journal position, then each structure's save diff (`PDS1`) and side-view record (`PDV1`), by ascending structure ID. Fixed-width little-endian, `u32` length prefixes, bounded by the bytes present.
+- **In a game:** `destruction2d::save(res)` gives the record as lowercase hex text. A game stores it in its `engine_save` `WorldSnapshot::state` under `destruction2d::SAVE_KEY` (`"engine.destruction_2d"`). To load, start the same scene, call `destruction2d::start`, then `destruction2d::load(res, text)` before the first tick. Characters collide with the loaded pieces at once.
+- **All or nothing:** every structure's diff is applied to a copy and every view record is checked before anything changes. Refusals:
+  - `destruction.bad_save`: a runtime that has stepped or been hit, an unknown, repeated or mismatched structure, a malformed, truncated or trailing record, another version, or text that is not lowercase hex;
+  - each diff's and view's own codes (`destruction.diff_mismatch`, `destruction.bad_view_save`, `destruction.out_of_range_2d`, ...).
+- **What is not saved:** the recent-events list for inspectors, and solver contact caches. A section saved mid-fall continues deterministically but not bit for bit as the unsaved run; settled rubble and standing pieces are exact. Stress cues return with the first analysis after loading, on the next tick, and a sagging joint gives way on the tick it would have.
+- **Proof:**
+  - `tests/runtime_save.rs`, native and wasip1. A wall saved mid-collapse loads into a fresh world with identical bodies, tick and journal, and saves back to the same bytes. Two loads continue identically and settle like the unsaved game, pinned across targets. A settled ruin reloads exactly. Refusals change nothing. The container layout is written out by hand.
+  - Mutations (diff, views or journal digest not restored) fail.
+  - The `breaking_wall` test saves mid-blast and loads into a fresh game: every brick is drawn where it was saved, and it lands like the unsaved game.
+  - An engine test carries the text through `SaveArchive` bytes.
+- **Studio and MCP:** neither has game-save slots for Play sessions, so this is not GUI-only. MCP's `save_archive` reads and edits archives carrying this state like any other game state.
+
 **Not done yet:**
 - debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
-- game saves through `engine_save` carrying the save diff and side-view record;
 - art crops in Studio's Play view and MCP's `capture`.
 
 ## Command shapes (Studio and MCP)

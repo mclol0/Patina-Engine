@@ -307,4 +307,39 @@ mod tests {
             "the blast threw {thrown} bricks clear of the wall"
         );
     }
+
+    #[test]
+    fn a_game_saved_mid_blast_loads_into_a_fresh_game_and_lands_the_same_way() {
+        let mut app = game();
+        frames(&mut app, 30);
+        app.resources.get_mut::<Wall>().unwrap().charge = true;
+        frames(&mut app, 12);
+        let falling = app.resources.get::<Destruction2d>().unwrap().summary()[0].falling;
+        assert!(falling > 0, "bricks are in the air when saved");
+        let text = destruction2d::save(&app.resources).unwrap().unwrap();
+        let at_save = drawn(&app);
+
+        // A fresh game, started on the same scene, loads the save before its first tick.
+        let load = || {
+            let mut app = game();
+            destruction2d::load(&mut app.resources, &text).unwrap();
+            destruction2d::sync_destruction_sprites(&mut app.world, &mut app.resources);
+            app
+        };
+        let (mut a, mut b) = (load(), load());
+        assert_eq!(drawn(&a), at_save, "every brick drawn where it was saved");
+        frames(&mut a, 600);
+        frames(&mut b, 600);
+        frames(&mut app, 600);
+        assert_eq!(drawn(&a), drawn(&b), "two loads land the same way");
+        let summary = |app: &App| app.resources.get::<Destruction2d>().unwrap().summary();
+        assert_eq!(
+            summary(&a),
+            summary(&app),
+            "and match the game that was never saved"
+        );
+        // Loading twice, or into a game that has started playing, is refused.
+        let err = destruction2d::load(&mut a.resources, &text).unwrap_err();
+        assert_eq!(err.code, "destruction.bad_save");
+    }
 }

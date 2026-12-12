@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-52.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52). Next: game saves through `engine_save`.
+- **Current: destruction Phase 1 (hub #2587), items 42-53.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -592,6 +592,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Locally also Firefox 159 WebGPU and WebGL2, and WebKit 27.2 WebGL2, all pass. WebKit WebGPU is unavailable (WebKitGTK offers none, wgpu selects GL).
     - **Not yet:** art crops in Studio's Play view and MCP's `capture` (both draw the same bodies as boxes); game saves.
     - **Next:** game saves through `engine_save` with `SaveDiff` and `SideViewSave`.
+53. **Destruction 2D A: game saves (hub #2587).**
+    - **Runtime record (`PDR1`, `DestructionSave`):** the runtime's tick and journal position, plus each structure's `PDS1` diff and `PDV1` view record. `Destruction2d::save` and `restore` check everything before changing anything. `StructureSet::apply_diff` loads a diff into a running set.
+    - **Games:** `destruction2d::save` and `load` move it as hex text, which a game stores in its `engine_save` state under `SAVE_KEY`. Loading is refused once a game has stepped or been hit.
+    - **Proof:**
+      - `tests/runtime_save.rs`, native and wasip1. Mid-collapse and settled saves reload with the same bodies, tick and journal and save back to the same bytes. Continuations are pinned across targets. Refusals change nothing. The layout is written out by hand.
+      - Mutations fail.
+      - The `breaking_wall` save-mid-blast test, and an engine test through `SaveArchive` bytes.
+    - **Not saved:** inspector recent events and solver contact caches (mid-fall continuation is deterministic, not bit for bit the unsaved run).
+    - **Next:** check in with Peter. The 2D A rendering and saves slices are done. Open candidates: art crops in Studio Play and MCP `capture`, and an engine blast impulse for explosives.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
