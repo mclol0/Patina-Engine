@@ -13,13 +13,13 @@ use engine_scene::preview::{ASSET_MISSING, ASSET_TOO_LARGE};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const FILE_CAP: u64 = 64 << 20;
+pub(super) const FILE_CAP: u64 = 64 << 20;
 const MATERIAL_CAP: u64 = 64 << 10;
 pub(super) const BELL: &str = "audio/bell.ogg";
-const SPARK: &str = "fx/spark.png";
-const INK: &str = "materials/ink.material.json";
+pub(super) const SPARK: &str = "fx/spark.png";
+pub(super) const INK: &str = "materials/ink.material.json";
 const BIG_SHADER: &str = "shaders/big.wgsl";
-const NOISE: &str = "art/noise.png";
+pub(super) const NOISE: &str = "art/noise.png";
 const WATER: &str = include_str!("../../../../testdata/materials/water.material.json");
 const SHADER: &str = include_str!("../../../../testdata/materials/water.wgsl");
 

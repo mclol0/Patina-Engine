@@ -407,6 +407,8 @@ mod sound_sidecars;
 mod structure_files;
 #[path = "cases/uncompilable_script.rs"]
 mod uncompilable_script;
+#[path = "cases/unreadable_files.rs"]
+mod unreadable_files;
 
 #[path = "cases/save_unknown_keys.rs"]
 mod save_unknown_keys;
