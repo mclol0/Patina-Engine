@@ -338,6 +338,59 @@ mod tests {
     }
 
     #[test]
+    fn studios_play_walker_stops_at_a_standing_destructible_like_mcps_characters() {
+        // Find where the sample's player starts, then stand a wall 24 px to its right.
+        let mut probe = StudioState::new_with_sample();
+        probe.start_play().unwrap();
+        let pie = probe.pie.as_ref().unwrap();
+        let start = pie
+            .session
+            .world()
+            .get::<&Transform>(pie.player_entity)
+            .unwrap()
+            .xy();
+        probe.stop_play();
+        let (mut studio, wall) = walled();
+        let ts = studio.doc.tile_size.max(1) as f32;
+        let face = start.x + ts * 0.5 + 24.0;
+        let record = studio.doc.entities.get_mut(&wall).unwrap();
+        record.components.insert(
+            "engine.transform".to_owned(),
+            json!({"xy": [face + 64.0, start.y + ts * 0.5 + 32.0]}),
+        );
+        studio.start_play().unwrap();
+        let pie = studio.pie.as_ref().unwrap();
+        let space = pie
+            .session
+            .app
+            .resources
+            .get::<engine_ecs::physics2d::CollisionWorld2d>()
+            .unwrap();
+        assert_eq!(
+            space
+                .statics(engine_destruction_2d::runtime::COLLISION_LAYER)
+                .len(),
+            210,
+            "Play publishes the wall's bricks"
+        );
+        for _ in 0..60 {
+            studio.step_play(1.0 / 60.0, Vec2::X);
+        }
+        let pie = studio.pie.as_ref().unwrap();
+        let end = pie
+            .session
+            .world()
+            .get::<&Transform>(pie.player_entity)
+            .unwrap()
+            .xy();
+        assert!(end.x > start.x, "the player walked: {start} -> {end}");
+        assert!(
+            end.x + ts * 0.5 < face,
+            "and stopped at the wall's face {face}: {end}"
+        );
+    }
+
+    #[test]
     fn hits_in_play_are_journaled_and_a_fresh_studio_replays_the_wall_coming_down() {
         let (mut live, wall) = walled();
         let folder = std::env::temp_dir().join(format!(

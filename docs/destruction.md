@@ -180,6 +180,17 @@ The Phase 0 corner-pillar house is in the tests.
   - The ground-floor columns stand among the rubble.
   - Mutation checks: removing the energy floor or the energy split fails tests.
 
+**Characters and rubble:** standing pieces, waiting sections and settled rubble are published to the `CollisionWorld2d` static layer `COLLISION_LAYER` ("DEST").
+- **Who collides:** kinematic characters (`Character2d`), `move_and_slide`, overlaps and raycasts all collide with them, so a character can walk up to the wall, stand on it and climb its rubble.
+- **Shape:** tilted rubble is published as its axis-aligned bounds. Falling sections are left out while they move.
+- **When:** `publish_collision` runs when a session starts, and `step_destruction` republishes only when a body changed (`SideView2d::changes`). There are at most 65,536 boxes; past that it is refused with `destruction.too_many_boxes`.
+- **Studio and MCP:** Studio's Play walker is blocked by the same boxes as MCP's `debug_session` movement.
+- **Proof:**
+  - the `engine_ecs` static-layer test: a walk is blocked at a step, then the character jumps and stands on it;
+  - the runtime test: the wall blocks a walker, rubble is republished after the collapse, and a dropped character lands on it;
+  - the MCP test: a runner gets `collision_blocked` at the wall's face;
+  - the Studio test: the Play walker stops at the face. Mutation-checked.
+
 **Running it, in Studio and over MCP:** `engine_destruction_2d::runtime` (feature `ecs`) is the one runtime both use.
 - **Standing:** `Destruction2d::build` stands every `engine.destructible` with a transform, at the entity's position. It is cooked from its recipe or read from its structure file. Destructibles that cannot stand are listed with their findings (`skipped`); the session still starts.
 - **Each fixed tick:** `step_destruction` runs after `step_dynamics`. It settles sleeping sections, analyses within budget, fails overloaded joints and drops loose sections. It does nothing without a destructible.
@@ -200,7 +211,6 @@ The Phase 0 corner-pillar house is in the tests.
 **Not done yet:**
 - debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
 - stress cues and sag;
-- rubble as character collision (climbable);
 - rendering, and the save diff for bodies.
 
 ## Command shapes (Studio and MCP)

@@ -3649,6 +3649,15 @@ impl StudioState {
                 }
                 session.app.resources.insert(engine_core::Time::new(60.0));
                 session.app.resources.insert(sim);
+                // The walker below collides with standing pieces and rubble.
+                if let Err(i) =
+                    engine_destruction_2d::runtime::publish_collision(&mut session.app.resources)
+                {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("Destruction collision: {} ({})", i.code, i.hint),
+                    );
+                }
             }
         }
 
@@ -3824,6 +3833,23 @@ impl StudioState {
             .map(|t| t.position.truncate())
             .unwrap_or(Vec2::ZERO);
 
+        // Standing destructible pieces and their rubble, as MCP's debug_session sees them.
+        #[cfg(not(target_family = "wasm"))]
+        let rubble: Vec<engine_ecs::physics2d::Aabb2d> = pie
+            .session
+            .app
+            .resources
+            .get::<engine_ecs::physics2d::CollisionWorld2d>()
+            .map(|space| {
+                space
+                    .statics(engine_destruction_2d::runtime::COLLISION_LAYER)
+                    .iter()
+                    .map(|c| c.bounds)
+                    .collect()
+            })
+            .unwrap_or_default();
+        #[cfg(target_family = "wasm")]
+        let rubble: Vec<engine_ecs::physics2d::Aabb2d> = Vec::new();
         let is_blocked = |candidate: Vec2| -> bool {
             let center = if is_ldtk_actor {
                 candidate
@@ -3850,6 +3876,13 @@ impl StudioState {
                         return true;
                     }
                 }
+            }
+            let c = center.as_dvec2();
+            if rubble
+                .iter()
+                .any(|b| b.min().cmple(c).all() && c.cmplt(b.max()).all())
+            {
+                return true;
             }
             solid_props
                 .iter()

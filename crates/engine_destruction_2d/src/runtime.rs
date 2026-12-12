@@ -11,13 +11,19 @@ use engine_core::{Entity, Resources, Transform, World};
 use engine_destruction::{
     Hit, Issue, JournalEvent, PieceId, Structure, StructureId, StructureSet, journal::DamageKind,
 };
+use engine_ecs::physics2d::{Aabb2d, Collider2d, CollisionKind, CollisionWorld2d};
 use engine_physics_rapier2d::DynamicsWorld;
 use engine_scene::destruction::{Destructible, Finding, cooked};
+use glam::Vec2;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
 /// Journal events [`Destruction2d::recent`] keeps for inspection.
 pub const RECENT_EVENTS: u32 = 64;
+
+/// The [`CollisionWorld2d`] static layer destruction publishes standing pieces and rubble
+/// to ("DEST"), so characters collide with, stand on and climb them.
+pub const COLLISION_LAYER: u32 = 0x4445_5354;
 
 /// A destructible that could not be stood, and why.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +59,8 @@ pub struct Destruction2d {
     journal_digest: u64,
     recent: VecDeque<JournalEvent>,
     skipped: Vec<Skipped>,
+    /// The views' change counters when collision was last published.
+    published: Option<Vec<u64>>,
 }
 
 impl Destruction2d {
@@ -74,6 +82,7 @@ impl Destruction2d {
             journal_digest: FNV_OFFSET,
             recent: VecDeque::new(),
             skipped: Vec::new(),
+            published: None,
         };
         for (&id, &e) in ids {
             let Ok(d) = world.get::<&Destructible>(e) else {
@@ -270,6 +279,41 @@ impl Destruction2d {
         Ok(out)
     }
 
+    /// Publish standing pieces and rubble to `space`'s [`COLLISION_LAYER`] if they changed
+    /// since the last publish. Returns whether it published.
+    pub fn publish_collision(
+        &mut self,
+        sim: &DynamicsWorld,
+        space: &mut CollisionWorld2d,
+    ) -> Result<bool, Issue> {
+        let now: Vec<u64> = self.views.values().map(SideView2d::changes).collect();
+        if self.published.as_ref() == Some(&now) {
+            return Ok(false);
+        }
+        let boxes: Vec<Collider2d> = self
+            .views
+            .values()
+            .flat_map(|v| v.static_boxes(sim))
+            .filter_map(|[x0, y0, x1, y1]| {
+                Aabb2d::new(Vec2::new(x0, y0), Vec2::new(x1, y1)).map(|bounds| Collider2d {
+                    bounds,
+                    kind: CollisionKind::Solid,
+                })
+            })
+            .collect();
+        space
+            .set_statics(COLLISION_LAYER, boxes)
+            .map_err(|e| Issue {
+                code: "destruction.too_many_boxes",
+                path: "collision".into(),
+                expected: "at most 65,536 standing boxes in one world".into(),
+                got: e,
+                hint: "Cook fewer, larger pieces, or let rubble settle into fewer sections.".into(),
+            })?;
+        self.published = Some(now);
+        Ok(true)
+    }
+
     /// A digest of the journal and of every destruction body's pose, for replays.
     #[must_use]
     pub fn digest(&self, sim: &DynamicsWorld) -> u64 {
@@ -329,7 +373,7 @@ pub fn step_destruction(_world: &mut World, res: &mut Resources) {
     else {
         return;
     };
-    let out = match d.step(&mut sim) {
+    let mut out = match d.step(&mut sim) {
         Ok(events) => DestructionEvents {
             events,
             issue: None,
@@ -339,7 +383,28 @@ pub fn step_destruction(_world: &mut World, res: &mut Resources) {
             issue: Some(issue),
         },
     };
+    let space = res.get_or_insert_default::<CollisionWorld2d>();
+    if let Err(issue) = d.publish_collision(&sim, space) {
+        out.issue.get_or_insert(issue);
+    }
     res.insert(out);
     res.insert(d);
     res.insert(sim);
+}
+
+/// Publish destruction's standing pieces and rubble to the world's [`CollisionWorld2d`]
+/// now, before the first fixed tick, so characters collide with them from tick one. Hosts
+/// call this right after inserting [`Destruction2d`]; [`step_destruction`] keeps it current.
+pub fn publish_collision(res: &mut Resources) -> Result<(), Issue> {
+    if !(res.contains::<DynamicsWorld>() && res.contains::<Destruction2d>()) {
+        return Ok(());
+    }
+    let (Some(sim), Some(mut d)) = (res.remove::<DynamicsWorld>(), res.remove::<Destruction2d>())
+    else {
+        return Ok(());
+    };
+    let out = d.publish_collision(&sim, res.get_or_insert_default::<CollisionWorld2d>());
+    res.insert(d);
+    res.insert(sim);
+    out.map(|_| ())
 }

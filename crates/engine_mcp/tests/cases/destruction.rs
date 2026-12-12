@@ -527,6 +527,18 @@ fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a
             components: Default::default(),
         },
     );
+    // A runner on the ground, left of the wall (its face is at x 96).
+    let runner = doc.allocate_entity_id();
+    let mut legs = std::collections::BTreeMap::new();
+    legs.insert("engine.transform".to_owned(), json!({"xy": [60.0, 100.0]}));
+    doc.entities.insert(
+        runner,
+        EntityRecord {
+            id: runner,
+            prefab: None,
+            components: legs,
+        },
+    );
     doc.save_to_path(&root.path().join("map.scene.json"))
         .unwrap();
     let e = id.0.to_string();
@@ -704,6 +716,25 @@ fn a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a
     );
     assert_eq!(verified["verified"], true, "{verified}");
     assert_eq!(verified["state_digest"], digest);
+
+    // The standing wall blocks characters: the runner walks right and stops at its face.
+    let run = c.call(
+        "debug_session",
+        json!({"op":"step","ticks":30,"entity":runner.0.to_string(),"movement":[1.0,0.0]}),
+        true,
+    );
+    let blocked = run["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["kind"] == "collision_blocked")
+        .unwrap_or_else(|| panic!("{run}"));
+    assert_eq!(blocked["blocked_x"], true);
+    let x = blocked["position"][0].as_f64().unwrap();
+    assert!(
+        (x + 14.0 - 96.0).abs() < 0.5,
+        "stopped at the face: {blocked}"
+    );
 
     // None of it touched the authored scene: the debugger's actions are audited, not undoable.
     c.call("debug_session", json!({"op":"stop"}), true);

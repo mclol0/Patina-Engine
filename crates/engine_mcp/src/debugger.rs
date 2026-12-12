@@ -27,7 +27,9 @@ use engine_debug::{
     replay::{self, DIGEST_INTERVAL, JournalWriter, ReplayGame, SessionHeader, canonical_digest},
 };
 use engine_destruction::{StructureId, journal::DamageKind};
-use engine_destruction_2d::runtime::{Destruction2d, DestructionEvents, step_destruction};
+use engine_destruction_2d::runtime::{
+    Destruction2d, DestructionEvents, publish_collision, step_destruction,
+};
 use engine_ecs::physics2d::{
     Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
 };
@@ -206,6 +208,9 @@ impl IsolatedSim {
                 preview.app.resources.insert(destruction);
             }
             preview.app.resources.insert(sim);
+            // Characters collide with standing pieces and rubble from the first tick.
+            publish_collision(&mut preview.app.resources)
+                .map_err(|i| format!("{}: {} ({})", i.code, i.got, i.hint))?;
         }
         attach_scene_collision_tiles(doc, preview.world_mut());
         step_physics2d(&mut preview.app.world, &mut preview.app.resources);

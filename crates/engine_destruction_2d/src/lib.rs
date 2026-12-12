@@ -128,6 +128,8 @@ pub struct SideView2d {
     rubble: BTreeMap<String, (CompoundBody2d, Vec<PieceId>)>,
     /// Each structural piece's joint contacts, metres.
     joints: BTreeMap<PieceId, Vec<[f64; 3]>>,
+    /// Bumped whenever a body changes kind, so hosts republish collision only then.
+    changes: u64,
     /// Falling sections' velocities after the previous step: pixels and radians per second.
     speed: BTreeMap<String, ([f32; 2], f32)>,
 }
@@ -194,6 +196,7 @@ impl SideView2d {
             rubble: BTreeMap::new(),
             joints: BTreeMap::new(),
             speed: BTreeMap::new(),
+            changes: 0,
         };
         for b in &def.bonds {
             for p in [b.a, b.b] {
@@ -329,6 +332,36 @@ impl SideView2d {
             .map(|(_, id)| id)
     }
 
+    /// A counter that changes whenever a body is added, removed or changes kind. Static
+    /// geometry ([`Self::static_boxes`]) can only differ when it has changed.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// The axis-aligned pixel bounds, `[min_x, min_y, max_x, max_y]`, of every box that holds
+    /// still: intact and waiting pieces, and settled rubble, in [`Self::bodies`] order. A
+    /// character controller stands on and climbs these; tilted rubble gives its bounds.
+    #[must_use]
+    pub fn static_boxes(&self, world: &DynamicsWorld) -> Vec<[f32; 4]> {
+        let mut out = Vec::new();
+        for body in self.bodies(world) {
+            if body.state == PieceState::Falling {
+                continue;
+            }
+            let (s, c) = body.rotation.sin_cos();
+            for b in &body.boxes {
+                let ox = b.offset[0] * c - b.offset[1] * s;
+                let oy = b.offset[0] * s + b.offset[1] * c;
+                let hx = (b.half[0] * c).abs() + (b.half[1] * s).abs();
+                let hy = (b.half[0] * s).abs() + (b.half[1] * c).abs();
+                let (x, y) = (body.position[0] + ox, body.position[1] + oy);
+                out.push([x - hx, y - hy, x + hx, y + hy]);
+            }
+        }
+        out
+    }
+
     /// Every body this view has in `world` now, intact pieces first, by ID.
     #[must_use]
     pub fn bodies(&self, world: &DynamicsWorld) -> Vec<DrawBody> {
@@ -416,6 +449,7 @@ impl SideView2d {
             }
             let mut island = island.clone();
             island.sort_unstable();
+            self.changes = self.changes.wrapping_add(1);
             if self.cap == Some(0) {
                 for p in &island {
                     world.remove(&self.piece_body(*p));
@@ -455,6 +489,7 @@ impl SideView2d {
                 .spawn_compound(&body, pose.position, pose.rotation)
                 .map_err(|e| solver_refused(&id, e))?;
             world.set_fixed_pair_contacts(&id, false);
+            self.changes = self.changes.wrapping_add(1);
             for p in &pieces {
                 self.state.insert(*p, PieceState::Rubble);
             }
@@ -465,6 +500,7 @@ impl SideView2d {
                 break;
             };
             self.fall(world, &island)?;
+            self.changes = self.changes.wrapping_add(1);
         }
         self.speed = self
             .falling

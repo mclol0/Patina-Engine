@@ -169,3 +169,73 @@ fn the_same_blows_give_the_same_digest_on_every_target() {
 }
 /// Pinned from native x86_64; `wasm32-wasip1` must give the same.
 const RUNTIME_DIGEST: u64 = 0x9411_ad0c_fed8_f49b;
+
+#[test]
+fn characters_collide_with_the_standing_wall_and_stand_on_its_rubble() {
+    use engine_destruction_2d::runtime::{COLLISION_LAYER, publish_collision};
+    use engine_ecs::physics2d::{Aabb2d, CollisionWorld2d};
+    use glam::Vec2;
+    let (mut world, ids, mut sim) = scene();
+    let d = Destruction2d::build(&world, &ids, &mut sim, None);
+    let mut res = Resources::default();
+    res.insert(sim);
+    res.insert(d);
+    publish_collision(&mut res).unwrap();
+    let boxes = |res: &Resources| {
+        res.get::<CollisionWorld2d>()
+            .unwrap()
+            .statics(COLLISION_LAYER)
+            .len()
+    };
+    assert_eq!(boxes(&res), 210, "every standing brick");
+    // A 16 px character walking right along the ground stops at the wall's face (x 256).
+    let walker = Aabb2d::new(Vec2::new(200.0, 180.0), Vec2::new(216.0, 196.0)).unwrap();
+    let space = res.get::<CollisionWorld2d>().unwrap();
+    let moved = space.move_and_slide(walker, Vec2::new(200.0, 0.0), None);
+    assert!((moved.applied.x - 40.0).abs() < 1e-3, "{:?}", moved.applied);
+    assert!(moved.contacts[0].is_some());
+
+    // Knock the middle out; once everything settles, the rubble is published in its place.
+    for tick in 0..900 {
+        if (30..33).contains(&tick) {
+            res.get_mut::<Destruction2d>()
+                .unwrap()
+                .hit(StructureId(5), DamageKind::Melee, 400.0, [320.0, 168.0], 9)
+                .unwrap();
+        }
+        res.get_mut::<DynamicsWorld>().unwrap().step();
+        step_destruction(&mut world, &mut res);
+    }
+    let d = res.get::<Destruction2d>().unwrap();
+    let view = d.view(StructureId(5)).unwrap();
+    assert!(view.rubble() > 0);
+    let sim = res.get::<DynamicsWorld>().unwrap();
+    let expected: usize = d
+        .bodies(sim)
+        .iter()
+        .filter(|b| b.state != PieceState::Falling)
+        .map(|b| b.boxes.len())
+        .sum();
+    assert_eq!(
+        boxes(&res),
+        expected,
+        "republished: standing bricks plus rubble"
+    );
+    // Dropped from above the wall, a character lands on top of it, not through it.
+    let space = res.get::<CollisionWorld2d>().unwrap();
+    let falling = Aabb2d::new(Vec2::new(312.0, 40.0), Vec2::new(328.0, 56.0)).unwrap();
+    let landed = space.move_and_slide(falling, Vec2::new(0.0, 400.0), None);
+    assert!(landed.contacts[1].is_some(), "it lands on something");
+    assert!(
+        landed.applied.y < 200.0 - 56.0,
+        "above the ground: {:?}",
+        landed.applied
+    );
+    // Nothing changed, so nothing is republished.
+    let (sim, mut d) = (
+        res.remove::<DynamicsWorld>().unwrap(),
+        res.remove::<Destruction2d>().unwrap(),
+    );
+    let space = res.get_mut::<CollisionWorld2d>().unwrap();
+    assert!(!d.publish_collision(&sim, space).unwrap());
+}

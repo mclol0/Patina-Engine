@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-47.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
+- **Current: destruction Phase 1 (hub #2587), items 42-48.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -537,7 +537,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Bounds: a 50 J floor, at most 16 hits per tick, and rubble and the ground absorb hits.
     - The runtime, so Studio's Play and `debug_session`, runs it after the solver step.
     - **Proof:** a toppled 11 m tower crushes the dollhouse roof; the roof pieces fall and break the floor (pancake); the ground-floor columns stand. Pinned native and wasip1. Earlier pins are unchanged, and mutations (no energy floor, no split) fail tests.
-    - **Next:** rubble as character collision (climbable), stress cues and sag, rendering, then the Rapier 3D gates.
+    - **Next:** see item 48.
+48. **Destruction 2D A: characters collide with standing pieces and climb rubble (hub #2587).**
+    - `CollisionWorld2d` gains persistent static layers (`set_statics`, `ColliderId::Static`, at most 65,536 boxes).
+    - The destruction runtime publishes intact, waiting and rubble boxes to layer `COLLISION_LAYER` at session start and whenever a body changes. Characters, `move_and_slide`, overlaps and raycasts see them.
+    - Studio's Play walker checks the same boxes.
+    - **Proof:** the `engine_ecs` test (blocked at a step, jump, stand on it), the runtime test (wall blocks; rubble republished; a dropped character lands), the MCP runner's `collision_blocked` at the face, and the Studio walker stopping at the face. Mutation-checked.
+    - **Next:** stress cues and sag, rendering, then the Rapier 3D gates.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
