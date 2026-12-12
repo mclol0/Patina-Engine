@@ -1,0 +1,871 @@
+//! Solver-independent instanced 3D destruction debris batching, LOD selection, and zero-allocation
+//! steady-state staging pool for [`crate::Renderer3d`].
+//!
+//! # Phase 0 Seam Contract (for `engine_destruction`)
+//!
+//! This module intentionally contains **NO physics solver, NO `rapier3d`, NO fracture library, and
+//! NO competing destruction graph/data model**. It defines only the minimal render-facing input
+//! seam so an external destruction runtime (e.g. `engine_destruction`) can feed chunk transforms
+//! cleanly into Patina's lean 3D renderer:
+//!
+//! - **Classes ([`DebrisClass3d`]):** `StructuralPiece`, `SettledRubble`, and `CosmeticShard` are
+//!   kept strictly separate. Under budget pressure, `CosmeticShard` chunks are dropped FIRST;
+//!   `StructuralPiece` chunks are never sacrificed to satisfy cosmetic counters.
+//! - **Per-chunk input ([`DebrisChunkInput3d`]):**
+//!   - `stable_piece_id: u64` (opaque stable ID from cooked destruction asset/journal)
+//!   - `class: DebrisClass3d`
+//!   - `material_slot: u16` (`0..MAX_DEBRIS_MATERIAL_SLOTS`, indexing [`DebrisMaterialEntry3d`])
+//!   - `position_world: [f64; 3]` (camera-relative `f64` exact at `+100 km`)
+//!   - `rotation_quat: [f32; 4]` (`[x, y, z, w]` full 3D tumbling orientation)
+//!   - `scale: [f32; 3]`
+//!   - `tint: [f32; 3]` (linear RGB multiplier, e.g. scorch/soot darkening)
+//!   - `bounding_radius_local: f32` (conservative local sphere radius for frustum culling)
+//! - **Per-material entry ([`DebrisMaterialEntry3d`]):**
+//!   - `material: Material3d` (standard PBR or Cel material, textures, clearcoat, etc.)
+//!   - `lod0_mesh: MeshHandle3d` (near detailed fractured piece mesh)
+//!   - `lod1_mesh: MeshHandle3d` (far simplified rubble/box mesh)
+//! - **Hard budgets ([`DebrisBudget3d`]):**
+//!   - `DebrisBudget3d::desktop_webgpu()` targets Patina destruction plan section 7 (`< 50` added
+//!     draws for a 1,024-chunk reference collapse).
+//!   - `DebrisBudget3d::webgl2_compat()` targets the WebGL2 / weak-device tier (`< 30` added draws,
+//!     half-tier chunk caps, zero compute assumption).
+//! - **Zero cost when disabled or empty:** when `!budget.enabled` or `chunks.is_empty()`,
+//!   [`crate::Renderer3d`] allocates zero GPU buffers, issues zero draw calls, and produces
+//!   bit-identical pixels to non-destruction scenes.
+
+use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::camera3d::Camera3d;
+use crate::culling::FrustumPlanes3d;
+use crate::geometry::{MeshData3d, Vertex3d, generate_box};
+use crate::renderer3d::{InstanceGpu3d, Material3d, MeshHandle3d};
+
+/// Hard cap on total debris chunk instances uploaded in one persistent GPU vertex buffer (`2,048`).
+pub const MAX_DEBRIS_CHUNKS_3D: u32 = 2_048;
+/// Hard cap on distinct debris material slots in one collapse scene (`8` materials × `2` LODs = `16` buckets).
+pub const MAX_DEBRIS_MATERIAL_SLOTS_3D: u32 = 8;
+/// Total `(material_slot, lod)` instanced draw buckets (`8 × 2 = 16`).
+pub const MAX_DEBRIS_BUCKETS_3D: usize = 16;
+
+/// Three strictly separated destruction debris lifecycle classes (never merged into one pool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DebrisClass3d {
+    /// Authoritative detached/falling gameplay structural piece (highest render & shadow priority).
+    StructuralPiece,
+    /// Frozen/settled static rubble chunk (medium priority; transitions to LOD1 at distance).
+    SettledRubble,
+    /// Local-only visual shard/chip (lowest priority; cut FIRST under budget pressure, no shadows).
+    CosmeticShard,
+}
+
+/// Solver-independent per-chunk render transform and class record.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DebrisChunkInput3d {
+    /// Opaque stable piece identifier from the destruction runtime / journal.
+    pub stable_piece_id: u64,
+    /// Debris lifecycle class governing culling, shadow eligibility, and budget shedding order.
+    pub class: DebrisClass3d,
+    /// Zero-based material index into the submitted `&[DebrisMaterialEntry3d]` slice (`0..8`).
+    pub material_slot: u16,
+    /// World-space chunk center in `f64` meters (camera-relative safe at `+100 km`).
+    pub position_world: [f64; 3],
+    /// Unit orientation quaternion `[x, y, z, w]` for arbitrary 3D tumbling.
+    pub rotation_quat: [f32; 4],
+    /// Non-uniform local chunk scale `[sx, sy, sz]`.
+    pub scale: [f32; 3],
+    /// Linear RGB albedo tint multiplier (e.g. soot/scorch darkening `[1.0, 1.0, 1.0]` neutral).
+    pub tint: [f32; 3],
+    /// Conservative local-space bounding sphere radius before `scale` (meters).
+    pub bounding_radius_local: f32,
+}
+
+/// Material and dual-LOD mesh pair bound to one `material_slot` (`0..8`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DebrisMaterialEntry3d {
+    /// PBR or Cel shading material for chunks using this slot.
+    pub material: Material3d,
+    /// High-detail fractured mesh used when distance `<= budget.lod0_max_distance`.
+    pub lod0_mesh: MeshHandle3d,
+    /// Simplified low-poly mesh used for distant chunks (`> budget.lod0_max_distance`).
+    pub lod1_mesh: MeshHandle3d,
+}
+
+/// Tier-aware hard budgets and LOD distances for instanced destruction debris rendering.
+///
+/// Defaults to `enabled: false` (zero GPU allocations, zero passes, bit-identical output).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DebrisBudget3d {
+    /// Master enable switch (`false` by default -> strict zero-cost gate).
+    pub enabled: bool,
+    /// Maximum rendered `StructuralPiece` chunks per frame.
+    pub max_structural_chunks: u32,
+    /// Maximum rendered `SettledRubble` chunks per frame.
+    pub max_rubble_chunks: u32,
+    /// Maximum rendered `CosmeticShard` chunks per frame (cut FIRST under tight budgets).
+    pub max_cosmetic_chunks: u32,
+    /// Hard upper bound on combined Forward+ and Shadow debris draw calls (`< 50` WebGPU, `< 30` WebGL2).
+    pub max_total_draws: u32,
+    /// Camera distance threshold (meters) switching chunks from `lod0_mesh` to `lod1_mesh`.
+    pub lod0_max_distance: f32,
+    /// Camera distance beyond which `CosmeticShard` chunks are culled immediately.
+    pub cosmetic_cull_distance: f32,
+    /// Number of CSM directional shadow cascades (`0..=4`) receiving debris shadows (`2` desktop, `1` WebGL2).
+    pub shadow_cascade_count: u32,
+    /// Whether `SettledRubble` chunks cast directional shadows (structural always casts if `shadow_cascade_count > 0`).
+    pub shadow_cast_rubble: bool,
+    /// Whether `CosmeticShard` chunks cast directional shadows (`false` by default).
+    pub shadow_cast_cosmetic: bool,
+}
+
+impl Default for DebrisBudget3d {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_structural_chunks: 512,
+            max_rubble_chunks: 512,
+            max_cosmetic_chunks: 1_024,
+            max_total_draws: 48,
+            lod0_max_distance: 16.0,
+            cosmetic_cull_distance: 32.0,
+            shadow_cascade_count: 2,
+            shadow_cast_rubble: true,
+            shadow_cast_cosmetic: false,
+        }
+    }
+}
+
+impl DebrisBudget3d {
+    /// Desktop & WebGPU budget targeting Patina destruction plan section 7 (`< 50` added draws).
+    #[must_use]
+    pub const fn desktop_webgpu() -> Self {
+        Self {
+            enabled: true,
+            max_structural_chunks: 512,
+            max_rubble_chunks: 512,
+            max_cosmetic_chunks: 1_024,
+            max_total_draws: 48,
+            lod0_max_distance: 16.0,
+            cosmetic_cull_distance: 36.0,
+            shadow_cascade_count: 2,
+            shadow_cast_rubble: true,
+            shadow_cast_cosmetic: false,
+        }
+    }
+
+    /// WebGL2 / weak-device fallback budget targeting plan section 7 (`< 30` added draws, half caps,
+    /// zero compute assumption).
+    #[must_use]
+    pub const fn webgl2_compat() -> Self {
+        Self {
+            enabled: true,
+            max_structural_chunks: 256,
+            max_rubble_chunks: 256,
+            max_cosmetic_chunks: 256,
+            max_total_draws: 24,
+            lod0_max_distance: 11.0,
+            cosmetic_cull_distance: 22.0,
+            shadow_cascade_count: 1,
+            shadow_cast_rubble: false,
+            shadow_cast_cosmetic: false,
+        }
+    }
+}
+
+/// One contiguous hardware-instanced draw slice inside [`DebrisBatchPool3d`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DebrisDrawBucket3d {
+    /// Material entry index (`0..8`).
+    pub material_slot: u16,
+    /// `0` = LOD0 high-detail mesh, `1` = LOD1 simplified mesh.
+    pub lod: u8,
+    /// Starting instance index inside `visible_instances`.
+    pub visible_offset: u32,
+    /// Number of visible instances in this Forward+ draw call (`0` = skipped).
+    pub visible_count: u32,
+    /// Starting instance index inside `shadow_instances`.
+    pub shadow_offset: u32,
+    /// Number of shadow-casting instances in this Shadow draw call (`0` = skipped).
+    pub shadow_count: u32,
+}
+
+/// Telemetry produced by [`DebrisBatchPool3d::prepare_frame`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebrisPrepareReport3d {
+    /// Total chunks examined from input slice.
+    pub input_chunks: u32,
+    /// Rendered `StructuralPiece` instances.
+    pub structural_drawn: u32,
+    /// Rendered `SettledRubble` instances.
+    pub rubble_drawn: u32,
+    /// Rendered `CosmeticShard` instances.
+    pub cosmetic_drawn: u32,
+    /// `CosmeticShard` instances dropped due to cosmetic cap or cosmetic cull distance.
+    pub cosmetic_dropped: u32,
+    /// Non-cosmetic or cosmetic chunks rejected by camera frustum culling.
+    pub frustum_culled: u32,
+    /// Rendered instances using `lod0_mesh`.
+    pub lod0_drawn: u32,
+    /// Rendered instances using `lod1_mesh`.
+    pub lod1_drawn: u32,
+    /// Number of non-empty Forward+ instanced draw calls scheduled.
+    pub planned_forward_draws: u32,
+    /// Number of non-empty CSM shadow instanced draw calls scheduled (across active cascades).
+    pub planned_shadow_draws: u32,
+    /// Cumulative number of steady-state CPU buffer reallocations since pool creation (must stay `0`).
+    pub steady_state_reallocations: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct AcceptedChunkMeta {
+    bucket_idx: u8,
+    casts_shadow: bool,
+    input_idx: u32,
+}
+
+/// Pre-allocated, reusable CPU staging pool for zero-allocation steady-state debris batching.
+///
+/// Uses a deterministic 2-pass counting sort over fixed `MAX_DEBRIS_BUCKETS_3D = 16` buckets
+/// (`8 materials × 2 LODs`) so steady-state frames perform **zero heap allocations**.
+#[derive(Debug)]
+pub struct DebrisBatchPool3d {
+    capacity: usize,
+    visible_instances: Vec<InstanceGpu3d>,
+    shadow_instances: Vec<InstanceGpu3d>,
+    accepted: Vec<AcceptedChunkMeta>,
+    buckets: [DebrisDrawBucket3d; MAX_DEBRIS_BUCKETS_3D],
+    steady_state_reallocations: u64,
+}
+
+impl DebrisBatchPool3d {
+    /// Pre-allocates a reusable staging pool sized for `max_chunks` (clamped to [`MAX_DEBRIS_CHUNKS_3D`]).
+    #[must_use]
+    pub fn with_capacity(max_chunks: u32) -> Self {
+        let cap = usize::try_from(max_chunks.clamp(16, MAX_DEBRIS_CHUNKS_3D)).unwrap_or(2_048);
+        Self {
+            capacity: cap,
+            visible_instances: Vec::with_capacity(cap),
+            shadow_instances: Vec::with_capacity(cap),
+            accepted: Vec::with_capacity(cap),
+            buckets: [DebrisDrawBucket3d::default(); MAX_DEBRIS_BUCKETS_3D],
+            steady_state_reallocations: 0,
+        }
+    }
+
+    /// Maximum chunk capacity pre-allocated inside this staging pool.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Cumulative steady-state reallocation counter (guaranteed `0` when staying within `capacity`).
+    #[must_use]
+    pub const fn steady_state_reallocations(&self) -> u64 {
+        self.steady_state_reallocations
+    }
+
+    /// Packed visible `InstanceGpu3d` records sorted contiguously by `(material_slot, lod)`.
+    #[must_use]
+    pub fn visible_instances(&self) -> &[InstanceGpu3d] {
+        &self.visible_instances
+    }
+
+    /// Packed shadow-casting `InstanceGpu3d` records sorted contiguously by `(material_slot, lod)`.
+    #[must_use]
+    pub fn shadow_instances(&self) -> &[InstanceGpu3d] {
+        &self.shadow_instances
+    }
+
+    /// Prepared draw buckets (`MAX_DEBRIS_BUCKETS_3D = 16`).
+    #[must_use]
+    pub const fn buckets(&self) -> &[DebrisDrawBucket3d; MAX_DEBRIS_BUCKETS_3D] {
+        &self.buckets
+    }
+
+    /// Builds instanced draw buckets for one frame with zero steady-state heap allocations.
+    ///
+    /// - Enforces class separation (`StructuralPiece` -> `SettledRubble` -> `CosmeticShard`):
+    ///   cosmetic shards are ALWAYS shed first under tight budgets or distance limits.
+    /// - Frustum-culls chunks in camera-relative `f64` world space (`+100 km` bit-identical).
+    /// - Selects `LOD0` vs `LOD1` per chunk from camera distance.
+    /// - Enforces `budget.max_total_draws` hard ceiling (dropping shadow draws on LOD1/rubble first,
+    ///   then lowest-priority cosmetic/far buckets if ever needed).
+    pub fn prepare_frame(
+        &mut self,
+        camera: &Camera3d,
+        frustum: &FrustumPlanes3d,
+        material_count: usize,
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+        object_slot_base: u32,
+    ) -> DebrisPrepareReport3d {
+        let vis_cap_before = self.visible_instances.capacity();
+        let shd_cap_before = self.shadow_instances.capacity();
+        let acc_cap_before = self.accepted.capacity();
+
+        self.visible_instances.clear();
+        self.shadow_instances.clear();
+        self.accepted.clear();
+        for (idx, b) in self.buckets.iter_mut().enumerate() {
+            *b = DebrisDrawBucket3d {
+                material_slot: u16::try_from(idx >> 1).unwrap_or(0),
+                lod: u8::try_from(idx & 1).unwrap_or(0),
+                visible_offset: 0,
+                visible_count: 0,
+                shadow_offset: 0,
+                shadow_count: 0,
+            };
+        }
+
+        let mut report = DebrisPrepareReport3d {
+            input_chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
+            steady_state_reallocations: self.steady_state_reallocations,
+            ..DebrisPrepareReport3d::default()
+        };
+
+        let mat_cap = material_count.min(usize::try_from(MAX_DEBRIS_MATERIAL_SLOTS_3D).unwrap_or(8));
+        if !budget.enabled || chunks.is_empty() || mat_cap == 0 {
+            return report;
+        }
+
+        let lod0_dist_sq = budget.lod0_max_distance.max(0.5).powi(2);
+        let cos_dist_sq = budget.cosmetic_cull_distance.max(1.0).powi(2);
+        let hard_cap = self.capacity.min(usize::try_from(MAX_DEBRIS_CHUNKS_3D).unwrap_or(2_048));
+        let shadows_allowed = budget.shadow_cascade_count > 0;
+
+        // Pass 1: admit chunks in strict class priority order (Structural -> Rubble -> Cosmetic)
+        // so cosmetic shards can NEVER evict structural gameplay pieces!
+        let mut vis_counts = [0u32; MAX_DEBRIS_BUCKETS_3D];
+        let mut shd_counts = [0u32; MAX_DEBRIS_BUCKETS_3D];
+
+        for target_class in [
+            DebrisClass3d::StructuralPiece,
+            DebrisClass3d::SettledRubble,
+            DebrisClass3d::CosmeticShard,
+        ] {
+            let class_limit = match target_class {
+                DebrisClass3d::StructuralPiece => budget.max_structural_chunks,
+                DebrisClass3d::SettledRubble => budget.max_rubble_chunks,
+                DebrisClass3d::CosmeticShard => budget.max_cosmetic_chunks,
+            };
+            let mut class_admitted = 0u32;
+
+            for (raw_idx, chunk) in chunks.iter().enumerate() {
+                if chunk.class != target_class {
+                    continue;
+                }
+                let m_slot = usize::from(chunk.material_slot);
+                if m_slot >= mat_cap {
+                    continue;
+                }
+                let rel = camera.relative_position(chunk.position_world);
+                let dist_sq = rel.length_squared();
+                let max_scale = chunk.scale[0]
+                    .abs()
+                    .max(chunk.scale[1].abs())
+                    .max(chunk.scale[2].abs())
+                    .max(0.01);
+                let world_r = chunk.bounding_radius_local.max(0.05) * max_scale;
+
+                if !frustum.sphere_visible([rel.x, rel.y, rel.z], world_r) {
+                    report.frustum_culled = report.frustum_culled.saturating_add(1);
+                    continue;
+                }
+                if matches!(target_class, DebrisClass3d::CosmeticShard) && dist_sq > cos_dist_sq {
+                    report.cosmetic_dropped = report.cosmetic_dropped.saturating_add(1);
+                    continue;
+                }
+                if class_admitted >= class_limit || self.accepted.len() >= hard_cap {
+                    if matches!(target_class, DebrisClass3d::CosmeticShard) {
+                        report.cosmetic_dropped = report.cosmetic_dropped.saturating_add(1);
+                    }
+                    continue;
+                }
+
+                // Cosmetic shards always prefer LOD1 beyond half lod0 distance for speed.
+                let use_lod1 = match target_class {
+                    DebrisClass3d::CosmeticShard => dist_sq > (lod0_dist_sq * 0.35),
+                    DebrisClass3d::StructuralPiece | DebrisClass3d::SettledRubble => {
+                        dist_sq > lod0_dist_sq
+                    }
+                };
+                let lod_bit = usize::from(use_lod1);
+                let bucket_idx = (m_slot << 1) | lod_bit;
+                let casts_shadow = shadows_allowed
+                    && match target_class {
+                        DebrisClass3d::StructuralPiece => true,
+                        DebrisClass3d::SettledRubble => budget.shadow_cast_rubble && !use_lod1,
+                        DebrisClass3d::CosmeticShard => budget.shadow_cast_cosmetic,
+                    };
+
+                vis_counts[bucket_idx] = vis_counts[bucket_idx].saturating_add(1);
+                if casts_shadow {
+                    shd_counts[bucket_idx] = shd_counts[bucket_idx].saturating_add(1);
+                }
+
+                let Ok(input_idx) = u32::try_from(raw_idx) else {
+                    continue;
+                };
+                let Ok(b_u8) = u8::try_from(bucket_idx) else {
+                    continue;
+                };
+                self.accepted.push(AcceptedChunkMeta {
+                    bucket_idx: b_u8,
+                    casts_shadow,
+                    input_idx,
+                });
+                class_admitted = class_admitted.saturating_add(1);
+                match target_class {
+                    DebrisClass3d::StructuralPiece => {
+                        report.structural_drawn = report.structural_drawn.saturating_add(1);
+                    }
+                    DebrisClass3d::SettledRubble => {
+                        report.rubble_drawn = report.rubble_drawn.saturating_add(1);
+                    }
+                    DebrisClass3d::CosmeticShard => {
+                        report.cosmetic_drawn = report.cosmetic_drawn.saturating_add(1);
+                    }
+                }
+                if use_lod1 {
+                    report.lod1_drawn = report.lod1_drawn.saturating_add(1);
+                } else {
+                    report.lod0_drawn = report.lod0_drawn.saturating_add(1);
+                }
+            }
+        }
+
+        // Prefix sum bucket offsets into pre-allocated flat Vecs (zero allocations!).
+        let mut vis_total = 0u32;
+        let mut shd_total = 0u32;
+        let mut vis_cursors = [0usize; MAX_DEBRIS_BUCKETS_3D];
+        let mut shd_cursors = [0usize; MAX_DEBRIS_BUCKETS_3D];
+        for i in 0..MAX_DEBRIS_BUCKETS_3D {
+            self.buckets[i].visible_offset = vis_total;
+            self.buckets[i].visible_count = vis_counts[i];
+            vis_cursors[i] = usize::try_from(vis_total).unwrap_or(0);
+            vis_total = vis_total.saturating_add(vis_counts[i]);
+
+            self.buckets[i].shadow_offset = shd_total;
+            self.buckets[i].shadow_count = shd_counts[i];
+            shd_cursors[i] = usize::try_from(shd_total).unwrap_or(0);
+            shd_total = shd_total.saturating_add(shd_counts[i]);
+        }
+
+        let vis_total_usize = usize::try_from(vis_total).unwrap_or(0);
+        let shd_total_usize = usize::try_from(shd_total).unwrap_or(0);
+        self.visible_instances
+            .resize(vis_total_usize, InstanceGpu3d::default());
+        self.shadow_instances
+            .resize(shd_total_usize, InstanceGpu3d::default());
+
+        // Pass 2: scatter camera-relative f64 quaternion matrices straight into bucket slices!
+        for meta in &self.accepted {
+            let b_idx = usize::from(meta.bucket_idx);
+            let chunk = &chunks[usize::try_from(meta.input_idx).unwrap_or(0)];
+            let rel = camera.relative_position(chunk.position_world);
+            let q = Quat::from_array(chunk.rotation_quat);
+            let q_norm = if q.length_squared() > 1e-8 && q.is_finite() {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let s = Vec3::new(
+                chunk.scale[0].max(0.01),
+                chunk.scale[1].max(0.01),
+                chunk.scale[2].max(0.01),
+            );
+            let model = Mat4::from_scale_rotation_translation(s, q_norm, rel);
+            let obj_slot = object_slot_base.saturating_add(u32::from(chunk.material_slot));
+            let rec = InstanceGpu3d::batched_with_pick_id(
+                obj_slot,
+                u32::from(chunk.material_slot),
+                meta.input_idx,
+                model,
+                chunk.tint,
+            );
+            let vc = vis_cursors[b_idx];
+            if vc < self.visible_instances.len() {
+                self.visible_instances[vc] = rec;
+                vis_cursors[b_idx] = vc + 1;
+            }
+            if meta.casts_shadow {
+                let sc = shd_cursors[b_idx];
+                if sc < self.shadow_instances.len() {
+                    self.shadow_instances[sc] = rec;
+                    shd_cursors[b_idx] = sc + 1;
+                }
+            }
+        }
+
+        // Enforce hard draw-call ceiling (`budget.max_total_draws`) deterministically:
+        // shed LOD1 shadow buckets first, then LOD0 shadow buckets if needed.
+        let cascades = budget.shadow_cascade_count.min(4);
+        let mut fwd_draws = self
+            .buckets
+            .iter()
+            .filter(|b| b.visible_count > 0)
+            .count();
+        let mut shd_buckets = self
+            .buckets
+            .iter()
+            .filter(|b| b.shadow_count > 0)
+            .count();
+        let max_draws = usize::try_from(budget.max_total_draws).unwrap_or(48);
+        let casc_usize = usize::try_from(cascades).unwrap_or(0);
+        if fwd_draws + shd_buckets * casc_usize > max_draws && casc_usize > 0 {
+            // Drop LOD1 shadow buckets first (odd indices), then high-index LOD0 shadow buckets.
+            for pass_lod in [1u8, 0u8] {
+                for b in self.buckets.iter_mut().rev() {
+                    if fwd_draws + shd_buckets * casc_usize <= max_draws {
+                        break;
+                    }
+                    if b.lod == pass_lod && b.shadow_count > 0 {
+                        b.shadow_count = 0;
+                        shd_buckets = shd_buckets.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        // Final hard clamp on forward buckets if a caller set an extremely tiny `max_total_draws`.
+        if fwd_draws > max_draws {
+            for b in self.buckets.iter_mut().rev() {
+                if fwd_draws <= max_draws {
+                    break;
+                }
+                if b.visible_count > 0 {
+                    b.visible_count = 0;
+                    fwd_draws = fwd_draws.saturating_sub(1);
+                }
+            }
+        }
+
+        if self.visible_instances.capacity() > vis_cap_before
+            || self.shadow_instances.capacity() > shd_cap_before
+            || self.accepted.capacity() > acc_cap_before
+        {
+            self.steady_state_reallocations = self.steady_state_reallocations.saturating_add(1);
+        }
+
+        report.planned_forward_draws = u32::try_from(fwd_draws).unwrap_or(0);
+        report.planned_shadow_draws = u32::try_from(shd_buckets.saturating_mul(casc_usize)).unwrap_or(0);
+        report.steady_state_reallocations = self.steady_state_reallocations;
+        report
+    }
+}
+
+/// Generates a beveled, faceted 3D fractured masonry/concrete chunk mesh (`LOD0`) with outward
+/// CCW winding and orthonormal tangent vectors.
+#[must_use]
+pub fn generate_fractured_chunk_lod0(half_extents: [f32; 3]) -> MeshData3d {
+    // 14-vertex beveled octahedron-box hybrid (24 crisp faceted triangles -> authentic rubble silhouette)
+    let hx = half_extents[0].max(0.05);
+    let hy = half_extents[1].max(0.05);
+    let hz = half_extents[2].max(0.05);
+    let c = 0.72;
+    let pts: [[f32; 3]; 14] = [
+        [0.0, hy, 0.0],               // 0 top apex
+        [0.0, -hy, 0.0],              // 1 bottom apex
+        [-hx * c, hy * c, hz * c],    // 2 upper front-left
+        [hx * c, hy * c, hz * c],     // 3 upper front-right
+        [hx * c, hy * c, -hz * c],    // 4 upper back-right
+        [-hx * c, hy * c, -hz * c],   // 5 upper back-left
+        [-hx, 0.0, 0.0],              // 6 mid left
+        [hx, 0.0, 0.0],               // 7 mid right
+        [0.0, 0.0, hz],               // 8 mid front
+        [0.0, 0.0, -hz],              // 9 mid back
+        [-hx * c, -hy * c, hz * c],   // 10 lower front-left
+        [hx * c, -hy * c, hz * c],    // 11 lower front-right
+        [hx * c, -hy * c, -hz * c],   // 12 lower back-right
+        [-hx * c, -hy * c, -hz * c],  // 13 lower back-left
+    ];
+    let tris: [[usize; 3]; 24] = [
+        // Top cap
+        [0, 2, 3], [0, 3, 4], [0, 4, 5], [0, 5, 2],
+        // Upper equatorial bevels
+        [2, 8, 3], [3, 7, 4], [4, 9, 5], [5, 6, 2],
+        // Side diamonds
+        [2, 6, 10], [2, 10, 8], [3, 8, 11], [3, 11, 7],
+        [4, 7, 12], [4, 12, 9], [5, 9, 13], [5, 13, 6],
+        // Lower equatorial bevels
+        [8, 10, 11], [7, 11, 12], [9, 12, 13], [6, 13, 10],
+        // Bottom cap
+        [1, 11, 10], [1, 12, 11], [1, 13, 12], [1, 10, 13],
+    ];
+    let mut vertices = Vec::with_capacity(tris.len() * 3);
+    let mut indices = Vec::with_capacity(tris.len() * 3);
+    for [i0, i1, i2] in tris {
+        let p0 = Vec3::from_array(pts[i0]);
+        let p1 = Vec3::from_array(pts[i1]);
+        let p2 = Vec3::from_array(pts[i2]);
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        let n = if n.length_squared() < 1e-6 { Vec3::Y } else { n };
+        let ref_up = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let t = n.cross(ref_up).normalize_or_zero();
+        let base = u32::try_from(vertices.len()).unwrap_or(0);
+        for (p, uv) in [(p0, [0.0, 0.0]), (p1, [1.0, 0.0]), (p2, [0.5, 1.0])] {
+            vertices.push(Vertex3d {
+                position: p.to_array(),
+                normal: n.to_array(),
+                uv,
+                tangent: [t.x, t.y, t.z, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    MeshData3d { vertices, indices }
+}
+
+/// Generates a compact low-poly chunk box (`LOD1`, 12 triangles) for distant debris & cosmetic shards.
+#[must_use]
+pub fn generate_fractured_chunk_lod1(half_extents: [f32; 3]) -> MeshData3d {
+    generate_box([
+        half_extents[0].max(0.05),
+        half_extents[1].max(0.05),
+        half_extents[2].max(0.05),
+    ])
+}
+
+/// Deterministic seeded generator producing synthetic tumbling structural pieces, settled rubble,
+/// and cosmetic shards for an active building-collapse proof (ZERO physics solver dependency!).
+///
+/// Shifts all positions cleanly in `f64` by `world_offset` so `+100 km` invariance is exact.
+#[must_use]
+pub fn generate_reference_collapse_chunks(
+    seed: u64,
+    tick: u64,
+    structural_count: u32,
+    rubble_count: u32,
+    cosmetic_count: u32,
+    world_offset: [f64; 3],
+) -> Vec<DebrisChunkInput3d> {
+    let total = usize::try_from(
+        structural_count
+            .saturating_add(rubble_count)
+            .saturating_add(cosmetic_count),
+    )
+    .unwrap_or(0);
+    let mut out = Vec::with_capacity(total);
+    let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_u64 = || -> u64 {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    let mut next_f32 = |lo: f32, hi: f32| -> f32 {
+        let u = (next_u64() >> 40) as u32;
+        #[allow(clippy::cast_precision_loss)]
+        let t = (u as f32) / 16_777_215.0;
+        lo + (hi - lo) * t
+    };
+
+    #[allow(clippy::cast_precision_loss)]
+    let t_sec = (tick as f32) * (1.0 / 60.0);
+    let mut piece_id = 1u64;
+
+    // 1. Structural pieces: large tumbling masonry slabs, beams & corner blocks collapsing mid-air!
+    for i in 0..structural_count {
+        let mat_slot = u16::try_from(i % 4).unwrap_or(0);
+        let base_x = next_f32(-6.5, 6.5);
+        let base_y = next_f32(1.2, 7.8);
+        let base_z = next_f32(-5.0, 3.0);
+        let vx = next_f32(-2.2, 2.2);
+        let vy0 = next_f32(-0.5, 2.5);
+        let vz = next_f32(-1.8, 1.8);
+        let y_fall = (base_y + vy0 * t_sec - 4.9 * t_sec * t_sec).max(0.35);
+        let x_now = base_x + vx * t_sec.min(1.4);
+        let z_now = base_z + vz * t_sec.min(1.4);
+        let spin_x = next_f32(-3.0, 3.0) * t_sec + next_f32(0.0, std::f32::consts::TAU);
+        let spin_y = next_f32(-3.0, 3.0) * t_sec + next_f32(0.0, std::f32::consts::TAU);
+        let spin_z = next_f32(-3.0, 3.0) * t_sec;
+        let q = Quat::from_euler(glam::EulerRot::YXZ, spin_y, spin_x, spin_z);
+        let sx = next_f32(0.32, 0.72);
+        let sy = next_f32(0.24, 0.56);
+        let sz = next_f32(0.28, 0.65);
+        let soot = next_f32(0.76, 1.0);
+        out.push(DebrisChunkInput3d {
+            stable_piece_id: piece_id,
+            class: DebrisClass3d::StructuralPiece,
+            material_slot: mat_slot,
+            position_world: [
+                world_offset[0] + f64::from(x_now),
+                world_offset[1] + f64::from(y_fall),
+                world_offset[2] + f64::from(z_now),
+            ],
+            rotation_quat: q.to_array(),
+            scale: [sx, sy, sz],
+            tint: [soot, soot * 0.98, soot * 0.95],
+            bounding_radius_local: 1.0,
+        });
+        piece_id += 1;
+    }
+
+    // 2. Settled rubble: resting debris mound spread from foreground (LOD0) to far street (LOD1)!
+    for i in 0..rubble_count {
+        let mat_slot = u16::try_from(i % 4).unwrap_or(0);
+        let far_band = (i % 3) == 2;
+        let x = next_f32(-9.0, 9.0);
+        let z = if far_band {
+            next_f32(-22.0, -10.5)
+        } else {
+            next_f32(-6.5, 3.5)
+        };
+        let mound = (1.0 - (x * x + z * z).sqrt() / 12.0).max(0.0) * 1.1;
+        let y = 0.16 + mound + next_f32(0.0, 0.25);
+        let q = Quat::from_euler(
+            glam::EulerRot::YXZ,
+            next_f32(0.0, std::f32::consts::TAU),
+            next_f32(-0.4, 0.4),
+            next_f32(-0.4, 0.4),
+        );
+        let s = next_f32(0.20, 0.46);
+        let dust = next_f32(0.68, 0.95);
+        out.push(DebrisChunkInput3d {
+            stable_piece_id: piece_id,
+            class: DebrisClass3d::SettledRubble,
+            material_slot: mat_slot,
+            position_world: [
+                world_offset[0] + f64::from(x),
+                world_offset[1] + f64::from(y),
+                world_offset[2] + f64::from(z),
+            ],
+            rotation_quat: q.to_array(),
+            scale: [s * 1.15, s * 0.72, s],
+            tint: [dust, dust * 0.96, dust * 0.92],
+            bounding_radius_local: 1.0,
+        });
+        piece_id += 1;
+    }
+
+    // 3. Cosmetic shards: small fast-flying splinters, chips & glass shards scattered outward!
+    for i in 0..cosmetic_count {
+        let mat_slot = u16::try_from(i % 4).unwrap_or(0);
+        let x = next_f32(-8.5, 8.5) + next_f32(-2.0, 2.0) * t_sec.min(1.5);
+        let y = (next_f32(0.5, 6.5) + next_f32(0.0, 3.5) * t_sec - 4.9 * t_sec * t_sec).max(0.08);
+        let z = next_f32(-14.0, 4.5);
+        let q = Quat::from_euler(
+            glam::EulerRot::YXZ,
+            next_f32(0.0, std::f32::consts::TAU) + t_sec * 5.0,
+            next_f32(0.0, std::f32::consts::TAU) + t_sec * 4.0,
+            next_f32(0.0, std::f32::consts::TAU),
+        );
+        let s = next_f32(0.07, 0.16);
+        out.push(DebrisChunkInput3d {
+            stable_piece_id: piece_id,
+            class: DebrisClass3d::CosmeticShard,
+            material_slot: mat_slot,
+            position_world: [
+                world_offset[0] + f64::from(x),
+                world_offset[1] + f64::from(y),
+                world_offset[2] + f64::from(z),
+            ],
+            rotation_quat: q.to_array(),
+            scale: [s * 1.6, s * 0.5, s * 0.8],
+            tint: [1.0, 0.96, 0.90],
+            bounding_radius_local: 1.0,
+        });
+        piece_id += 1;
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debris_pool_zero_steady_state_allocations_cosmetic_first_shedding_and_100km_identity() {
+        let mut pool = DebrisBatchPool3d::with_capacity(1_024);
+        let cam_origin = Camera3d {
+            position_world: [0.0, 5.2, 14.0],
+            target_world: [0.0, 2.0, -2.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 48.0_f32.to_radians(),
+            near: 0.1,
+            far: 80.0,
+        };
+        let vp_origin = cam_origin.view_proj_camera_relative(16.0 / 9.0);
+        let frustum = FrustumPlanes3d::from_view_proj(vp_origin);
+        let budget_webgpu = DebrisBudget3d::desktop_webgpu();
+        let budget_webgl2 = DebrisBudget3d::webgl2_compat();
+
+        // 1. Disabled budget produces zero work and zero draws.
+        let sample_chunks = generate_reference_collapse_chunks(42, 18, 256, 256, 512, [0.0; 3]);
+        let off_report = pool.prepare_frame(
+            &cam_origin,
+            &frustum,
+            4,
+            &sample_chunks,
+            &DebrisBudget3d::default(),
+            4,
+        );
+        assert_eq!(off_report.planned_forward_draws, 0);
+        assert_eq!(off_report.planned_shadow_draws, 0);
+        assert!(pool.visible_instances().is_empty());
+
+        // 2. 60 steady-state collapse ticks must produce ZERO steady-state reallocations and stay well under plan draw caps!
+        let mut last_report = DebrisPrepareReport3d::default();
+        for tick in 0..60u64 {
+            let chunks = generate_reference_collapse_chunks(7, tick, 256, 256, 512, [0.0; 3]);
+            last_report = pool.prepare_frame(&cam_origin, &frustum, 4, &chunks, &budget_webgpu, 4);
+            assert_eq!(
+                last_report.steady_state_reallocations, 0,
+                "tick {tick} triggered unexpected steady-state heap reallocation"
+            );
+            assert!(
+                last_report.planned_forward_draws + last_report.planned_shadow_draws < 50,
+                "WebGPU reference collapse must stay under 50 draws (got {})",
+                last_report.planned_forward_draws + last_report.planned_shadow_draws
+            );
+        }
+        assert!(last_report.structural_drawn > 200);
+        assert!(last_report.rubble_drawn > 180);
+        assert!(last_report.cosmetic_drawn > 200);
+        assert!(last_report.lod0_drawn > 0 && last_report.lod1_drawn > 0);
+
+        // 3. WebGL2 fallback budget strictly stays < 30 draws and sheds cosmetic shards FIRST while keeping structural pieces!
+        let gl_report = pool.prepare_frame(&cam_origin, &frustum, 4, &sample_chunks, &budget_webgl2, 4);
+        assert!(
+            gl_report.planned_forward_draws + gl_report.planned_shadow_draws < 30,
+            "WebGL2 reference collapse must stay strictly under 30 draws (got {})",
+            gl_report.planned_forward_draws + gl_report.planned_shadow_draws
+        );
+        assert!(
+            gl_report.cosmetic_dropped > 0,
+            "WebGL2 tighter cosmetic budget must shed excess cosmetic shards first"
+        );
+        assert!(
+            gl_report.structural_drawn >= 200,
+            "structural pieces must be preserved ahead of cosmetic shards ({})",
+            gl_report.structural_drawn
+        );
+
+        // 4. +100 km camera-relative f64 bit-identity on packed GPU InstanceGpu3d bytes!
+        let far_off = [100_000.0, -5_000.0, 100_000.0];
+        let mut cam_far = cam_origin;
+        cam_far.position_world = [
+            cam_origin.position_world[0] + far_off[0],
+            cam_origin.position_world[1] + far_off[1],
+            cam_origin.position_world[2] + far_off[2],
+        ];
+        cam_far.target_world = [
+            cam_origin.target_world[0] + far_off[0],
+            cam_origin.target_world[1] + far_off[1],
+            cam_origin.target_world[2] + far_off[2],
+        ];
+        let chunks_far = generate_reference_collapse_chunks(42, 18, 256, 256, 512, far_off);
+        let mut pool_a = DebrisBatchPool3d::with_capacity(1_024);
+        let mut pool_b = DebrisBatchPool3d::with_capacity(1_024);
+        pool_a.prepare_frame(&cam_origin, &frustum, 4, &sample_chunks, &budget_webgpu, 4);
+        let frustum_far = FrustumPlanes3d::from_view_proj(cam_far.view_proj_camera_relative(16.0 / 9.0));
+        pool_b.prepare_frame(&cam_far, &frustum_far, 4, &chunks_far, &budget_webgpu, 4);
+        assert_eq!(
+            bytemuck::cast_slice::<InstanceGpu3d, u8>(pool_a.visible_instances()),
+            bytemuck::cast_slice::<InstanceGpu3d, u8>(pool_b.visible_instances()),
+            "debris GPU instance stream must be 100% bit-identical at +100 km"
+        );
+    }
+}

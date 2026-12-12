@@ -39,6 +39,11 @@ use crate::culling::{
 use crate::debug_lines::{
     DEBUG_LINES_WGSL, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
 };
+use crate::debris3d::{
+    DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisDrawBucket3d,
+    DebrisMaterialEntry3d, DebrisPrepareReport3d, MAX_DEBRIS_BUCKETS_3D, MAX_DEBRIS_CHUNKS_3D,
+    MAX_DEBRIS_MATERIAL_SLOTS_3D,
+};
 use crate::decals::{
     DECAL_3D_WGSL, DecalBatch3d, DecalBlend3d, DecalPassUniform3d, DecalShape3d, DecalTable3d,
     MAX_DECALS_3D, decal_unit_cube_geometry,
@@ -984,6 +989,24 @@ pub struct Frame3dStats {
     pub foliage_instances_drawn: u32,
     /// Total foliage tufts frustum- or distance-culled before GPU upload.
     pub foliage_instances_culled: u32,
+    /// Rendered `StructuralPiece` destruction debris chunk instances (`0` when disabled/empty).
+    pub debris_structural_drawn: u32,
+    /// Rendered `SettledRubble` destruction debris chunk instances (`0` when disabled/empty).
+    pub debris_rubble_drawn: u32,
+    /// Rendered `CosmeticShard` destruction debris chunk instances (`0` when disabled/empty).
+    pub debris_cosmetic_drawn: u32,
+    /// `CosmeticShard` instances shed first under budget or distance pressure.
+    pub debris_cosmetic_dropped: u32,
+    /// Debris chunk instances culled by camera frustum culling.
+    pub debris_frustum_culled: u32,
+    /// Hardware-instanced Forward+ draw calls issued for destruction debris.
+    pub debris_forward_draws: u32,
+    /// Hardware-instanced CSM shadow draw calls issued for destruction debris.
+    pub debris_shadow_draws: u32,
+    /// Destruction debris instances rendered with `LOD0` detailed fractured meshes.
+    pub debris_lod0_drawn: u32,
+    /// Destruction debris instances rendered with `LOD1` simplified distant meshes.
+    pub debris_lod1_drawn: u32,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -3233,6 +3256,12 @@ struct Foliage3dResources {
 }
 
 #[derive(Debug)]
+struct Debris3dResources {
+    visible_instance_buf: BufferHandle,
+    shadow_instance_buf: BufferHandle,
+}
+
+#[derive(Debug)]
 enum ProbePrefilterBackend {
     Compute {
         staging_buf: BufferHandle,
@@ -3453,6 +3482,7 @@ pub struct Renderer3d {
     fxaa: Option<Fxaa3dResources>,
     selection_id: Option<SelectionId3dResources>,
     foliage: Option<Foliage3dResources>,
+    debris3d: Option<Debris3dResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -6562,6 +6592,7 @@ impl Renderer3d {
             fxaa: None,
             selection_id: None,
             foliage: None,
+            debris3d: None,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -10234,6 +10265,39 @@ impl Renderer3d {
         ]))
     }
 
+    /// Returns `true` if lazy persistent GPU buffers for instanced destruction debris have been
+    /// allocated (guaranteed `false` when destruction debris is disabled or empty).
+    #[must_use]
+    pub const fn has_debris_gpu_resources(&self) -> bool {
+        self.debris3d.is_some()
+    }
+
+    fn ensure_debris_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.debris3d.is_some() {
+            return Ok(());
+        }
+        let cap_bytes = u64::from(MAX_DEBRIS_CHUNKS_3D)
+            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "debris3d::cap_bytes",
+            })?;
+        let visible_instance_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
+            label: "debris3d_visible_instances".to_owned(),
+            size_bytes: cap_bytes,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        let shadow_instance_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
+            label: "debris3d_shadow_instances".to_owned(),
+            size_bytes: cap_bytes,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        self.debris3d = Some(Debris3dResources {
+            visible_instance_buf,
+            shadow_instance_buf,
+        });
+        Ok(())
+    }
+
     fn ensure_foliage_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
         if self.foliage.is_some() {
             return Ok(());
@@ -10529,6 +10593,46 @@ impl Renderer3d {
         scene: &Scene3d,
         surface: Option<&SurfaceFrame>,
     ) -> Result<(Frame3dStats, Option<FrameTimings>), GpuError> {
+        self.render_frame_internal(gpu, scene, surface, None)
+    }
+
+    /// Renders `scene` together with optional solver-independent hardware-instanced 3D destruction
+    /// debris batches (`pool`, `materials`, `chunks`, `budget`).
+    ///
+    /// When `!budget.enabled`, `chunks.is_empty()`, or `materials.is_empty()`, this performs ZERO
+    /// GPU allocations, issues ZERO debris draw calls, and produces bit-identical output to
+    /// [`Self::render_frame`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_with_debris(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        surface: Option<&SurfaceFrame>,
+        pool: &mut DebrisBatchPool3d,
+        materials: &[DebrisMaterialEntry3d],
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+    ) -> Result<(Frame3dStats, Option<FrameTimings>), GpuError> {
+        self.render_frame_internal(
+            gpu,
+            scene,
+            surface,
+            Some((pool, materials, chunks, budget)),
+        )
+    }
+
+    fn render_frame_internal(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        surface: Option<&SurfaceFrame>,
+        debris: Option<(
+            &mut DebrisBatchPool3d,
+            &[DebrisMaterialEntry3d],
+            &[DebrisChunkInput3d],
+            &DebrisBudget3d,
+        )>,
+    ) -> Result<(Frame3dStats, Option<FrameTimings>), GpuError> {
         let width_f = f32::from(u16::try_from(self.config.width).unwrap_or(u16::MAX));
         let height_f = f32::from(u16::try_from(self.config.height).unwrap_or(u16::MAX));
         let aspect = width_f / height_f.max(1.0);
@@ -10817,6 +10921,107 @@ impl Renderer3d {
                 visible_slice,
                 visible_count,
             });
+        }
+
+        // 2a. Optional solver-independent hardware-instanced 3D destruction debris batches
+        //     (strict zero-cost gate when disabled/empty; zero steady-state heap allocations!).
+        struct ActiveDebrisDrawPlan {
+            buckets: [DebrisDrawBucket3d; MAX_DEBRIS_BUCKETS_3D],
+            bucket_count: usize,
+            mat_materials: [Material3d; 8],
+            mat_lod0_mesh: [usize; 8],
+            mat_lod1_mesh: [usize; 8],
+            mat_count: usize,
+            shadow_cascade_count: usize,
+            visible_buf: BufferHandle,
+            shadow_buf: BufferHandle,
+        }
+        let mut debris_report = DebrisPrepareReport3d::default();
+        let mut debris_plan: Option<ActiveDebrisDrawPlan> = None;
+        if let Some((pool, materials, chunks, budget)) = debris
+            && budget.enabled
+            && !chunks.is_empty()
+            && !materials.is_empty()
+        {
+            let max_debris_mats = usize::try_from(MAX_DEBRIS_MATERIAL_SLOTS_3D).unwrap_or(8);
+            let avail_slots = max_objs.saturating_sub(next_obj_slot);
+            let mat_count = materials.len().min(max_debris_mats).min(avail_slots);
+            if mat_count > 0 {
+                let debris_obj_slot_base = next_obj_slot;
+                let debris_obj_slot_base_u32 = u32::try_from(debris_obj_slot_base).unwrap_or(0);
+                let mut mat_materials = [Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.8); 8];
+                let mut mat_lod0_mesh = [0usize; 8];
+                let mut mat_lod1_mesh = [0usize; 8];
+                for (m_idx, entry) in materials[..mat_count].iter().enumerate() {
+                    let lod0_idx = usize::try_from(entry.lod0_mesh.0).unwrap_or(usize::MAX);
+                    if lod0_idx >= self.meshes.len() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "DebrisMaterialEntry3d.lod0_mesh",
+                            detail: format!("unknown MeshHandle3d({})", entry.lod0_mesh.0),
+                        });
+                    }
+                    let lod1_idx = usize::try_from(entry.lod1_mesh.0).unwrap_or(usize::MAX);
+                    if lod1_idx >= self.meshes.len() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "DebrisMaterialEntry3d.lod1_mesh",
+                            detail: format!("unknown MeshHandle3d({})", entry.lod1_mesh.0),
+                        });
+                    }
+                    mat_materials[m_idx] = entry.material;
+                    mat_lod0_mesh[m_idx] = lod0_idx;
+                    mat_lod1_mesh[m_idx] = lod1_idx;
+                    object_table.items[debris_obj_slot_base + m_idx] = self.pack_object_uniform(
+                        Mat4::IDENTITY,
+                        entry.material,
+                        None,
+                        scene.camera.position_world,
+                    );
+                }
+                next_obj_slot += mat_count;
+                let _ = next_obj_slot;
+
+                debris_report = pool.prepare_frame(
+                    &scene.camera,
+                    &frustum_planes,
+                    mat_count,
+                    chunks,
+                    budget,
+                    debris_obj_slot_base_u32,
+                );
+                if !pool.visible_instances().is_empty() || !pool.shadow_instances().is_empty() {
+                    self.ensure_debris_resources(gpu)?;
+                    let deb = self
+                        .debris3d
+                        .as_ref()
+                        .expect("debris3d persistent GPU buffers initialized");
+                    if !pool.visible_instances().is_empty() {
+                        gpu.write_buffer(
+                            deb.visible_instance_buf,
+                            0,
+                            bytemuck::cast_slice(pool.visible_instances()),
+                        )?;
+                    }
+                    if !pool.shadow_instances().is_empty() {
+                        gpu.write_buffer(
+                            deb.shadow_instance_buf,
+                            0,
+                            bytemuck::cast_slice(pool.shadow_instances()),
+                        )?;
+                    }
+                    debris_plan = Some(ActiveDebrisDrawPlan {
+                        buckets: *pool.buckets(),
+                        bucket_count: (mat_count * 2).min(MAX_DEBRIS_BUCKETS_3D),
+                        mat_materials,
+                        mat_lod0_mesh,
+                        mat_lod1_mesh,
+                        mat_count,
+                        shadow_cascade_count: usize::try_from(budget.shadow_cascade_count.min(4))
+                            .unwrap_or(0),
+                        visible_buf: deb.visible_instance_buf,
+                        shadow_buf: deb.shadow_instance_buf,
+                    });
+                }
+            }
         }
 
         gpu.write_buffer(self.object_table_buf, 0, bytemuck::bytes_of(&object_table))?;
@@ -11433,6 +11638,8 @@ impl Renderer3d {
         let mut outline_draws = 0u32;
         let mut instanced_batches_drawn = 0u32;
         let mut instanced_instances_drawn = 0u32;
+        let mut debris_forward_draws = 0u32;
+        let mut debris_shadow_draws = 0u32;
         let mut material_bind_group_switches = 0u32;
 
         // Collect back-to-front sorted transparent item indices (furthest from camera drawn first).
@@ -11536,6 +11743,55 @@ impl Renderer3d {
                             pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                             pass.draw_indexed(0..mesh.index_count, 0, 0..batch.shadow_count);
                             shadow_draws += 1;
+                        }
+                    }
+                    if let Some(ref dplan) = debris_plan
+                        && cascade_idx < dplan.shadow_cascade_count
+                    {
+                        for bucket in &dplan.buckets[..dplan.bucket_count] {
+                            if bucket.shadow_count == 0 {
+                                continue;
+                            }
+                            let m_idx = usize::from(bucket.material_slot);
+                            if m_idx >= dplan.mat_count {
+                                continue;
+                            }
+                            let mat = dplan.mat_materials[m_idx];
+                            if mat.double_sided != shadow_is_ds {
+                                shadow_is_ds = mat.double_sided;
+                                pass.set_pipeline(if shadow_is_ds {
+                                    self.shadow_double_sided_pipeline
+                                } else {
+                                    self.shadow_pipeline
+                                })?;
+                            }
+                            let mesh_idx = if bucket.lod == 0 {
+                                dplan.mat_lod0_mesh[m_idx]
+                            } else {
+                                dplan.mat_lod1_mesh[m_idx]
+                            };
+                            let mesh = &self.meshes[mesh_idx];
+                            let byte_off = u64::from(bucket.shadow_offset)
+                                .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "debris_shadow::offset",
+                                })?;
+                            let byte_len = u64::from(bucket.shadow_count)
+                                .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "debris_shadow::size",
+                                })?;
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                dplan.shadow_buf,
+                                byte_off,
+                                Some(byte_len),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.shadow_count);
+                            shadow_draws += 1;
+                            debris_shadow_draws += 1;
                         }
                     }
                 }
@@ -12181,6 +12437,67 @@ impl Renderer3d {
                     instanced_batches_drawn += 1;
                     instanced_instances_drawn =
                         instanced_instances_drawn.saturating_add(batch.visible_count);
+                }
+            }
+            if let Some(ref dplan) = debris_plan {
+                for bucket in &dplan.buckets[..dplan.bucket_count] {
+                    if bucket.visible_count == 0 {
+                        continue;
+                    }
+                    let m_idx = usize::from(bucket.material_slot);
+                    if m_idx >= dplan.mat_count {
+                        continue;
+                    }
+                    let mat = dplan.mat_materials[m_idx];
+                    if mat.double_sided != fwd_is_ds {
+                        fwd_is_ds = mat.double_sided;
+                        pass.set_pipeline(if fwd_is_ds {
+                            self.forward_double_sided_pipeline
+                        } else {
+                            self.forward_pipeline
+                        })?;
+                    }
+                    if !self.use_binding_array_materials {
+                        let mat_set = self
+                            .material_sets
+                            .get(usize::try_from(mat.textures.0).unwrap_or(0))
+                            .unwrap_or(&self.material_sets[0]);
+                        let target_bg = mat_set
+                            .bounded_bg
+                            .expect("bounded material bind group present");
+                        if bound_mat_bg != Some(target_bg) {
+                            pass.set_bind_group(2, target_bg)?;
+                            bound_mat_bg = Some(target_bg);
+                            material_bind_group_switches += 1;
+                        }
+                    }
+                    let mesh_idx = if bucket.lod == 0 {
+                        dplan.mat_lod0_mesh[m_idx]
+                    } else {
+                        dplan.mat_lod1_mesh[m_idx]
+                    };
+                    let mesh = &self.meshes[mesh_idx];
+                    let byte_off = u64::from(bucket.visible_offset)
+                        .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                        .ok_or(GpuError::ArithmeticOverflow {
+                            context: "debris_forward::offset",
+                        })?;
+                    let byte_len = u64::from(bucket.visible_count)
+                        .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                        .ok_or(GpuError::ArithmeticOverflow {
+                            context: "debris_forward::size",
+                        })?;
+                    pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                    pass.set_vertex_buffer_slice(
+                        1,
+                        dplan.visible_buf,
+                        byte_off,
+                        Some(byte_len),
+                    )?;
+                    pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
+                    forward_draws += 1;
+                    debris_forward_draws += 1;
                 }
             }
 
@@ -13408,6 +13725,15 @@ impl Renderer3d {
                 color_lut_active: !scene.debug_view.is_diagnostic() && pfx.lut_intensity > 0.0001,
                 foliage_instances_drawn,
                 foliage_instances_culled,
+                debris_structural_drawn: debris_report.structural_drawn,
+                debris_rubble_drawn: debris_report.rubble_drawn,
+                debris_cosmetic_drawn: debris_report.cosmetic_drawn,
+                debris_cosmetic_dropped: debris_report.cosmetic_dropped,
+                debris_frustum_culled: debris_report.frustum_culled,
+                debris_forward_draws,
+                debris_shadow_draws,
+                debris_lod0_drawn: debris_report.lod0_drawn,
+                debris_lod1_drawn: debris_report.lod1_drawn,
                 material_bind_group_switches,
                 active_features,
             },
@@ -13462,6 +13788,10 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        if let Some(deb) = self.debris3d.take() {
+            gpu.destroy_buffer(deb.shadow_instance_buf)?;
+            gpu.destroy_buffer(deb.visible_instance_buf)?;
+        }
         if let Some(fol) = self.foliage.take() {
             gpu.destroy_render_pipeline(fol.pipeline)?;
             gpu.destroy_shader(fol.shader)?;

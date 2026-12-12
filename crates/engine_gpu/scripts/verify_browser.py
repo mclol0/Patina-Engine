@@ -274,6 +274,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         module_name, exp_w, exp_h = "village_2d", 320, 180
     elif scene == "forward_plus_3d":
         module_name, exp_w, exp_h = "forward_plus_3d", 320, 180
+    elif scene == "debris_3d":
+        module_name, exp_w, exp_h = "debris_3d", 320, 180
     else:
         raise ValueError(f"unknown scene {scene!r}")
 
@@ -373,6 +375,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                             path: c.getAttribute('data-patina-gpu-path'),
                             stats2d: c.getAttribute('data-patina-2d-stats'),
                             stats3d: c.getAttribute('data-patina-3d-stats'),
+                            debris: c.getAttribute('data-patina-debris-proof'),
                             golden32: c.getAttribute('data-patina-32bit-golden'),
                             report: c.getAttribute('data-patina-gpu-report'),
                         };
@@ -401,11 +404,12 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         path = ready_state.get("path")
         stats2d = json.loads(ready_state["stats2d"]) if ready_state.get("stats2d") else None
         stats3d = json.loads(ready_state["stats3d"]) if ready_state.get("stats3d") else None
+        debris = json.loads(ready_state["debris"]) if ready_state.get("debris") else None
         golden32 = ready_state.get("golden32")
         print(
             f"[{scene}:{backend}] backend={caps['backend']} tier={caps['tier']} "
             f"adapter={caps['adapter_name']!r} compute={caps['has_compute']} "
-            f"storage={caps['has_storage_buffers']} golden32={golden32} extra={path or stats2d or stats3d}"
+            f"storage={caps['has_storage_buffers']} golden32={golden32} extra={debris or path or stats2d or stats3d}"
         )
         if scene == "forward_plus_3d":
             if not (golden32 and "ptr_bits=32:" in golden32 and "big_off=4294967296" in golden32):
@@ -427,6 +431,17 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 raise RuntimeError(f"expected compute 2D lighting on WebGPU, got {stats2d}")
             if scene == "forward_plus_3d" and not (stats3d and stats3d.get("used_compute_clusters")):
                 raise RuntimeError(f"expected compute cluster culling on WebGPU, got {stats3d}")
+            if scene == "debris_3d":
+                if not debris or debris.get("tier_budget") != "desktop_webgpu":
+                    raise RuntimeError(f"expected desktop_webgpu debris budget on WebGPU, got {debris}")
+                if not debris.get("zero_cost_disabled_exact") or debris.get("steady_state_reallocations") != 0:
+                    raise RuntimeError(f"failed zero-cost or zero-alloc debris invariant: {debris}")
+                if debris.get("ptr_bits") != 32:
+                    raise RuntimeError(f"expected wasm32 ptr_bits=32, got {debris}")
+                if not (0 < debris.get("total_debris_draws", 0) < 50):
+                    raise RuntimeError(f"WebGPU debris draws must be 1..49, got {debris}")
+                if not (debris.get("structural_drawn", 0) >= 200 and debris.get("lod0_drawn", 0) > 0 and debris.get("lod1_drawn", 0) > 0):
+                    raise RuntimeError(f"expected multi-class + dual-LOD debris on WebGPU, got {debris}")
         else:
             if caps["backend"] != "Gl":
                 raise RuntimeError(f"requested webgl2 but engine_gpu selected {caps['backend']}")
@@ -440,6 +455,17 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 raise RuntimeError(f"expected CPU/uniform 2D lighting on WebGL2, got {stats2d}")
             if scene == "forward_plus_3d" and (not stats3d or stats3d.get("used_compute_clusters")):
                 raise RuntimeError(f"expected CPU cluster fallback on WebGL2, got {stats3d}")
+            if scene == "debris_3d":
+                if not debris or debris.get("tier_budget") != "webgl2_compat":
+                    raise RuntimeError(f"expected webgl2_compat debris budget on WebGL2, got {debris}")
+                if not debris.get("zero_cost_disabled_exact") or debris.get("steady_state_reallocations") != 0:
+                    raise RuntimeError(f"failed zero-cost or zero-alloc debris invariant: {debris}")
+                if debris.get("ptr_bits") != 32:
+                    raise RuntimeError(f"expected wasm32 ptr_bits=32, got {debris}")
+                if not (0 < debris.get("total_debris_draws", 0) < 30):
+                    raise RuntimeError(f"WebGL2 debris draws must be 1..29, got {debris}")
+                if not (debris.get("cosmetic_dropped", 0) > 0 and debris.get("structural_drawn", 0) >= 200):
+                    raise RuntimeError(f"WebGL2 must shed cosmetic first while keeping structural pieces: {debris}")
 
         # Let Chromium present one rAF before screenshot capture.
         cdp.send(
@@ -526,6 +552,28 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 f"[{scene}:{backend}] ALL 3D PBR+Cel screenshot checks PASSED "
                 f"(sky={sky}, pbr={pbr_lit}, cel={cel_lit})"
             )
+        elif scene == "debris_3d":
+            sky = rgb_at(160, 6)
+            if sky[2] <= sky[0]:
+                raise RuntimeError(f"expected blue procedural sky at top, got {sky}")
+            # Verify rich mid-frame fractured debris coverage across distinct warm/cool hues
+            warm_px = 0
+            bright_px = 0
+            for py in range(45, 165, 2):
+                for px in range(25, 295, 2):
+                    r, g, b = rgb_at(px, py)
+                    if r > b + 16 and r > 55:
+                        warm_px += 1
+                    if max(r, g, b) > 75:
+                        bright_px += 1
+            if warm_px < 120 or bright_px < 600:
+                raise RuntimeError(
+                    f"expected visible multi-material collapse debris on canvas: warm_px={warm_px}, bright_px={bright_px}"
+                )
+            print(
+                f"[{scene}:{backend}] ALL 3D instanced debris screenshot checks PASSED "
+                f"(sky={sky}, warm_px={warm_px}, bright_px={bright_px})"
+            )
         return rgba
     finally:
         if cdp:
@@ -542,7 +590,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle_dir", type=Path)
-    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "forward_plus_3d"])
+    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "forward_plus_3d", "debris_3d"])
     parser.add_argument("--backends", default="webgpu,webgl2")
     parser.add_argument("--save-dir", type=Path, default=None)
     parser.add_argument("--max-cross-diff", type=int, default=4)
@@ -557,11 +605,17 @@ def main():
         a, b = captures["webgpu"], captures["webgl2"]
         max_diff = max(abs(x - y) for x, y in zip(a, b))
         differing = sum(1 for x, y in zip(a, b) if x != y)
-        print(f"[{args.scene}] WebGPU vs WebGL2 cross-backend diff: max_channel_diff={max_diff}, differing={differing}/{len(a)}")
-        if max_diff > args.max_cross_diff:
-            raise RuntimeError(
-                f"[{args.scene}] WebGPU vs WebGL2 diverged by {max_diff} > {args.max_cross_diff}"
+        if args.scene == "debris_3d":
+            print(
+                f"[{args.scene}] WebGPU (desktop_webgpu <50 draws) vs WebGL2 (webgl2_compat <30 draws, cosmetic-shed) "
+                f"tier-budget pixel diff: max_channel_diff={max_diff}, differing={differing}/{len(a)} (expected tier delta)"
             )
+        else:
+            print(f"[{args.scene}] WebGPU vs WebGL2 cross-backend diff: max_channel_diff={max_diff}, differing={differing}/{len(a)}")
+            if max_diff > args.max_cross_diff:
+                raise RuntimeError(
+                    f"[{args.scene}] WebGPU vs WebGL2 diverged by {max_diff} > {args.max_cross_diff}"
+                )
 
 
 if __name__ == "__main__":

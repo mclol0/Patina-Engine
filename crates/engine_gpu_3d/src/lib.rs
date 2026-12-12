@@ -37,6 +37,7 @@
 pub mod camera3d;
 pub mod cluster;
 pub mod culling;
+pub mod debris3d;
 pub mod debug_lines;
 pub mod decals;
 pub mod dof_fxaa;
@@ -76,6 +77,12 @@ pub use culling::{
     HIZ_BUILD_COMPUTE_WGSL, HIZ_LEVEL_COUNT, HIZ_LEVEL_DIMS, HIZ_LEVEL_OFFSETS, HIZ_TOTAL_TEXELS,
     HiZBuildUniform3d, HiZPyramid3d, IndirectBatch3d, MAX_CULL_OBJECTS_3D, cull_objects_cpu,
     cull_objects_with_hiz_cpu, world_bounding_sphere_from_model,
+};
+pub use debris3d::{
+    DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d, DebrisDrawBucket3d,
+    DebrisMaterialEntry3d, DebrisPrepareReport3d, MAX_DEBRIS_BUCKETS_3D, MAX_DEBRIS_CHUNKS_3D,
+    MAX_DEBRIS_MATERIAL_SLOTS_3D, generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
+    generate_reference_collapse_chunks,
 };
 pub use debug_lines::{
     DEBUG_LINES_WGSL, DebugLine3d, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,

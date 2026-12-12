@@ -7455,3 +7455,455 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice for destruction debris proof");
+
+    let w = 320u32;
+    let h = 180u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            shadow_map_size: 512,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            enable_hiz_occlusion: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new for destruction debris proof");
+
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "debris_floor", &generate_ground_plane(28.0, 28.0))
+        .unwrap();
+    let lod0_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "debris_chunk_lod0",
+            &engine_gpu_3d::generate_fractured_chunk_lod0([0.55, 0.48, 0.52]),
+        )
+        .unwrap();
+    let lod1_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "debris_chunk_lod1",
+            &engine_gpu_3d::generate_fractured_chunk_lod1([0.50, 0.44, 0.48]),
+        )
+        .unwrap();
+
+    let stone_tex = renderer
+        .upload_pbr_texture_set(&mut gpu, "debris_stone", &generate_brushed_stone_textures(64))
+        .unwrap();
+    let metal_tex = renderer
+        .upload_pbr_texture_set(&mut gpu, "debris_metal", &generate_riveted_metal_textures(64))
+        .unwrap();
+
+    let materials = [
+        engine_gpu_3d::DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.74, 0.72, 0.69], 0.04, 0.82)
+                .with_textures(stone_tex, 1.5, 0.75, true),
+            lod0_mesh,
+            lod1_mesh,
+        },
+        engine_gpu_3d::DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.66, 0.30, 0.22], 0.02, 0.78)
+                .with_textures(stone_tex, 2.0, 0.65, true),
+            lod0_mesh,
+            lod1_mesh,
+        },
+        engine_gpu_3d::DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.52, 0.36, 0.21], 0.0, 0.72),
+            lod0_mesh,
+            lod1_mesh,
+        },
+        engine_gpu_3d::DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.46, 0.50, 0.56], 0.85, 0.38)
+                .with_textures(metal_tex, 1.5, 0.85, true),
+            lod0_mesh,
+            lod1_mesh,
+        },
+    ];
+
+    let build_scene = |world_offset: [f64; 3]| -> Scene3d {
+        let shift = |p: [f64; 3]| {
+            [
+                p[0] + world_offset[0],
+                p[1] + world_offset[1],
+                p[2] + world_offset[2],
+            ]
+        };
+        let mut floor_mat = Material3d::pbr([0.46, 0.48, 0.52], 0.02, 0.84);
+        floor_mat.checker_scale = 18.0;
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 5.4, 14.2]),
+                target_world: shift([0.0, 2.1, -2.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 48.0_f32.to_radians(),
+                near: 0.15,
+                far: 120.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.58, 0.90, 0.40],
+                color: [1.0, 0.96, 0.90],
+                intensity: 2.9,
+                shadow_extent: 10.5,
+                shadow_far_extent: 28.0,
+                csm_split_distance: 15.0,
+                csm_max_distance: 52.0,
+                shadow_distance: 28.0,
+                shadow_focus_world: shift([0.0, 1.5, -2.0]),
+                stabilize_texels: false,
+            },
+            items: vec![DrawItem3d {
+                mesh: floor_mesh,
+                position_world: shift([0.0, 0.0, -3.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: floor_mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    let count_diff = |a: &[u8], b: &[u8], thresh: u8| -> u32 {
+        let mut n = 0u32;
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+            let d = pa[0]
+                .abs_diff(pb[0])
+                .max(pa[1].abs_diff(pb[1]))
+                .max(pa[2].abs_diff(pb[2]));
+            if d >= thresh {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    };
+
+    let mut pool = engine_gpu_3d::DebrisBatchPool3d::with_capacity(1_024);
+    let scene_origin = build_scene([0.0; 3]);
+    let chunks_1024 =
+        engine_gpu_3d::generate_reference_collapse_chunks(42, 24, 256, 256, 512, [0.0; 3]);
+
+    // --- PART 1: Strict zero-cost disabled and empty gates (zero GPU allocation, bit-identical) ---
+    let (base_stats, _) = renderer.render_frame(&mut gpu, &scene_origin, None).unwrap();
+    let rgba_baseline = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert!(!renderer.has_debris_gpu_resources());
+    assert_eq!(base_stats.debris_forward_draws, 0);
+    assert_eq!(base_stats.debris_shadow_draws, 0);
+
+    let (off_stats, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_1024,
+            &engine_gpu_3d::DebrisBudget3d::default(),
+        )
+        .unwrap();
+    let rgba_disabled = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert!(
+        !renderer.has_debris_gpu_resources(),
+        "disabled destruction debris must allocate ZERO GPU buffers"
+    );
+    assert_eq!(off_stats.debris_forward_draws, 0);
+    assert_eq!(off_stats.debris_shadow_draws, 0);
+    assert_eq!(
+        rgba_baseline, rgba_disabled,
+        "disabled destruction debris must be 100% bit-identical to baseline"
+    );
+
+    let budget_webgpu = engine_gpu_3d::DebrisBudget3d::desktop_webgpu();
+    let (empty_stats, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &[],
+            &budget_webgpu,
+        )
+        .unwrap();
+    let rgba_empty = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert!(
+        !renderer.has_debris_gpu_resources(),
+        "empty active debris slice must allocate ZERO GPU buffers"
+    );
+    assert_eq!(empty_stats.debris_forward_draws, 0);
+    assert_eq!(empty_stats.debris_shadow_draws, 0);
+    assert_eq!(
+        rgba_baseline, rgba_empty,
+        "enabled-but-empty debris must be 100% bit-identical to baseline"
+    );
+
+    // --- PART 2: Active 1,024-chunk collapse on Desktop/WebGPU budget (< 50 added draws) ---
+    let (webgpu_stats, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_1024,
+            &budget_webgpu,
+        )
+        .unwrap();
+    let rgba_collapse = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert!(renderer.has_debris_gpu_resources());
+    let webgpu_total_draws = webgpu_stats.debris_forward_draws + webgpu_stats.debris_shadow_draws;
+    assert!(
+        webgpu_total_draws > 0 && webgpu_total_draws < 50,
+        "Desktop/WebGPU 1,024-chunk collapse must stay strictly under 50 draws (got fwd={} + shd={} = {})",
+        webgpu_stats.debris_forward_draws,
+        webgpu_stats.debris_shadow_draws,
+        webgpu_total_draws
+    );
+    assert!(
+        webgpu_stats.debris_structural_drawn >= 200
+            && webgpu_stats.debris_rubble_drawn >= 180
+            && webgpu_stats.debris_cosmetic_drawn >= 200,
+        "all 3 debris classes must render under Desktop/WebGPU budget: {webgpu_stats:?}"
+    );
+    assert!(
+        webgpu_stats.debris_lod0_drawn > 0 && webgpu_stats.debris_lod1_drawn > 0,
+        "both LOD0 and LOD1 debris buckets must be active (lod0={}, lod1={})",
+        webgpu_stats.debris_lod0_drawn,
+        webgpu_stats.debris_lod1_drawn
+    );
+    let debris_vis_px = count_diff(&rgba_baseline, &rgba_collapse, 12);
+    assert!(
+        debris_vis_px >= 4_000,
+        "1,024-chunk collapse must visibly cover the viewport (debris_vis_px={debris_vis_px})"
+    );
+
+    // Verify debris casts directional CSM shadows onto the floor.
+    let mut no_shadow_budget = budget_webgpu;
+    no_shadow_budget.shadow_cascade_count = 0;
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_1024,
+            &no_shadow_budget,
+        )
+        .unwrap();
+    let rgba_no_shd = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let shadow_diff_px = count_diff(&rgba_no_shd, &rgba_collapse, 10);
+    assert!(
+        shadow_diff_px >= 400,
+        "collapsing structural/rubble chunks must cast visible directional CSM shadows (shadow_diff_px={shadow_diff_px})"
+    );
+
+    // --- PART 3: WebGL2 / Compat fallback budget (< 30 draws, cosmetic shed FIRST, structural kept) ---
+    let budget_webgl2 = engine_gpu_3d::DebrisBudget3d::webgl2_compat();
+    let (webgl2_stats, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_1024,
+            &budget_webgl2,
+        )
+        .unwrap();
+    let webgl2_total_draws = webgl2_stats.debris_forward_draws + webgl2_stats.debris_shadow_draws;
+    assert!(
+        webgl2_total_draws > 0 && webgl2_total_draws < 30,
+        "WebGL2 compat 1,024-chunk collapse must stay strictly under 30 draws (got fwd={} + shd={} = {})",
+        webgl2_stats.debris_forward_draws,
+        webgl2_stats.debris_shadow_draws,
+        webgl2_total_draws
+    );
+    assert!(
+        webgl2_stats.debris_cosmetic_dropped > 0,
+        "WebGL2 tighter budget must shed CosmeticShard chunks FIRST"
+    );
+    assert_eq!(
+        webgl2_stats.debris_structural_drawn, webgpu_stats.debris_structural_drawn,
+        "StructuralPiece chunks must NEVER be sacrificed to cosmetic pressure"
+    );
+
+    // --- PART 4: 60-tick steady-state CPU prepare_frame timing & ZERO reallocations ---
+    let prebuilt_ticks: Vec<Vec<engine_gpu_3d::DebrisChunkInput3d>> = (0..60u64)
+        .map(|t| engine_gpu_3d::generate_reference_collapse_chunks(99, t, 256, 256, 512, [0.0; 3]))
+        .collect();
+    let vp_origin = scene_origin
+        .camera
+        .view_proj_camera_relative(320.0 / 180.0);
+    let frustum_origin = engine_gpu_3d::FrustumPlanes3d::from_view_proj(vp_origin);
+
+    let mut empty_ns_samples = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let t0 = std::time::Instant::now();
+        let _ = pool.prepare_frame(
+            &scene_origin.camera,
+            &frustum_origin,
+            materials.len(),
+            &[],
+            &budget_webgpu,
+            1,
+        );
+        empty_ns_samples.push(t0.elapsed().as_nanos());
+    }
+    let empty_avg_ns: u128 = empty_ns_samples.iter().sum::<u128>() / 60;
+
+    let mut active_ns_samples = Vec::with_capacity(60);
+    for tick_chunks in &prebuilt_ticks {
+        let t0 = std::time::Instant::now();
+        let rep = pool.prepare_frame(
+            &scene_origin.camera,
+            &frustum_origin,
+            materials.len(),
+            tick_chunks,
+            &budget_webgpu,
+            1,
+        );
+        active_ns_samples.push(t0.elapsed().as_nanos());
+        assert_eq!(
+            rep.steady_state_reallocations, 0,
+            "60-tick steady-state collapse must perform ZERO CPU pool reallocations"
+        );
+    }
+    active_ns_samples.sort_unstable();
+    let avg_ns_u64 = u64::try_from(active_ns_samples.iter().sum::<u128>() / 60).unwrap_or(u64::MAX);
+    let p95_ns_u64 = u64::try_from(active_ns_samples[56]).unwrap_or(u64::MAX);
+    let p99_ns_u64 = u64::try_from(active_ns_samples[59]).unwrap_or(u64::MAX);
+    #[allow(clippy::cast_precision_loss)]
+    let active_avg_us = (avg_ns_u64 as f64) / 1_000.0;
+    #[allow(clippy::cast_precision_loss)]
+    let active_p95_us = (p95_ns_u64 as f64) / 1_000.0;
+    #[allow(clippy::cast_precision_loss)]
+    let active_p99_us = (p99_ns_u64 as f64) / 1_000.0;
+    assert_eq!(pool.steady_state_reallocations(), 0);
+
+    // --- PART 5: +100 km camera-relative bit-identity, live resize, device-loss recovery ---
+    let far_off = [100_000.0, -5_000.0, 100_000.0];
+    let scene_far = build_scene(far_off);
+    let chunks_far =
+        engine_gpu_3d::generate_reference_collapse_chunks(42, 24, 256, 256, 512, far_off);
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_far,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_far,
+            &budget_webgpu,
+        )
+        .unwrap();
+    let rgba_100km = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_collapse, rgba_100km,
+        "instanced destruction debris must be 100% bit-identical at +100 km"
+    );
+
+    renderer.resize(&mut gpu, 240, 136).unwrap();
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_1024,
+            &budget_webgpu,
+        )
+        .unwrap();
+    renderer.resize(&mut gpu, w, h).unwrap();
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_1024,
+            &budget_webgpu,
+        )
+        .unwrap();
+    let rgba_resized = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_collapse, rgba_resized,
+        "instanced destruction debris must be 100% bit-identical after resize roundtrip"
+    );
+
+    gpu.recreate_device_blocking()
+        .expect("device-loss recovery for destruction debris");
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_1024,
+            &budget_webgpu,
+        )
+        .unwrap();
+    let rgba_recovered = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_collapse, rgba_recovered,
+        "instanced destruction debris must survive live device-loss recovery bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_destruction_debris_ok: backend={:?} tier={:?} table={:?} \
+         webgpu_draws={} (fwd={} shd={}) webgpu_chunks=(struct={} rubble={} cosm={} lod0={} lod1={}) \
+         webgl2_draws={} (fwd={} shd={}) webgl2_chunks=(struct={} rubble={} cosm={} cosm_drop={}) \
+         prep_60tick_us=(avg={active_avg_us:.1} p95={active_p95_us:.1} p99={active_p99_us:.1}) \
+         empty_avg_ns={empty_avg_ns} steady_reallocs={} vis_px={debris_vis_px} shadow_px={shadow_diff_px} \
+         zero_cost_exact=true 100km_exact=true resize_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
+        gpu.capabilities().tier,
+        webgpu_stats.resource_table_mode,
+        webgpu_total_draws,
+        webgpu_stats.debris_forward_draws,
+        webgpu_stats.debris_shadow_draws,
+        webgpu_stats.debris_structural_drawn,
+        webgpu_stats.debris_rubble_drawn,
+        webgpu_stats.debris_cosmetic_drawn,
+        webgpu_stats.debris_lod0_drawn,
+        webgpu_stats.debris_lod1_drawn,
+        webgl2_total_draws,
+        webgl2_stats.debris_forward_draws,
+        webgl2_stats.debris_shadow_draws,
+        webgl2_stats.debris_structural_drawn,
+        webgl2_stats.debris_rubble_drawn,
+        webgl2_stats.debris_cosmetic_drawn,
+        webgl2_stats.debris_cosmetic_dropped,
+        pool.steady_state_reallocations(),
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
