@@ -23,6 +23,7 @@ pub mod particles;
 pub mod psd;
 pub mod renderer;
 pub mod rig;
+pub mod shapes;
 pub mod sort_key;
 pub mod spline;
 pub mod text;
@@ -58,6 +59,11 @@ pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,
     RigBlender2d, RigClip2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,
     TwoBoneIk2d, TwoBoneIkResult2d, lerp_angle_rad, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
+};
+pub use shapes::{
+    GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d,
+    ShapePickHit2d, VectorShape2d, pack_gpu_sdf_shape, pick_shapes_2d, pick_sprites_2d,
+    pick_top_shape_2d, pick_top_sprite_2d, sprite_contains_world_point,
 };
 pub use sort_key::{Layer2d, SortKey2d};
 pub use spline::{

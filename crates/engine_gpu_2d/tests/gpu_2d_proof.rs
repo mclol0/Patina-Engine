@@ -17,8 +17,9 @@ use engine_gpu_2d::{
     Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, ShadowSegment2d, Spline2d,
     SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d,
     SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
-    emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite, encode_psd,
-    generate_ui_frame_rgba8, parse_aseprite, parse_psd, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
+    VectorShape2d, emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite,
+    encode_psd, generate_ui_frame_rgba8, parse_aseprite, parse_psd, pick_top_shape_2d,
+    pick_top_sprite_2d, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -1561,6 +1562,235 @@ fn soft_penumbra_and_directional_spotlight_2d_render_cleanly_on_gpu() {
         gpu.capabilities().backend,
         f_res.iterations_used,
         f_res.residual_error_px,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D SDF vector shapes & picking proof"
+)]
+fn sdf_vector_shapes_and_rotated_2d_picking_match_rendered_pixels() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [180, 188, 198, 255],
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // 1. Render all 4 GPU SDF primitives in ONE instanced draw call on Layer2d::UI
+    //    (unlit on top of dark world lighting!) + a gold badge sprite interleaved ON TOP of the UI card!
+    let badge_tex = renderer
+        .register_rgba8_texture(&mut gpu, "gold_badge", 2, 2, &make_solid([250, 212, 48, 255]))
+        .unwrap();
+    let world_tex = renderer
+        .register_rgba8_texture(&mut gpu, "world_bg", 2, 2, &make_solid([190, 196, 204, 255]))
+        .unwrap();
+
+    let mut bg = Sprite2d::new(world_tex, [0.0, 0.0], [W as f32, H as f32]);
+    bg.layer = Layer2d::GROUND;
+    bg.blend = BlendMode::Opaque;
+    bg.stable_id = 1;
+
+    // Interleaved UI sprite sitting ON TOP of the rounded rect card (sort_y = 60 > card sort_y = 40).
+    let mut ui_badge = Sprite2d::new(badge_tex, [22.0, 26.0], [10.0, 10.0]);
+    ui_badge.layer = Layer2d::UI;
+    ui_badge.sort_y = 60.0;
+    ui_badge.stable_id = 50;
+
+    let card = VectorShape2d::rounded_rect([12.0, 16.0], [42.0, 32.0], 8.0, [0.14, 0.24, 0.48, 1.0])
+        .with_stroke(3.0, [0.96, 0.80, 0.24, 1.0])
+        .with_shadow([5.0, 6.0], 4.0, [0.02, 0.03, 0.06, 0.85])
+        .with_layer(Layer2d::UI)
+        .with_sort_y(40.0)
+        .with_stable_id(101);
+    let ring = VectorShape2d::ring([86.0, 34.0], 16.0, 8.0, [0.18, 0.86, 0.42, 1.0])
+        .with_layer(Layer2d::UI)
+        .with_sort_y(40.0)
+        .with_stable_id(102);
+    let circle = VectorShape2d::circle([130.0, 32.0], 11.0, [0.92, 0.24, 0.32, 1.0])
+        .with_stroke(2.0, [1.0, 1.0, 1.0, 1.0])
+        .with_layer(Layer2d::UI)
+        .with_sort_y(40.0)
+        .with_stable_id(103);
+    let capsule = VectorShape2d::capsule([72.0, 74.0], [142.0, 60.0], 6.0, [0.22, 0.88, 0.98, 1.0])
+        .with_layer(Layer2d::UI)
+        .with_sort_y(40.0)
+        .with_stable_id(104);
+
+    let shapes = [card, ring, circle, capsule];
+    // Dim ambient world lighting proves Layer2d::UI SDF shapes & badge remain unlit & vivid!
+    let dim_light = Lighting2dSettings {
+        ambient_rgb: [0.55, 0.58, 0.62],
+        lights: Vec::new(),
+        occluders: Vec::new(),
+    };
+    let (tex, stats) = renderer
+        .render_with_shapes(&mut gpu, &cam, &[bg, ui_badge], &shapes, Some(&dim_light))
+        .unwrap();
+    assert_eq!(stats.shape_count, 4);
+    assert_eq!(
+        stats.shape_draw_calls, 1,
+        "all 4 Layer2d::UI shapes at sort_y=40 must batch into ONE instanced draw call"
+    );
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+
+    // Card interior (42, 32) is vivid navy blue (unlit!)
+    let card_fill = pixel(&rgba, 42, 32);
+    assert!(
+        card_fill[2] > 105 && card_fill[0] < 55,
+        "card interior should be navy blue, got {card_fill:?}"
+    );
+    // Interleaved gold UI badge at (27, 31) drew ON TOP of the card!
+    let badge_px = pixel(&rgba, 27, 31);
+    assert_eq!(
+        badge_px,
+        [250, 212, 48, 255],
+        "interleaved UI sprite must composite on top of lower-sort_y SDF card"
+    );
+    // Card top stroke border at (33, 16) is bright gold!
+    let card_stroke = pixel(&rgba, 33, 16);
+    assert!(
+        card_stroke[0] > 200 && card_stroke[1] > 165 && card_stroke[2] < 100,
+        "card stroke border should be bright gold, got {card_stroke:?}"
+    );
+    // Rounded corner outside pixel (12, 16) shows dim world background (NOT navy card fill)!
+    let bg_ref = pixel(&rgba, 4, 4);
+    let corner_out = pixel(&rgba, 12, 16);
+    assert!(
+        (i32::from(corner_out[0]) - i32::from(bg_ref[0])).abs() <= 8,
+        "rounded corner outer pixel should reveal background {bg_ref:?}, got {corner_out:?}"
+    );
+    // Drop shadow underneath right-bottom of card at (57, 50) is significantly darker than background!
+    let shadow_px = pixel(&rgba, 57, 50);
+    assert!(
+        shadow_px[0] + 25 < bg_ref[0],
+        "drop shadow must darken background ({bg_ref:?} -> {shadow_px:?})"
+    );
+    // Ring band at (98, 34) is vivid emerald green while hollow center (86, 34) stays background!
+    let ring_band = pixel(&rgba, 98, 34);
+    let ring_hole = pixel(&rgba, 86, 34);
+    assert!(
+        ring_band[1] > 195 && ring_band[0] < 70,
+        "ring band should be emerald, got {ring_band:?}"
+    );
+    assert_eq!(
+        ring_hole, bg_ref,
+        "ring center hole must remain untouched background"
+    );
+    // Circle interior (130, 32) is crimson red, white stroke at (141, 32).
+    let circ_mid = pixel(&rgba, 130, 32);
+    let circ_edge = pixel(&rgba, 141, 32);
+    assert!(
+        circ_mid[0] > 210 && circ_mid[1] < 80,
+        "circle center should be crimson, got {circ_mid:?}"
+    );
+    assert!(
+        circ_edge[0] > 200 && circ_edge[1] > 200 && circ_edge[2] > 200,
+        "circle stroke should be crisp white, got {circ_edge:?}"
+    );
+    // Diagonal rotated capsule midpoint (107, 67) is vivid cyan; off-line (107, 78) stays background!
+    let cap_mid = pixel(&rgba, 107, 67);
+    let cap_miss = pixel(&rgba, 107, 78);
+    assert!(
+        cap_mid[1] > 190 && cap_mid[2] > 215 && cap_mid[0] < 80,
+        "diagonal capsule midpoint should be cyan, got {cap_mid:?}"
+    );
+    assert_eq!(cap_miss, bg_ref);
+
+    // Analytic shape picking matches rendered pixels!
+    assert_eq!(
+        pick_top_shape_2d(cam.pixel_to_world([98, 34]), &shapes).map(|h| h.stable_id),
+        Some(102)
+    );
+    assert_eq!(
+        pick_top_shape_2d(cam.pixel_to_world([86, 34]), &shapes),
+        None
+    );
+    assert_eq!(
+        pick_top_shape_2d(cam.pixel_to_world([107, 67]), &shapes).map(|h| h.stable_id),
+        Some(104)
+    );
+
+    // 2. End-to-end Camera2d::screen_to_world + rotated Sprite2d picking verified against live GPU RGB!
+    let tex_red = renderer
+        .register_rgba8_texture(&mut gpu, "pick_red", 2, 2, &make_solid([236, 48, 56, 255]))
+        .unwrap();
+    let tex_blue = renderer
+        .register_rgba8_texture(&mut gpu, "pick_blue", 2, 2, &make_solid([42, 118, 244, 255]))
+        .unwrap();
+    let mut back_s = Sprite2d::new(tex_red, [40.0, 30.0], [50.0, 24.0]);
+    back_s.sort_y = 54.0;
+    back_s.stable_id = 11;
+    let mut front_rot = Sprite2d::new(tex_blue, [45.0, 36.0], [44.0, 12.0]);
+    front_rot.rotation_rad = std::f32::consts::FRAC_PI_4; // +45 deg CW around (67, 42)
+    front_rot.sort_y = 80.0;
+    front_rot.stable_id = 22;
+    let pick_sprites = [back_s, front_rot];
+    let (pick_tex, _) = renderer
+        .render(&mut gpu, &cam, &pick_sprites, None)
+        .unwrap();
+    let pick_rgba = gpu.readback_rgba8(pick_tex).unwrap();
+
+    // Sample a grid of screen pixels across a 2x scaled virtual canvas (320x180) and assert that
+    // pick_top_sprite_2d agrees with the exact GPU-rasterized RGB color on every interior pixel!
+    let mut verified_blue = 0u32;
+    let mut verified_red = 0u32;
+    for y in (15..75).step_by(3) {
+        for x in (30..105).step_by(3) {
+            let sx = f32::from(u16::try_from(x).unwrap()) * 2.0 + 1.0;
+            let sy = f32::from(u16::try_from(y).unwrap()) * 2.0 + 1.0;
+            let world_pt = cam.screen_to_world([sx, sy], [W * 2, H * 2]);
+            let px = pixel(&pick_rgba, x, y);
+            let picked = pick_top_sprite_2d(world_pt, &pick_sprites).map(|h| h.stable_id);
+            if px == [42, 118, 244, 255] {
+                assert_eq!(
+                    picked,
+                    Some(22),
+                    "blue pixel ({x},{y}) must pick rotated sprite 22"
+                );
+                verified_blue += 1;
+            } else if px == [236, 48, 56, 255] {
+                assert_eq!(
+                    picked,
+                    Some(11),
+                    "red pixel ({x},{y}) must pick back sprite 11"
+                );
+                verified_red += 1;
+            }
+        }
+    }
+    assert!(
+        verified_blue >= 35 && verified_red >= 60,
+        "must verify dense interior hits on both rotated and unrotated sprites: blue={verified_blue} red={verified_red}"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] sdf_and_picking_ok: backend={:?} shape_draws={} card_fill={card_fill:?} shadow={shadow_px:?} ring_band={ring_band:?} cap={cap_mid:?} pick_blue={verified_blue} pick_red={verified_red}",
+        gpu.capabilities().backend,
+        stats.shape_draw_calls,
     );
 
     renderer.destroy(&mut gpu).unwrap();

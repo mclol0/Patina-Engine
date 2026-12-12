@@ -21,6 +21,7 @@ use crate::lighting::{
     DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings, pack_raw_lights,
     preprocess_lights_cpu,
 };
+use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, SortKey2d};
 
 /// Maximum texture slots inside the 2D sprite [`TextureTable`] (slot `0` is reserved error checker).
@@ -123,13 +124,17 @@ impl Default for Renderer2dConfig {
     }
 }
 
-/// Per-frame telemetry returned by [`Renderer2d::render`].
+/// Per-frame telemetry returned by [`Renderer2d::render`] and [`Renderer2d::render_with_shapes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameStats2d {
     /// Total sprites submitted this frame.
     pub sprite_count: u32,
-    /// Number of instanced sprite draw calls issued in the main 2D pass.
+    /// Number of instanced sprite draw calls issued across the 2D passes.
     pub sprite_draw_calls: u32,
+    /// Total 2D SDF vector shapes submitted this frame.
+    pub shape_count: u32,
+    /// Number of instanced SDF vector shape draw calls issued across the 2D passes.
+    pub shape_draw_calls: u32,
     /// Active texture-table physical lowering.
     pub table_mode: ResourceTableMode,
     /// Whether the removable 2D lighting feature executed this frame.
@@ -817,10 +822,14 @@ pub struct Renderer2d {
     camera_bgl: BindGroupLayoutHandle,
     camera_bg: BindGroupHandle,
     instance_ring: DynamicBufferRing,
+    sdf_ring: DynamicBufferRing,
     sprite_shader: engine_gpu::ShaderHandle,
     pipe_opaque: RenderPipelineHandle,
     pipe_alpha: RenderPipelineHandle,
     pipe_additive: RenderPipelineHandle,
+    sdf_shader: engine_gpu::ShaderHandle,
+    sdf_pipe_alpha: RenderPipelineHandle,
+    sdf_pipe_additive: RenderPipelineHandle,
     scene_color: TextureHandle,
     lit_color: TextureHandle,
     nearest_sampler: SamplerHandle,
@@ -960,6 +969,59 @@ impl Renderer2d {
         let pipe_alpha = make_pipe(gpu, "renderer2d_alpha", BlendMode::AlphaBlend)?;
         let pipe_additive = make_pipe(gpu, "renderer2d_additive", BlendMode::Additive)?;
 
+        let sdf_stride = u64::try_from(std::mem::size_of::<GpuSdfShape2d>()).unwrap();
+        let sdf_ring_bytes =
+            u64::from(config.max_sprites_per_frame.clamp(256, 4096)) * sdf_stride + 256;
+        let sdf_ring = DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "renderer2d_sdf_ring".to_owned(),
+                bytes_per_frame: sdf_ring_bytes,
+                frames_in_flight: 2,
+                usage: BufferUsage::VERTEX,
+            },
+        )?;
+        let sdf_shader = gpu.create_shader(&ShaderDesc {
+            label: "renderer2d_sdf_wgsl".to_owned(),
+            wgsl: SDF_SHAPE_2D_WGSL.to_owned(),
+        })?;
+        let sdf_layout = VertexBufferLayout {
+            array_stride: sdf_stride,
+            step_mode: VertexStepMode::Instance,
+            attributes: (0u32..7)
+                .map(|loc| VertexAttribute {
+                    offset: u64::from(loc) * 16,
+                    shader_location: loc,
+                    format: VertexFormat::Float32x4,
+                })
+                .collect(),
+        };
+        let make_sdf_pipe = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: label.to_owned(),
+                shader: sdf_shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl],
+                vertex_buffers: vec![sdf_layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })
+        };
+        let sdf_pipe_alpha = make_sdf_pipe(
+            gpu,
+            "renderer2d_sdf_alpha",
+            BlendMode::PremultipliedAlpha,
+        )?;
+        let sdf_pipe_additive =
+            make_sdf_pipe(gpu, "renderer2d_sdf_additive", BlendMode::Additive)?;
+
         let scene_color = gpu.create_texture(&TextureDesc {
             label: "renderer2d_scene_color".to_owned(),
             width: config.width,
@@ -1024,10 +1086,14 @@ impl Renderer2d {
             camera_bgl,
             camera_bg,
             instance_ring,
+            sdf_ring,
             sprite_shader,
             pipe_opaque,
             pipe_alpha,
             pipe_additive,
+            sdf_shader,
+            sdf_pipe_alpha,
+            sdf_pipe_additive,
             scene_color,
             lit_color,
             nearest_sampler,
@@ -1388,8 +1454,44 @@ impl Renderer2d {
         sprites: &[Sprite2d],
         lighting_settings: Option<&Lighting2dSettings>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_with_shapes(gpu, camera, sprites, &[], lighting_settings)
+    }
+
+    /// Renders sorted 2D sprites interleaved with GPU-accelerated SDF [`VectorShape2d`] primitives
+    /// in exact `(SortKey2d, stable_id)` painter order, plus optional dynamic 2D lighting.
+    ///
+    /// When 2D lighting is active, both sprites and vector shapes on `Layer2d::UI` and above
+    /// composite unlit on top of the lit world so HUD cards, selection overlays, and pixel text
+    /// stay sharp and readable.
+    pub fn render_with_shapes(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        enum DrawItem<'a> {
+            Sprite(&'a Sprite2d),
+            Shape(&'a VectorShape2d),
+        }
+        enum DrawOp {
+            Sprite {
+                blend: BlendMode,
+                bind_group: BindGroupHandle,
+                start: u32,
+                end: u32,
+            },
+            Shape {
+                blend: BlendMode,
+                start: u32,
+                end: u32,
+            },
+        }
+
         self.table.begin_frame(gpu)?;
         self.instance_ring.begin_frame();
+        self.sdf_ring.begin_frame();
 
         let compiled = self
             .features
@@ -1415,62 +1517,112 @@ impl Renderer2d {
         let cam_ubo = camera.to_uniform();
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
 
-        // Sort deterministically by (64-bit SortKey2d, stable_id).
-        let mut keyed: Vec<(SortKey2d, u64, &Sprite2d)> = sprites
-            .iter()
-            .enumerate()
-            .map(|(seq, s)| {
-                let tex_bucket =
-                    u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
-                let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-                let key = SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16);
-                (key, s.stable_id, s)
-            })
-            .collect();
+        // Sort sprites and SDF vector shapes together deterministically by (64-bit SortKey2d, stable_id).
+        let mut keyed: Vec<(SortKey2d, u64, DrawItem<'_>)> =
+            Vec::with_capacity(sprites.len().saturating_add(shapes.len()));
+        for (seq, s) in sprites.iter().enumerate() {
+            let tex_bucket =
+                u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+            let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+            let key = SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16);
+            keyed.push((key, s.stable_id, DrawItem::Sprite(s)));
+        }
+        for (seq, sh) in shapes.iter().enumerate() {
+            let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+            let key = SortKey2d::new(sh.layer, sh.blend, sh.sort_y, 0, seq_u16);
+            keyed.push((key, sh.stable_id, DrawItem::Shape(sh)));
+        }
         keyed.sort_unstable_by_key(|(k, id, _)| (*k, *id));
 
-        let mut instances = Vec::with_capacity(keyed.len());
-        let mut world_batches: Vec<(BlendMode, BindGroupHandle, u32, u32)> = Vec::new();
-        let mut ui_batches: Vec<(BlendMode, BindGroupHandle, u32, u32)> = Vec::new();
-        for (_, _, sprite) in &keyed {
-            let resolved = self.table.resolve_or_error(sprite.texture);
-            let idx = u32::try_from(instances.len()).map_err(|_| GpuError::ArithmeticOverflow {
-                context: "Renderer2d::instance_index",
-            })?;
-            let [u0, v0, u1, v1] = sprite.uv_rect;
-            let (fu0, fu1) = if sprite.flip_x { (u1, u0) } else { (u0, u1) };
-            let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
-            let (rot_sin, rot_cos) = sprite.rotation_rad.sin_cos();
-            instances.push(SpriteInstanceGpu {
-                pos_size: [
-                    sprite.pos_px[0],
-                    sprite.pos_px[1],
-                    sprite.size_px[0],
-                    sprite.size_px[1],
-                ],
-                uv_rect: [fu0, fv0, fu1, fv1],
-                tint: sprite.tint,
-                tex_index: resolved.shader_index,
-                rot_cos,
-                rot_sin,
-                _pad: 0,
-            });
-            // When 2D dynamic lighting is active, Layer2d::UI+ composites unlit AFTER lighting
-            // so HUD panels and pixel text stay razor-sharp and never fall into world shadows.
-            let target_batches = if lighting_active && sprite.layer >= Layer2d::UI {
-                &mut ui_batches
-            } else {
-                &mut world_batches
-            };
-            // In NativeBindingArray mode, all textures share one BindGroupHandle, so consecutive
-            // sprites with the same BlendMode merge into ONE instanced draw call automatically!
-            if let Some(last) = target_batches.last_mut()
-                && last.0 == sprite.blend
-                && last.1 == resolved.bind_group
-            {
-                last.3 += 1;
-            } else {
-                target_batches.push((sprite.blend, resolved.bind_group, idx, idx + 1));
+        let mut instances = Vec::with_capacity(sprites.len());
+        let mut shape_instances = Vec::with_capacity(shapes.len());
+        let mut world_ops: Vec<DrawOp> = Vec::new();
+        let mut ui_ops: Vec<DrawOp> = Vec::new();
+        let mut sprite_draw_calls: u32 = 0;
+        let mut shape_draw_calls: u32 = 0;
+
+        for (_, _, item) in &keyed {
+            match item {
+                DrawItem::Sprite(sprite) => {
+                    let resolved = self.table.resolve_or_error(sprite.texture);
+                    let idx = u32::try_from(instances.len()).map_err(|_| {
+                        GpuError::ArithmeticOverflow {
+                            context: "Renderer2d::instance_index",
+                        }
+                    })?;
+                    let [u0, v0, u1, v1] = sprite.uv_rect;
+                    let (fu0, fu1) = if sprite.flip_x { (u1, u0) } else { (u0, u1) };
+                    let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
+                    let (rot_sin, rot_cos) = sprite.rotation_rad.sin_cos();
+                    instances.push(SpriteInstanceGpu {
+                        pos_size: [
+                            sprite.pos_px[0],
+                            sprite.pos_px[1],
+                            sprite.size_px[0],
+                            sprite.size_px[1],
+                        ],
+                        uv_rect: [fu0, fv0, fu1, fv1],
+                        tint: sprite.tint,
+                        tex_index: resolved.shader_index,
+                        rot_cos,
+                        rot_sin,
+                        _pad: 0,
+                    });
+                    let target_ops = if lighting_active && sprite.layer >= Layer2d::UI {
+                        &mut ui_ops
+                    } else {
+                        &mut world_ops
+                    };
+                    if let Some(DrawOp::Sprite {
+                        blend,
+                        bind_group,
+                        end,
+                        ..
+                    }) = target_ops.last_mut()
+                        && *blend == sprite.blend
+                        && *bind_group == resolved.bind_group
+                    {
+                        *end += 1;
+                    } else {
+                        target_ops.push(DrawOp::Sprite {
+                            blend: sprite.blend,
+                            bind_group: resolved.bind_group,
+                            start: idx,
+                            end: idx + 1,
+                        });
+                        sprite_draw_calls = sprite_draw_calls.saturating_add(1);
+                    }
+                }
+                DrawItem::Shape(shape) => {
+                    let idx = u32::try_from(shape_instances.len()).map_err(|_| {
+                        GpuError::ArithmeticOverflow {
+                            context: "Renderer2d::shape_instance_index",
+                        }
+                    })?;
+                    shape_instances.push(pack_gpu_sdf_shape(shape));
+                    let shape_blend = if shape.blend == BlendMode::Additive {
+                        BlendMode::Additive
+                    } else {
+                        BlendMode::PremultipliedAlpha
+                    };
+                    let target_ops = if lighting_active && shape.layer >= Layer2d::UI {
+                        &mut ui_ops
+                    } else {
+                        &mut world_ops
+                    };
+                    if let Some(DrawOp::Shape { blend, end, .. }) = target_ops.last_mut()
+                        && *blend == shape_blend
+                    {
+                        *end += 1;
+                    } else {
+                        target_ops.push(DrawOp::Shape {
+                            blend: shape_blend,
+                            start: idx,
+                            end: idx + 1,
+                        });
+                        shape_draw_calls = shape_draw_calls.saturating_add(1);
+                    }
+                }
             }
         }
 
@@ -1478,6 +1630,11 @@ impl Renderer2d {
             None
         } else {
             Some(self.instance_ring.write_slice(gpu, &instances)?)
+        };
+        let shape_slice = if shape_instances.is_empty() {
+            None
+        } else {
+            Some(self.sdf_ring.write_slice(gpu, &shape_instances)?)
         };
 
         // Upload lighting parameters if the removable lighting feature is active.
@@ -1508,6 +1665,76 @@ impl Renderer2d {
             })?;
         }
 
+        let camera_bg = self.camera_bg;
+        let quad_ib = self.quad_ib;
+        let pipe_opaque = self.pipe_opaque;
+        let pipe_alpha = self.pipe_alpha;
+        let pipe_additive = self.pipe_additive;
+        let sdf_pipe_alpha = self.sdf_pipe_alpha;
+        let sdf_pipe_additive = self.sdf_pipe_additive;
+
+        let emit_ops = |pass: &mut engine_gpu::RenderPassEncoder<'_>,
+                        ops: &[DrawOp]|
+         -> Result<(), GpuError> {
+            if ops.is_empty() {
+                return Ok(());
+            }
+            pass.set_bind_group(0, camera_bg)?;
+            pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+            let mut bound_kind: u8 = 0; // 1 = sprite slice, 2 = sdf shape slice
+            for op in ops {
+                match *op {
+                    DrawOp::Sprite {
+                        blend,
+                        bind_group,
+                        start,
+                        end,
+                    } => {
+                        if let Some(slice) = instance_slice {
+                            if bound_kind != 1 {
+                                pass.set_vertex_buffer_slice(
+                                    0,
+                                    slice.buffer,
+                                    slice.offset,
+                                    Some(slice.size_bytes),
+                                )?;
+                                bound_kind = 1;
+                            }
+                            let pipe = match blend {
+                                BlendMode::Opaque => pipe_opaque,
+                                BlendMode::Additive => pipe_additive,
+                                _ => pipe_alpha,
+                            };
+                            pass.set_pipeline(pipe)?;
+                            pass.set_bind_group(1, bind_group)?;
+                            pass.draw_indexed(0..6, 0, start..end);
+                        }
+                    }
+                    DrawOp::Shape { blend, start, end } => {
+                        if let Some(slice) = shape_slice {
+                            if bound_kind != 2 {
+                                pass.set_vertex_buffer_slice(
+                                    0,
+                                    slice.buffer,
+                                    slice.offset,
+                                    Some(slice.size_bytes),
+                                )?;
+                                bound_kind = 2;
+                            }
+                            let pipe = if blend == BlendMode::Additive {
+                                sdf_pipe_additive
+                            } else {
+                                sdf_pipe_alpha
+                            };
+                            pass.set_pipeline(pipe)?;
+                            pass.draw_indexed(0..6, 0, start..end);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
         let [cr, cg, cb, ca] = self.config.clear_rgba8;
         enc.render_pass(
             gpu,
@@ -1520,29 +1747,7 @@ impl Renderer2d {
                 )],
                 depth_attachment: None,
             },
-            |pass| {
-                if let Some(slice) = instance_slice {
-                    pass.set_bind_group(0, self.camera_bg)?;
-                    pass.set_vertex_buffer_slice(
-                        0,
-                        slice.buffer,
-                        slice.offset,
-                        Some(slice.size_bytes),
-                    )?;
-                    pass.set_index_buffer(self.quad_ib, IndexFormat::Uint16)?;
-                    for &(blend, bg, start, end) in &world_batches {
-                        let pipe = match blend {
-                            BlendMode::Opaque => self.pipe_opaque,
-                            BlendMode::Additive => self.pipe_additive,
-                            _ => self.pipe_alpha,
-                        };
-                        pass.set_pipeline(pipe)?;
-                        pass.set_bind_group(1, bg)?;
-                        pass.draw_indexed(0..6, 0, start..end);
-                    }
-                }
-                Ok(())
-            },
+            |pass| emit_ops(pass, &world_ops),
         )?;
 
         let output_tex = if lighting_active {
@@ -1581,10 +1786,8 @@ impl Renderer2d {
             self.scene_color
         };
 
-        // Composite unlit Layer2d::UI overlay cleanly on top of the lit frame when present.
-        if !ui_batches.is_empty()
-            && let Some(slice) = instance_slice
-        {
+        // Composite unlit Layer2d::UI overlay (sprites + SDF vector UI shapes) on top of the lit frame.
+        if !ui_ops.is_empty() {
             enc.render_pass(
                 gpu,
                 None,
@@ -1598,38 +1801,19 @@ impl Renderer2d {
                     }],
                     depth_attachment: None,
                 },
-                |pass| {
-                    pass.set_bind_group(0, self.camera_bg)?;
-                    pass.set_vertex_buffer_slice(
-                        0,
-                        slice.buffer,
-                        slice.offset,
-                        Some(slice.size_bytes),
-                    )?;
-                    pass.set_index_buffer(self.quad_ib, IndexFormat::Uint16)?;
-                    for &(blend, bg, start, end) in &ui_batches {
-                        let pipe = match blend {
-                            BlendMode::Opaque => self.pipe_opaque,
-                            BlendMode::Additive => self.pipe_additive,
-                            _ => self.pipe_alpha,
-                        };
-                        pass.set_pipeline(pipe)?;
-                        pass.set_bind_group(1, bg)?;
-                        pass.draw_indexed(0..6, 0, start..end);
-                    }
-                    Ok(())
-                },
+                |pass| emit_ops(pass, &ui_ops),
             )?;
         }
 
         gpu.try_submit(enc)?;
 
-        let total_draws = world_batches.len().saturating_add(ui_batches.len());
         Ok((
             output_tex,
             FrameStats2d {
                 sprite_count: u32::try_from(instances.len()).unwrap_or(u32::MAX),
-                sprite_draw_calls: u32::try_from(total_draws).unwrap_or(u32::MAX),
+                sprite_draw_calls,
+                shape_count: u32::try_from(shape_instances.len()).unwrap_or(u32::MAX),
+                shape_draw_calls,
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
@@ -1707,6 +1891,11 @@ impl Renderer2d {
         }
         gpu.destroy_shader(self.present_shader)?;
         gpu.destroy_bind_group_layout(self.present_bgl)?;
+
+        gpu.destroy_render_pipeline(self.sdf_pipe_additive)?;
+        gpu.destroy_render_pipeline(self.sdf_pipe_alpha)?;
+        gpu.destroy_shader(self.sdf_shader)?;
+        self.sdf_ring.destroy(gpu)?;
 
         gpu.destroy_render_pipeline(self.pipe_additive)?;
         gpu.destroy_render_pipeline(self.pipe_alpha)?;
@@ -1854,6 +2043,26 @@ mod shader_tests {
             ],
             ..ShaderContract::default()
         })
+        .unwrap();
+
+        let sdf = validate_contract(&ShaderContract {
+            name: "sdf_shape_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SDF_SHAPE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        sdf.assert_struct_layout::<Camera2dUniform>(
+            "Camera2dUniform",
+            &[(
+                "origin_inv_size",
+                offset_of!(Camera2dUniform, origin_inv_size),
+            )],
+        )
         .unwrap();
     }
 }
