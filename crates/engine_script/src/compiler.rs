@@ -14,6 +14,150 @@ use crate::types::{
     ScriptType, ScriptValue, Span, closest_match,
 };
 
+/// Which procedures each procedure calls and which touch the shared world themselves, for
+/// computing [`CompiledHandler::uses_shared_world`] transitively.
+struct ProcGraph<'a> {
+    active_procs: &'a BTreeMap<String, String>,
+    /// Per procedure key: whether its own body touches the shared world, and the keys it calls.
+    nodes: BTreeMap<String, (bool, BTreeSet<String>)>,
+}
+
+impl<'a> ProcGraph<'a> {
+    fn new(
+        procs: &BTreeMap<String, CompiledProc>,
+        active_procs: &'a BTreeMap<String, String>,
+    ) -> Self {
+        let mut graph = Self {
+            active_procs,
+            nodes: BTreeMap::new(),
+        };
+        for (key, p) in procs {
+            let mut direct = false;
+            let mut calls = BTreeSet::new();
+            graph.walk_block(&p.body, &mut direct, &mut calls);
+            graph.nodes.insert(key.clone(), (direct, calls));
+        }
+        graph
+    }
+
+    /// The procedure a call names, as the runtime resolves it: a qualified key as written, a
+    /// bare name through this object's active procedures.
+    fn resolve(&self, key: &str) -> String {
+        if key.contains("::") {
+            key.to_owned()
+        } else {
+            self.active_procs
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| key.to_owned())
+        }
+    }
+
+    fn walk_block(&self, body: &[IrStmt], direct: &mut bool, calls: &mut BTreeSet<String>) {
+        for stmt in body {
+            match stmt {
+                IrStmt::Let { value, .. } | IrStmt::SetState { value, .. } => {
+                    self.walk_expr(value, direct, calls);
+                }
+                IrStmt::Action { args, access, .. } => {
+                    *direct |= *access == AccessFootprint::SharedWorld;
+                    self.walk_args(args, direct, calls);
+                }
+                IrStmt::CallProc { proc_key, args, .. } => {
+                    calls.insert(self.resolve(proc_key));
+                    self.walk_args(args, direct, calls);
+                }
+                IrStmt::Return { value, .. } => {
+                    if let Some(value) = value {
+                        self.walk_expr(value, direct, calls);
+                    }
+                }
+                IrStmt::ScheduleTimer { delay, args, .. } => {
+                    self.walk_expr(delay, direct, calls);
+                    self.walk_args(args, direct, calls);
+                }
+                IrStmt::Repeat { count, body, .. } => {
+                    self.walk_expr(count, direct, calls);
+                    self.walk_block(body, direct, calls);
+                }
+                IrStmt::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.walk_expr(cond, direct, calls);
+                    self.walk_block(then_branch, direct, calls);
+                    self.walk_block(else_branch, direct, calls);
+                }
+            }
+        }
+    }
+
+    fn walk_args(
+        &self,
+        args: &[(String, IrExpr)],
+        direct: &mut bool,
+        calls: &mut BTreeSet<String>,
+    ) {
+        for (_, arg) in args {
+            self.walk_expr(arg, direct, calls);
+        }
+    }
+
+    fn walk_expr(&self, expr: &IrExpr, direct: &mut bool, calls: &mut BTreeSet<String>) {
+        match &expr.kind {
+            IrExprKind::Const(_)
+            | IrExprKind::SelfEntity
+            | IrExprKind::ReadLocal(_)
+            | IrExprKind::ReadParam(_)
+            | IrExprKind::ReadState(_) => {}
+            IrExprKind::Unary { expr, .. } => self.walk_expr(expr, direct, calls),
+            IrExprKind::Binary { lhs, rhs, .. } => {
+                self.walk_expr(lhs, direct, calls);
+                self.walk_expr(rhs, direct, calls);
+            }
+            IrExprKind::Query { args, access, .. } => {
+                *direct |= *access == AccessFootprint::SharedWorld;
+                self.walk_args(args, direct, calls);
+            }
+            IrExprKind::PureProc { proc_key, args } => {
+                calls.insert(self.resolve(proc_key));
+                self.walk_args(args, direct, calls);
+            }
+        }
+    }
+
+    /// Whether any procedure reachable from `start` touches the shared world. Iterative, with a
+    /// visited set, so recursive procedures terminate.
+    fn reaches_from(&self, mut stack: Vec<String>) -> bool {
+        let mut seen = BTreeSet::new();
+        while let Some(key) = stack.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some((direct, calls)) = self.nodes.get(&key) {
+                if *direct {
+                    return true;
+                }
+                stack.extend(calls.iter().cloned());
+            }
+        }
+        false
+    }
+
+    fn reaches_shared_from_proc(&self, key: &str) -> bool {
+        self.reaches_from(vec![key.to_owned()])
+    }
+
+    fn reaches_shared(&self, body: &[IrStmt]) -> bool {
+        let mut direct = false;
+        let mut calls = BTreeSet::new();
+        self.walk_block(body, &mut direct, &mut calls);
+        direct || self.reaches_from(calls.into_iter().collect())
+    }
+}
+
 /// Supported Patina Script language major version (`v1`).
 pub const SUPPORTED_LANGUAGE_MAJOR: u32 = 1;
 
@@ -121,6 +265,11 @@ pub struct CompiledProc {
     pub params: Vec<(String, ScriptType)>,
     pub return_type: Option<ScriptType>,
     pub body: Vec<IrStmt>,
+    /// Whether running this procedure can reach a `SharedWorld` action or query, directly or
+    /// through the procedures it calls. Older artifacts without the field read as `false` and
+    /// are recomputed on the next compile.
+    #[serde(default)]
+    pub uses_shared_world: bool,
     pub span: Span,
 }
 
@@ -708,6 +857,7 @@ fn compile_one_object(
                     .collect(),
                 return_type: p.return_type.clone(),
                 body: ir_body,
+                uses_shared_world: shared,
                 span: p.span,
             },
         );
@@ -895,6 +1045,16 @@ fn compile_one_object(
         .any(|d| d.severity == DiagnosticSeverity::Error)
     {
         return (None, diags);
+    }
+
+    // A handler that calls a procedure that touches the shared world touches it too. Computed
+    // on the linked maps, since bare procedure names dispatch through this object's overrides.
+    let graph = ProcGraph::new(&procs, &active_procs);
+    for (key, proc_) in &mut procs {
+        proc_.uses_shared_world = graph.reaches_shared_from_proc(key);
+    }
+    for handler in handlers.values_mut() {
+        handler.uses_shared_world = graph.reaches_shared(&handler.body);
     }
 
     // Compute transitive `artifact_hash` (`source + parent.artifact_hash + registry.schema_hash()`):

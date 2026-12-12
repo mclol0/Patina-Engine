@@ -1,0 +1,214 @@
+//! Job-pool determinism checks from the scripting audit (P0-1a/b/b2): a `JobPool` must give
+//! the same results as the serial path, and shared-world work must stay on the serial lane.
+
+#[test]
+fn timer_cap_rollback_matches_between_serial_and_job_pool() {
+    use std::collections::BTreeMap;
+
+    use engine_core::jobs::JobPool;
+    use engine_script::{
+        BehaviorRegistry, ExecutionLimits, InteractionIntent, ScriptRuntime, ScriptValue,
+        compile_pscript,
+    };
+
+    let src = "object Bell\n  state rings: Int = 0\n  signal toll(times: Int)\n\n  on interact(player)\n    set rings = rings + 1\n    say \"Bong.\" to player\n    after 100 ticks emit toll(times: 1)\n  end\n\n  on toll(times: Int)\n    set rings = rings + 0\n  end\nend\n";
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let compiled = compile_pscript("behaviors/bell.pscript", src, &registry);
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    let artifact = compiled.artifact.expect("compiled Bell");
+    let tap = |session: &str, sequence: u64| InteractionIntent {
+        session: session.to_owned(),
+        sequence,
+        target: 7,
+    };
+    let run = |pool: Option<&JobPool>| {
+        let mut rt = ScriptRuntime::new().with_limits(ExecutionLimits {
+            max_timers_per_instance: 1,
+            ..ExecutionLimits::default()
+        });
+        rt.register_behavior(artifact.clone());
+        rt.register_session("alice", 3);
+        rt.register_session("bea", 4);
+        rt.spawn_instance(7, "behaviors/bell.pscript", BTreeMap::new())
+            .expect("spawn Bell");
+        let first = rt.step_tick(1, &[tap("alice", 1)], pool);
+        assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
+        // The tick-1 toll is still pending, so both taps exceed the 1-timer cap and roll back.
+        let out = rt.step_tick(50, &[tap("alice", 2), tap("bea", 1)], pool);
+        let codes: Vec<String> = out.diagnostics.iter().map(|d| d.code.clone()).collect();
+        (
+            rt.instance_state(7, "rings").cloned(),
+            codes,
+            out.dialogue.len(),
+        )
+    };
+    let serial = run(None);
+    assert_eq!(
+        serial,
+        (
+            Some(ScriptValue::Int(1)),
+            vec!["PS0201".to_owned(), "PS0201".to_owned()],
+            0
+        )
+    );
+    for pool in [
+        JobPool::single_worker_reference(),
+        JobPool::with_workers(2, 16),
+    ] {
+        assert_eq!(run(Some(&pool)), serial, "workers={}", pool.worker_count());
+    }
+}
+
+#[test]
+fn shared_world_query_handlers_run_on_the_serial_lane() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use engine_core::jobs::JobPool;
+    use engine_script::{
+        AccessFootprint, BehaviorRegistry, InteractionIntent, QueryDescriptor, ScriptRuntime,
+        ScriptType, ScriptValue, compile_pscript,
+    };
+
+    let mut registry = BehaviorRegistry::with_patina_defaults();
+    registry.register_query(QueryDescriptor {
+        id: "game.ticket".to_owned(),
+        params: Vec::new(),
+        return_type: ScriptType::Int,
+        label: "Next ticket".to_owned(),
+        help: "Hands out the next shared ticket number.".to_owned(),
+        provider: "test.world 0.1".to_owned(),
+        access: AccessFootprint::SharedWorld,
+        registered_by: "runtime_state_audit".to_owned(),
+    });
+    let src = "object Counter\n  state seen: Int = 0\n\n  on interact(player)\n    set seen = game.ticket()\n  end\nend\n";
+    let compiled = compile_pscript("behaviors/counter.pscript", src, &registry);
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    let artifact = compiled.artifact.expect("compiled Counter");
+    assert!(artifact.handlers["patina.interact"].uses_shared_world);
+
+    let main = std::thread::current().id();
+    let callers = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::clone(&callers);
+    let mut rt = ScriptRuntime::new();
+    rt.register_behavior(artifact);
+    rt.register_query_handler(
+        "game.ticket",
+        Arc::new(
+            move |_id: u64, _args: &BTreeMap<String, ScriptValue>| -> Result<ScriptValue, String> {
+                let mut seen = rec.lock().expect("callers");
+                seen.push(std::thread::current().id());
+                Ok(ScriptValue::Int(
+                    i64::try_from(seen.len()).expect("small count"),
+                ))
+            },
+        ),
+    );
+    rt.register_session("alice", 3);
+    rt.register_session("bea", 4);
+    rt.spawn_instance(7, "behaviors/counter.pscript", BTreeMap::new())
+        .expect("spawn 7");
+    rt.spawn_instance(8, "behaviors/counter.pscript", BTreeMap::new())
+        .expect("spawn 8");
+    let pool = JobPool::with_workers(2, 16);
+    let intents = [
+        InteractionIntent {
+            session: "alice".to_owned(),
+            sequence: 1,
+            target: 7,
+        },
+        InteractionIntent {
+            session: "bea".to_owned(),
+            sequence: 1,
+            target: 8,
+        },
+    ];
+    let out = rt.step_tick(1, &intents, Some(&pool));
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let callers = callers.lock().expect("callers").clone();
+    assert_eq!(callers.len(), 2, "one query call per work item");
+    assert!(
+        callers.iter().all(|&id| id == main),
+        "SharedWorld query ran off the serial lane: {callers:?}"
+    );
+}
+
+#[test]
+fn handler_calling_a_shared_world_proc_uses_the_shared_world() {
+    use engine_script::{AccessFootprint, ActionDescriptor, BehaviorRegistry, compile_pscript};
+
+    let mut registry = BehaviorRegistry::with_patina_defaults();
+    registry.register_action(ActionDescriptor {
+        id: "world.ring_bell".to_owned(),
+        label: "Ring the town bell".to_owned(),
+        help: "Rings the shared town bell.".to_owned(),
+        params: Vec::new(),
+        example_pscript: "do world.ring_bell()".to_owned(),
+        provider: "test.world 0.1".to_owned(),
+        access: AccessFootprint::SharedWorld,
+        registered_by: "runtime_state_audit".to_owned(),
+    });
+    let direct = "object Direct\n  on interact(player)\n    do world.ring_bell()\n  end\nend\n";
+    let via_proc = "object ViaProc\n  proc ring(who: Entity)\n    do world.ring_bell()\n  end\n\n  on interact(player)\n    call ring(who: player)\n  end\nend\n";
+    for (asset, src) in [
+        ("behaviors/direct.pscript", direct),
+        ("behaviors/via_proc.pscript", via_proc),
+    ] {
+        let compiled = compile_pscript(asset, src, &registry);
+        assert!(compiled.is_ok(), "{asset}: {:?}", compiled.diagnostics);
+        let artifact = compiled.artifact.expect("artifact");
+        assert!(
+            artifact.handlers["patina.interact"].uses_shared_world,
+            "{asset}: handler reaches a SharedWorld action"
+        );
+    }
+}
+
+fn bell_registry() -> engine_script::BehaviorRegistry {
+    use engine_script::{AccessFootprint, ActionDescriptor, BehaviorRegistry};
+    let mut registry = BehaviorRegistry::with_patina_defaults();
+    registry.register_action(ActionDescriptor {
+        id: "world.ring_bell".to_owned(),
+        label: "Ring the town bell".to_owned(),
+        help: "Rings the shared town bell.".to_owned(),
+        params: Vec::new(),
+        example_pscript: "do world.ring_bell()".to_owned(),
+        provider: "test.world 0.1".to_owned(),
+        access: AccessFootprint::SharedWorld,
+        registered_by: "runtime_state_audit".to_owned(),
+    });
+    registry
+}
+
+#[test]
+fn an_override_that_rings_the_bell_flags_the_inherited_handler() {
+    use std::collections::BTreeMap;
+    // The parent's handler calls `greet`, which only talks; the child's override rings the
+    // shared bell. Bare calls dispatch through the child's overrides, so the child's copy of
+    // the inherited handler touches the shared world and the parent's does not.
+    let base = "object Base\n  proc greet(who: Entity)\n    say \"Hi.\" to who\n  end\n\n  on interact(player)\n    call greet(who: player)\n  end\nend\n";
+    let child = "object Child extends Base\n  override proc greet(who: Entity)\n    do world.ring_bell()\n  end\nend\n";
+    let sources = BTreeMap::from([
+        ("behaviors/base.pscript".to_owned(), base.to_owned()),
+        ("behaviors/child.pscript".to_owned(), child.to_owned()),
+    ]);
+    let package = engine_script::compile_package(&sources, &bell_registry());
+    assert!(package.diagnostics.is_empty(), "{:?}", package.diagnostics);
+    let base = &package.artifacts["behaviors/base.pscript"];
+    let child = &package.artifacts["behaviors/child.pscript"];
+    assert!(!base.handlers["patina.interact"].uses_shared_world);
+    assert!(child.handlers["patina.interact"].uses_shared_world);
+    assert!(child.procs["Child::greet"].uses_shared_world);
+    assert!(!child.procs["Base::greet"].uses_shared_world);
+}
+
+#[test]
+fn recursive_procedures_still_get_a_shared_world_answer() {
+    // `a` and `b` call each other; only `b` rings the bell. The walk must end and find it.
+    let src = "object Loop\n  proc a(n: Int)\n    if n > 0\n      call b(n: n - 1)\n    end\n  end\n\n  proc b(n: Int)\n    do world.ring_bell()\n    call a(n: n)\n  end\n\n  on interact(player)\n    call a(n: 2)\n  end\nend\n";
+    let compiled = engine_script::compile_pscript("behaviors/loop.pscript", src, &bell_registry());
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    let artifact = compiled.artifact.expect("artifact");
+    assert!(artifact.handlers["patina.interact"].uses_shared_world);
+    assert!(artifact.procs["Loop::a"].uses_shared_world);
+}

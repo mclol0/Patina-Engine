@@ -953,13 +953,23 @@ impl ScriptRuntime {
         //    and replaying same-instance conflicts (`guide-trace.json` tick 12!) serially!
         if let Some(job_pool) = pool {
             let mut vstate = VersionedState::new();
-            let mut initial_tokens: BTreeMap<(u64, i64), InstanceRuntimeState> = BTreeMap::new();
+            // Each token is an instance's state plus the timers it has queued, so a replayed
+            // invocation sees the timer count left by the commits before it, as the serial path
+            // does.
+            let mut initial_tokens: BTreeMap<(u64, i64), (InstanceRuntimeState, u64)> =
+                BTreeMap::new();
+            let mut pending_timers: BTreeMap<u64, u64> = BTreeMap::new();
+            for t in &self.timers {
+                let n = pending_timers.entry(t.target).or_default();
+                *n = n.saturating_add(1);
+            }
             let mut next_tok: i64 = 1;
             for (&id, inst) in &self.instances {
                 let tok = next_tok;
                 next_tok += 1;
                 vstate.insert(id, tok);
-                initial_tokens.insert((id, tok), inst.clone());
+                let pending = pending_timers.get(&id).copied().unwrap_or(0);
+                initial_tokens.insert((id, tok), (inst.clone(), pending));
             }
 
             let state_store = Arc::new(RwLock::new(initial_tokens));
@@ -972,18 +982,33 @@ impl ScriptRuntime {
 
             let store_for_eval = Arc::clone(&state_store);
             let alloc_for_eval = Arc::clone(&token_alloc);
+            // Work whose handler can reach a `SharedWorld` action or query (directly or through
+            // procedures) runs on the serial lane, on this thread in canonical order: host
+            // callbacks for shared state must never run concurrently or speculatively.
+            let shared_world: BTreeSet<(u64, String)> = work_queue
+                .iter()
+                .filter(|item| {
+                    let target = item.target_id();
+                    self.instances
+                        .get(&target)
+                        .and_then(|inst| self.behaviors.get(&inst.asset_id))
+                        .and_then(|beh| beh.handlers.get(item.trigger_id()))
+                        .is_some_and(|h| h.uses_shared_world)
+                })
+                .map(|item| (item.target_id(), item.trigger_id().to_owned()))
+                .collect();
 
             if let Ok(report) = execute_deterministic_handlers(
                 job_pool,
                 &mut vstate,
                 &work_queue,
                 &cancel,
-                |item: &RuntimeWorkItem| {
+                move |item: &RuntimeWorkItem| {
                     let t = item.target_id();
                     AccessFootprint {
                         reads: BTreeSet::from([t]),
                         writes: BTreeSet::from([t]),
-                        serial_only: false,
+                        serial_only: shared_world.contains(&(t, item.trigger_id().to_owned())),
                     }
                 },
                 move |_seq_idx, item, current_vstate| {
@@ -991,22 +1016,22 @@ impl ScriptRuntime {
                     let cur_tok = current_vstate.get(target);
                     let mut snap_map = BTreeMap::new();
                     let mut prev_state = None;
+                    let mut pending = 0;
                     if let Ok(guard) = store_for_eval.read()
-                        && let Some(inst) = guard.get(&(target, cur_tok))
+                        && let Some((inst, queued)) = guard.get(&(target, cur_tok))
                     {
                         prev_state = Some((inst.state.clone(), inst.rng_state));
+                        pending = *queued;
                         snap_map.insert(target, inst.clone());
                     }
 
-                    let res = evaluate_work_item(
-                        tick,
-                        item,
-                        &snap_map,
-                        &behaviors_arc,
-                        &queries_arc,
-                        &validators_arc,
+                    let env = EvalEnv {
+                        behaviors: &behaviors_arc,
+                        host_queries: &queries_arc,
+                        host_validators: &validators_arc,
                         limits,
-                    );
+                    };
+                    let res = evaluate_work_item(tick, item, &snap_map, &env, pending);
                     match res {
                         Ok(Some(ok)) => {
                             let new_tok = alloc_for_eval.fetch_add(1, Ordering::Relaxed);
@@ -1016,7 +1041,8 @@ impl ScriptRuntime {
                                 next_inst.state = ok.new_state.clone();
                                 next_inst.rng_state = ok.new_rng;
                                 next_inst.write_version += 1;
-                                guard.insert((target, new_tok), next_inst);
+                                let queued = pending.saturating_add(count_u64(ok.timers.len()));
+                                guard.insert((target, new_tok), (next_inst, queued));
                             }
                             StagedBatch {
                                 writes: BTreeMap::from([(target, new_tok)]),
@@ -1045,7 +1071,7 @@ impl ScriptRuntime {
                 if let Ok(guard) = state_store.read() {
                     for (&id, inst_mut) in &mut self.instances {
                         let final_tok = vstate.get(id);
-                        if let Some(updated) = guard.get(&(id, final_tok)) {
+                        if let Some((updated, _)) = guard.get(&(id, final_tok)) {
                             *inst_mut = updated.clone();
                         }
                     }
@@ -1069,15 +1095,14 @@ impl ScriptRuntime {
                     .instances
                     .get(&target)
                     .map(|i| (i.state.clone(), i.rng_state));
-                let res = evaluate_work_item(
-                    tick,
-                    item,
-                    &self.instances,
-                    &self.behaviors,
-                    &self.host_queries,
-                    &self.host_action_validators,
-                    self.limits,
-                );
+                let pending = count_u64(self.timers.iter().filter(|t| t.target == target).count());
+                let env = EvalEnv {
+                    behaviors: &self.behaviors,
+                    host_queries: &self.host_queries,
+                    host_validators: &self.host_action_validators,
+                    limits: self.limits,
+                };
+                let res = evaluate_work_item(tick, item, &self.instances, &env, pending);
                 match res {
                     Ok(Some(ok)) => {
                         if let Some(inst) = self.instances.get_mut(&target) {
@@ -1125,30 +1150,12 @@ impl ScriptRuntime {
                 let commands = eval_ok.commands;
                 let camera = eval_ok.camera;
                 let timers = eval_ok.timers;
-                let cur_timers = self.timers.iter().filter(|t| t.target == target).count();
-                if count_u64(cur_timers).saturating_add(count_u64(timers.len()))
-                    > u64::from(self.limits.max_timers_per_instance)
-                {
-                    // Atomic rollback of staged state writes on timer cap overflow!
-                    if let Some((old_state, old_rng)) = prev_state
-                        && let Some(inst) = self.instances.get_mut(&target)
-                    {
-                        inst.state = old_state;
-                        inst.rng_state = old_rng;
-                    }
-                    outcome.diagnostics.push(ScriptDiagnostic {
-                        code: "PS0201".to_owned(),
-                        severity: DiagnosticSeverity::Error,
-                        title: "Timer queue limit exceeded".to_owned(),
-                        message: format!(
-                            "Instance #{target} exceeded max_timers_per_instance ({}).",
-                            self.limits.max_timers_per_instance
-                        ),
-                        span: Span::default(),
-                        quick_fix: None,
-                    });
-                    return;
-                }
+                // Evaluation already refused anything over the timer cap.
+                debug_assert!(
+                    count_u64(self.timers.iter().filter(|t| t.target == target).count())
+                        .saturating_add(count_u64(timers.len()))
+                        <= u64::from(self.limits.max_timers_per_instance)
+                );
                 // Every ID this commit could take must exist before anything is committed.
                 let ids_needed =
                     u64::try_from(cues.len() + commands.len() + camera.len()).unwrap_or(u64::MAX);
@@ -1248,6 +1255,20 @@ impl ScriptRuntime {
 
 type VmResult<T> = Result<T, Box<ScriptDiagnostic>>;
 
+fn timer_cap_diagnostic(target: u64, limits: ExecutionLimits) -> ScriptDiagnostic {
+    ScriptDiagnostic {
+        code: "PS0201".to_owned(),
+        severity: DiagnosticSeverity::Error,
+        title: "Timer queue limit exceeded".to_owned(),
+        message: format!(
+            "Instance #{target} exceeded max_timers_per_instance ({}).",
+            limits.max_timers_per_instance
+        ),
+        span: Span::default(),
+        quick_fix: None,
+    }
+}
+
 /// An in-memory count as a fixed-width number for comparing with a limit. Counts of things in
 /// memory fit in `u64` on every target; saturate rather than wrap just in case.
 fn count_u64(n: usize) -> u64 {
@@ -1255,18 +1276,30 @@ fn count_u64(n: usize) -> u64 {
 }
 
 // Implement evaluation isolated from `&mut ScriptRuntime` so worker threads can run it safely in parallel!
+/// What every invocation in a tick evaluates against: behaviors, host callbacks and limits.
+struct EvalEnv<'a> {
+    behaviors: &'a BTreeMap<String, CompiledBehavior>,
+    host_queries: &'a BTreeMap<String, HostQueryFn>,
+    host_validators: &'a BTreeMap<String, HostActionValidatorFn>,
+    limits: ExecutionLimits,
+}
+
 fn evaluate_work_item<W>(
     tick: u64,
     item: &W,
     instances: &BTreeMap<u64, InstanceRuntimeState>,
-    behaviors: &BTreeMap<String, CompiledBehavior>,
-    host_queries: &BTreeMap<String, HostQueryFn>,
-    host_validators: &BTreeMap<String, HostActionValidatorFn>,
-    limits: ExecutionLimits,
+    env: &EvalEnv<'_>,
+    pending_timers: u64,
 ) -> VmResult<Option<EvalSuccess>>
 where
     W: WorkItemView,
 {
+    let EvalEnv {
+        behaviors,
+        host_queries,
+        host_validators,
+        limits,
+    } = *env;
     let target = item.target_id();
     let Some(inst) = instances.get(&target) else {
         return Ok(None);
@@ -1302,6 +1335,15 @@ where
     };
 
     let _ = vm.exec_block(&handler.body, &mut locals)?;
+
+    // The timer cap is checked here, before anything is staged, so a refused invocation never
+    // becomes state a later invocation in the same tick builds on. `pending_timers` is what the
+    // instance has queued after every earlier commit in canonical order, on either path.
+    if pending_timers.saturating_add(count_u64(vm.timers.len()))
+        > u64::from(limits.max_timers_per_instance)
+    {
+        return Err(Box::new(timer_cap_diagnostic(target, limits)));
+    }
 
     Ok(Some(EvalSuccess {
         new_state: vm.staged_state,
