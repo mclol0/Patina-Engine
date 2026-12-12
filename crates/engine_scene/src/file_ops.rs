@@ -15,18 +15,26 @@
 //! [`MAP_UNPARSEABLE`]), as does a map that changed on disk between reading and writing
 //! ([`MAP_CHANGED`]). Undo File Action writes the text back while the file still holds what the
 //! rename wrote, and otherwise re-points the same entities back in the file as it is now.
+//!
+//! Prefabs are re-pointed the same way: a prefab whose own `patina.behavior.asset` is the script.
+//! One the host holds as a draft (Studio's prefab tabs; MCP holds none) gets an edit on the
+//! draft, left unsaved ([`point_prefab_reference`]); every other prefab file in the file list is
+//! rewritten on disk under the same rules, with `PREFAB_*` codes, and the host reloads its prefab
+//! registry from disk.
 use crate::command_bus::SceneEdit;
 use crate::project_files::{
-    DiskRewrite, FileUndoRecord, MapReferences, ProjectExplorerState, ProjectFileEntry,
-    ProjectItemKind,
+    DiskRewrite, FileUndoRecord, MapReferences, PrefabReferences, ProjectExplorerState,
+    ProjectFileEntry, ProjectItemKind, ScriptReferences,
 };
 use crate::{
-    ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError, UndoStack,
+    ComponentRegistry, PrefabDocument, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
+    UndoStack,
 };
 use serde_json::Value;
 
-/// Largest map file a script rename reads to re-point its references, in bytes: the size MCP
-/// opens a scene at. A policy limit; a larger map refuses the rename ([`MAP_UNREADABLE`]).
+/// Largest map or prefab file a script rename reads to re-point its references, in bytes: the
+/// size MCP opens a scene at, and the size prefabs are loaded at. A policy limit; a larger file
+/// refuses the rename ([`MAP_UNREADABLE`], [`PREFAB_UNREADABLE`]).
 pub const MAX_REFERENCE_MAP_BYTES: u64 = 32 << 20;
 
 /// A project map could not be read (missing permission, not a regular file, a link, too large,
@@ -39,8 +47,19 @@ pub const MAP_UNPARSEABLE: &str = "project.references.map_unparseable";
 pub const MAP_REFERENCE_NOT_LOCATED: &str = "project.references.not_located";
 /// A map changed on disk after it was read for the operation.
 pub const MAP_CHANGED: &str = "project.references.map_changed";
-/// Writing a map failed; the maps already written were put back.
+/// Writing a map or prefab failed; the files already written were put back.
 pub const MAP_WRITE_FAILED: &str = "project.references.write_failed";
+/// A project prefab could not be read, so whether it uses the script is unknown.
+pub const PREFAB_UNREADABLE: &str = "project.references.prefab_unreadable";
+/// A project prefab that mentions the script is not a prefab this build can read (it does not
+/// parse, or comes from a newer schema).
+pub const PREFAB_UNPARSEABLE: &str = "project.references.prefab_unparseable";
+/// A prefab changed on disk after it was read for the operation.
+pub const PREFAB_CHANGED: &str = "project.references.prefab_changed";
+
+/// The JSON pointer of a prefab's own script reference.
+#[cfg(not(target_family = "wasm"))]
+const PREFAB_REFERENCE: &str = "/components/patina.behavior/asset";
 
 /// Above this many occurrences of a script's path in one map's text, a reference the first try
 /// cannot change is not searched for one by one ([`MAP_REFERENCE_NOT_LOCATED`]).
@@ -64,6 +83,22 @@ pub trait ProjectFileHost {
     /// [`script_reference_targets`]). These are re-pointed by [`Self::relocated`]; every other
     /// map is rewritten on disk.
     fn held_maps(&self, script: &str) -> Vec<MapReferences>;
+    /// Every prefab the host holds as a draft (Studio's prefab tabs; MCP holds none), with
+    /// whether its own `patina.behavior.asset` is `script` ([`prefab_uses_script`]). These are
+    /// re-pointed by [`Self::relocated_prefabs`]; every other prefab file is rewritten on disk.
+    fn held_prefabs(&self, script: &str) -> Vec<(String, bool)>;
+    /// Script `old` is now `new`: point the prefab drafts the host holds at `new`
+    /// ([`point_prefab_reference`]), one edit on each draft, left unsaved. With `restrict`,
+    /// only its prefabs. Returns the drafts re-pointed.
+    fn relocated_prefabs(
+        &mut self,
+        old: &str,
+        new: &str,
+        restrict: Option<&[PrefabReferences]>,
+    ) -> Vec<String>;
+    /// Prefab files were rewritten on disk: load the project's prefabs again, so instances
+    /// resolve what the files now say.
+    fn reload_prefabs(&mut self);
     /// An operation was refused; `banner` is the message Studio shows.
     fn refused(&mut self, banner: String);
     /// A script was created at `rel` with `source` (on disk when `wrote_disk`): open it.
@@ -271,59 +306,99 @@ pub fn rename_or_move<H: ProjectFileHost + ?Sized>(
     }
     let old_entry = check_relocate(host, &old_norm, &new_norm)?;
     let disk = if old_entry.kind == ProjectItemKind::Script {
-        plan_rewrites(host, &old_norm, &new_norm, None)?
+        let mut disk = plan_rewrites(host, &old_norm, &new_norm, None)?;
+        disk.extend(plan_prefab_rewrites(host, &old_norm, &new_norm, None)?);
+        disk
     } else {
         Vec::new()
     };
     write_rewrites(host, &disk)?;
-    let (moved_disk, mut references) =
-        match relocate_entry(host, &old_norm, &new_norm, &old_entry, None) {
+    let (moved_disk, held) =
+        match relocate_entry(host, &old_norm, &new_norm, &old_entry, None, None) {
             Ok(done) => done,
             Err(error) => {
                 put_back(&disk);
                 return Err(error);
             }
         };
-    references.extend(disk.into_iter().map(MapRewrite::into_references));
-    references.sort_by(|a, b| a.map.cmp(&b.map));
+    let found = recorded(held, disk, host);
     host.files_mut()
         .file_undo_stack
         .push(FileUndoRecord::RenamedOrMoved {
             old_rel: old_norm,
             new_rel: new_norm.clone(),
-            references,
+            references: found.maps,
+            prefabs: found.prefabs,
             moved_disk,
         });
     Ok(new_norm)
 }
 
-/// The maps renaming or moving script `old` to `new` re-points, without changing anything:
-/// those the host holds (an unsaved scene edit each) and the other project maps (rewritten on
-/// disk, with [`MapReferences::disk`] set), in path order. Refused as the operation would be.
+/// What a rename or its undo re-pointed: the files `held` in memory and those rewritten on
+/// `disk`, each in path order. Reloads the host's prefabs when a prefab file was rewritten.
+fn recorded<H: ProjectFileHost + ?Sized>(
+    mut held: ScriptReferences,
+    disk: Vec<FileRewrite>,
+    host: &mut H,
+) -> ScriptReferences {
+    let mut reload = false;
+    for rewrite in disk {
+        if rewrite.prefab {
+            reload = true;
+            held.prefabs.push(rewrite.into_prefab_references());
+        } else {
+            held.maps.push(rewrite.into_references());
+        }
+    }
+    if reload {
+        host.reload_prefabs();
+    }
+    held.maps.sort_by(|a, b| a.map.cmp(&b.map));
+    held.prefabs.sort_by(|a, b| a.prefab.cmp(&b.prefab));
+    held
+}
+
+/// The maps and prefabs renaming or moving script `old` to `new` re-points, without changing
+/// anything: those the host holds (an unsaved edit each) and the other project maps and prefabs
+/// (rewritten on disk, with `disk` set), each in path order. Refused as the operation would be.
 pub fn preview_references<H: ProjectFileHost + ?Sized>(
     host: &mut H,
     old: &str,
     new: &str,
-) -> Result<Vec<MapReferences>, SceneSdkError> {
-    let mut maps: Vec<MapReferences> = host
-        .held_maps(old)
-        .into_iter()
-        .filter(|m| !m.entities.is_empty())
-        .collect();
+) -> Result<ScriptReferences, SceneSdkError> {
+    let mut found = ScriptReferences {
+        maps: host
+            .held_maps(old)
+            .into_iter()
+            .filter(|m| !m.entities.is_empty())
+            .collect(),
+        prefabs: host
+            .held_prefabs(old)
+            .into_iter()
+            .filter(|(_, uses)| *uses)
+            .map(|(prefab, _)| PrefabReferences { prefab, disk: None })
+            .collect(),
+    };
     if host
         .files()
         .entries
         .get(old)
         .is_some_and(|e| e.kind == ProjectItemKind::Script)
     {
-        maps.extend(
-            plan_rewrites(host, old, new, None)?
-                .into_iter()
-                .map(MapRewrite::into_references),
-        );
+        for rewrite in plan_rewrites(host, old, new, None)?
+            .into_iter()
+            .chain(plan_prefab_rewrites(host, old, new, None)?)
+        {
+            if rewrite.prefab {
+                found.prefabs.push(rewrite.into_prefab_references());
+            } else {
+                found.maps.push(rewrite.into_references());
+            }
+        }
     }
-    maps.sort_by(|a, b| a.map.cmp(&b.map));
-    Ok(maps)
+    found.maps.sort_by(|a, b| a.map.cmp(&b.map));
+    found.prefabs.sort_by(|a, b| a.prefab.cmp(&b.prefab));
+    Ok(found)
 }
 
 /// Which of a map's entities a host re-points: `None` to leave the map alone (`restrict` names
@@ -341,25 +416,37 @@ pub fn restriction<'a>(
     }
 }
 
-/// One map file to rewrite: its text when read, the text to write and the entities it re-points.
+/// One map or prefab file to rewrite: its text when read, the text to write and, for a map, the
+/// entities it re-points.
 #[derive(Debug)]
 #[cfg_attr(
     target_family = "wasm",
     allow(dead_code, reason = "the browser has no project files to rewrite")
 )]
-struct MapRewrite {
-    map: String,
+struct FileRewrite {
+    path: String,
     full: std::path::PathBuf,
     read: String,
     write: String,
     entities: Vec<u64>,
+    prefab: bool,
 }
 
-impl MapRewrite {
+impl FileRewrite {
     fn into_references(self) -> MapReferences {
         MapReferences {
-            map: self.map,
+            map: self.path,
             entities: self.entities,
+            disk: Some(DiskRewrite {
+                before: self.read,
+                after: self.write,
+            }),
+        }
+    }
+
+    fn into_prefab_references(self) -> PrefabReferences {
+        PrefabReferences {
+            prefab: self.path,
             disk: Some(DiskRewrite {
                 before: self.read,
                 after: self.write,
@@ -368,13 +455,59 @@ impl MapRewrite {
     }
 }
 
+/// The structured error for map or prefab `path`.
+#[cfg(not(target_family = "wasm"))]
+fn file_error(prefab: bool, code: &'static str, path: &str, reason: String) -> SceneSdkError {
+    if prefab {
+        SceneSdkError::PrefabReference {
+            code,
+            prefab: path.to_owned(),
+            reason,
+        }
+    } else {
+        SceneSdkError::MapReference {
+            code,
+            map: path.to_owned(),
+            reason,
+        }
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn map_error(code: &'static str, map: &str, reason: String) -> SceneSdkError {
-    SceneSdkError::MapReference {
-        code,
-        map: map.to_owned(),
-        reason,
+    file_error(false, code, map, reason)
+}
+
+/// Whether `prefab`'s own `patina.behavior.asset` is `script`: what a rename re-points.
+pub fn prefab_uses_script(prefab: &PrefabDocument, script: &str) -> bool {
+    prefab
+        .components
+        .get("patina.behavior")
+        .and_then(|v| v.get("asset"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.replace('\\', "/") == script)
+}
+
+/// `prefab` with its own `patina.behavior.asset` pointed from `old` at `new`, or `None` when it
+/// does not use `old`. Hosts apply it to the prefab drafts they hold as an edit on the draft. No
+/// component is validated: a rename changes only the reference.
+pub fn point_prefab_reference(
+    prefab: &PrefabDocument,
+    old: &str,
+    new: &str,
+) -> Option<PrefabDocument> {
+    if !prefab_uses_script(prefab, old) {
+        return None;
     }
+    let mut out = prefab.clone();
+    if let Some(slot) = out
+        .components
+        .get_mut("patina.behavior")
+        .and_then(|v| v.get_mut("asset"))
+    {
+        *slot = Value::String(new.to_owned());
+    }
+    Some(out)
 }
 
 /// The text of map `rel`, or `None` when it is no longer there.
@@ -413,16 +546,16 @@ fn reference_pointer(id: u64) -> String {
 }
 
 #[cfg(not(target_family = "wasm"))]
-/// `text` with the script references of `entities` changed from `from` to `to` and nothing else:
+/// `text` with the script references at `pointers` changed from `from` to `to` and nothing else:
 /// each change is a JSON string occurrence of `from`, and the result is checked to differ from
 /// `text` in exactly those references.
-fn rewrite_text(text: &str, from: &str, to: &str, entities: &[u64]) -> Result<String, String> {
+fn rewrite_text(text: &str, from: &str, to: &str, pointers: &[String]) -> Result<String, String> {
     let original: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let mut expected = original.clone();
-    for &id in entities {
+    for pointer in pointers {
         let slot = expected
-            .pointer_mut(&reference_pointer(id))
-            .ok_or_else(|| format!("entity {id} has no script reference"))?;
+            .pointer_mut(pointer)
+            .ok_or_else(|| format!("{pointer} is not a script reference"))?;
         *slot = Value::String(to.to_owned());
     }
     let quoted_from = serde_json::to_string(from).map_err(|e| e.to_string())?;
@@ -456,12 +589,11 @@ fn rewrite_text(text: &str, from: &str, to: &str, entities: &[u64]) -> Result<St
         .copied()
         .filter(|&i| {
             parsed(&splice(&[i])).is_some_and(|mut changed| {
-                entities.iter().any(|&id| {
-                    let pointer = reference_pointer(id);
-                    if changed.pointer(&pointer) != Some(&Value::String(to.to_owned())) {
+                pointers.iter().any(|pointer| {
+                    if changed.pointer(pointer) != Some(&Value::String(to.to_owned())) {
                         return false;
                     }
-                    if let Some(slot) = changed.pointer_mut(&pointer) {
+                    if let Some(slot) = changed.pointer_mut(pointer) {
                         *slot = Value::String(from.to_owned());
                     }
                     changed == original
@@ -486,7 +618,7 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
     from: &str,
     to: &str,
     undo: Option<&[MapReferences]>,
-) -> Result<Vec<MapRewrite>, SceneSdkError> {
+) -> Result<Vec<FileRewrite>, SceneSdkError> {
     let Some(root) = host.files().project_root.clone() else {
         return Ok(Vec::new());
     };
@@ -529,13 +661,14 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
         if let Some(rewrite) = recorded.and_then(|m| m.disk.as_ref())
             && rewrite.after == text
         {
-            plans.push(MapRewrite {
+            plans.push(FileRewrite {
                 full: crate::project_path::confined_join(&root, &map)
                     .map_err(|reason| map_error(MAP_UNREADABLE, &map, reason))?,
-                map,
+                path: map,
                 read: text,
                 write: rewrite.before.clone(),
                 entities: recorded.map(|m| m.entities.clone()).unwrap_or_default(),
+                prefab: false,
             });
             continue;
         }
@@ -560,7 +693,8 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
         if entities.is_empty() {
             continue;
         }
-        let write = rewrite_text(&text, from, to, &entities).map_err(|why| {
+        let pointers: Vec<String> = entities.iter().map(|&id| reference_pointer(id)).collect();
+        let write = rewrite_text(&text, from, to, &pointers).map_err(|why| {
             refuse_map(
                 host,
                 MAP_REFERENCE_NOT_LOCATED,
@@ -570,16 +704,139 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
                 ),
             )
         })?;
-        plans.push(MapRewrite {
+        plans.push(FileRewrite {
             full: crate::project_path::confined_join(&root, &map)
                 .map_err(|reason| map_error(MAP_UNREADABLE, &map, reason))?,
-            map,
+            path: map,
             read: text,
             write,
             entities,
+            prefab: false,
         });
     }
     Ok(plans)
+}
+
+/// The project prefabs the host does not hold as drafts whose own reference to `from` must be
+/// re-pointed at `to`: every prefab in the file list, or with `undo`, the prefabs a rename
+/// recorded. Reads and checks every one before anything is written. A prefab is only parsed,
+/// never validated, so a component the save would refuse does not block a rename.
+#[cfg(not(target_family = "wasm"))]
+fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    from: &str,
+    to: &str,
+    undo: Option<&[PrefabReferences]>,
+) -> Result<Vec<FileRewrite>, SceneSdkError> {
+    let Some(root) = host.files().project_root.clone() else {
+        return Ok(Vec::new());
+    };
+    let held: Vec<String> = host.held_prefabs(from).into_iter().map(|p| p.0).collect();
+    let prefabs: Vec<(String, Option<&PrefabReferences>)> = match undo {
+        Some(recorded) => recorded
+            .iter()
+            .map(|p| (p.prefab.clone(), Some(p)))
+            .collect(),
+        None => host
+            .files()
+            .entries
+            .values()
+            .filter(|e| e.kind == ProjectItemKind::Prefab && !e.is_missing)
+            .map(|e| (e.rel_path.clone(), None))
+            .collect(),
+    };
+    let doing = if undo.is_some() {
+        format!("Not undoing the move of `{to}`")
+    } else {
+        format!("Not moving `{from}`")
+    };
+    let mut plans = Vec::new();
+    for (prefab, recorded) in prefabs {
+        if held.contains(&prefab) {
+            continue;
+        }
+        let full = || {
+            crate::project_path::confined_join(&root, &prefab)
+                .map_err(|reason| file_error(true, PREFAB_UNREADABLE, &prefab, reason))
+        };
+        let text = match read_map(&root, &prefab) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(why) => {
+                return Err(refuse_file(
+                    host,
+                    true,
+                    PREFAB_UNREADABLE,
+                    &prefab,
+                    format!(
+                        "{doing}: prefab `{prefab}` cannot be read ({why}), so its reference to `{from}` cannot be re-pointed. Fix or move the prefab, then try again."
+                    ),
+                ));
+            }
+        };
+        // Nothing changed in the file since the rename wrote it: put its text back.
+        if let Some(rewrite) = recorded.and_then(|p| p.disk.as_ref())
+            && rewrite.after == text
+        {
+            plans.push(FileRewrite {
+                full: full()?,
+                path: prefab,
+                read: text,
+                write: rewrite.before.clone(),
+                entities: Vec::new(),
+                prefab: true,
+            });
+            continue;
+        }
+        let doc = match PrefabDocument::from_json(&text) {
+            Ok(doc) => doc,
+            Err(_) if !mentions(&text, from) => continue,
+            Err(error) => {
+                return Err(refuse_file(
+                    host,
+                    true,
+                    PREFAB_UNPARSEABLE,
+                    &prefab,
+                    format!(
+                        "{doing}: prefab `{prefab}` mentions `{from}` but is not a prefab this Patina can read ({error}), so it is not rewritten. Fix the prefab, then try again."
+                    ),
+                ));
+            }
+        };
+        if !prefab_uses_script(&doc, from) {
+            continue;
+        }
+        let write = rewrite_text(&text, from, to, &[PREFAB_REFERENCE.to_owned()]).map_err(|why| {
+            refuse_file(
+                host,
+                true,
+                MAP_REFERENCE_NOT_LOCATED,
+                &prefab,
+                format!(
+                    "{doing}: in prefab `{prefab}`, {why}. Set its script by hand, then try again."
+                ),
+            )
+        })?;
+        plans.push(FileRewrite {
+            full: full()?,
+            path: prefab,
+            read: text,
+            write,
+            entities: Vec::new(),
+            prefab: true,
+        });
+    }
+    Ok(plans)
+}
+
+#[cfg(target_family = "wasm")]
+fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
+    _host: &mut H,
+    _from: &str,
+    _to: &str,
+    _undo: Option<&[PrefabReferences]>,
+) -> Result<Vec<FileRewrite>, SceneSdkError> {
+    Ok(Vec::new())
 }
 
 #[cfg(target_family = "wasm")]
@@ -588,7 +845,7 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
     _from: &str,
     _to: &str,
     _undo: Option<&[MapReferences]>,
-) -> Result<Vec<MapRewrite>, SceneSdkError> {
+) -> Result<Vec<FileRewrite>, SceneSdkError> {
     Ok(Vec::new())
 }
 
@@ -599,8 +856,19 @@ fn refuse_map<H: ProjectFileHost + ?Sized>(
     map: &str,
     reason: String,
 ) -> SceneSdkError {
+    refuse_file(host, false, code, map, reason)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn refuse_file<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    prefab: bool,
+    code: &'static str,
+    path: &str,
+    reason: String,
+) -> SceneSdkError {
     host.refused(reason.clone());
-    map_error(code, map, reason)
+    file_error(prefab, code, path, reason)
 }
 
 /// Write `plans`, each only while its file still holds the text it was planned from. On a
@@ -608,12 +876,17 @@ fn refuse_map<H: ProjectFileHost + ?Sized>(
 #[cfg(not(target_family = "wasm"))]
 fn write_rewrites<H: ProjectFileHost + ?Sized>(
     host: &mut H,
-    plans: &[MapRewrite],
+    plans: &[FileRewrite],
 ) -> Result<(), SceneSdkError> {
     use std::io::Write;
     for (done, plan) in plans.iter().enumerate() {
         let root = host.files().project_root.clone().unwrap_or_default();
-        let failure = match read_map(&root, &plan.map) {
+        let (noun, changed) = if plan.prefab {
+            ("prefab", PREFAB_CHANGED)
+        } else {
+            ("map", MAP_CHANGED)
+        };
+        let failure = match read_map(&root, &plan.path) {
             Ok(Some(now)) if now == plan.read => {
                 crate::document::write_replacement(&plan.full, |file| {
                     file.write_all(plan.write.as_bytes())
@@ -622,28 +895,29 @@ fn write_rewrites<H: ProjectFileHost + ?Sized>(
                 .map(|e| {
                     (
                         MAP_WRITE_FAILED,
-                        format!("map `{}` could not be written ({e})", plan.map),
+                        format!("{noun} `{}` could not be written ({e})", plan.path),
                     )
                 })
             }
             Ok(_) => Some((
-                MAP_CHANGED,
+                changed,
                 format!(
-                    "map `{}` changed on disk while it was being re-pointed, and is left as it is now",
-                    plan.map
+                    "{noun} `{}` changed on disk while it was being re-pointed, and is left as it is now",
+                    plan.path
                 ),
             )),
             Err(why) => Some((
-                MAP_CHANGED,
-                format!("map `{}` can no longer be read ({why})", plan.map),
+                changed,
+                format!("{noun} `{}` can no longer be read ({why})", plan.path),
             )),
         };
         if let Some((code, what)) = failure {
             let restored = put_back(&plans[..done]);
-            return Err(refuse_map(
+            return Err(refuse_file(
                 host,
+                plan.prefab,
                 code,
-                &plan.map,
+                &plan.path,
                 format!("Nothing was moved: {what}. {restored}Try again."),
             ));
         }
@@ -654,15 +928,15 @@ fn write_rewrites<H: ProjectFileHost + ?Sized>(
 #[cfg(target_family = "wasm")]
 fn write_rewrites<H: ProjectFileHost + ?Sized>(
     _host: &mut H,
-    _plans: &[MapRewrite],
+    _plans: &[FileRewrite],
 ) -> Result<(), SceneSdkError> {
     Ok(())
 }
 
-/// Put back the maps `written` changed, last first, each only while it still holds what was
+/// Put back the files `written` changed, last first, each only while it still holds what was
 /// written. Says which could not be put back.
 #[cfg(not(target_family = "wasm"))]
-fn put_back(written: &[MapRewrite]) -> String {
+fn put_back(written: &[FileRewrite]) -> String {
     let mut left = Vec::new();
     for plan in written.iter().rev() {
         use std::io::Write;
@@ -673,21 +947,21 @@ fn put_back(written: &[MapRewrite]) -> String {
             })
             .is_ok();
         if !ok {
-            left.push(format!("`{}`", plan.map));
+            left.push(format!("`{}`", plan.path));
         }
     }
     if left.is_empty() {
         String::new()
     } else {
         format!(
-            "These maps could not be put back and still point at the new path: {}. ",
+            "These files could not be put back and still point at the new path: {}. ",
             left.join(", ")
         )
     }
 }
 
 #[cfg(target_family = "wasm")]
-fn put_back(_written: &[MapRewrite]) -> String {
+fn put_back(_written: &[FileRewrite]) -> String {
     String::new()
 }
 
@@ -697,7 +971,8 @@ fn relocate_entry<H: ProjectFileHost + ?Sized>(
     new_norm: &str,
     old_entry: &ProjectFileEntry,
     restrict: Option<&[MapReferences]>,
-) -> Result<(bool, Vec<MapReferences>), SceneSdkError> {
+    restrict_prefabs: Option<&[PrefabReferences]>,
+) -> Result<(bool, ScriptReferences), SceneSdkError> {
     #[cfg(target_family = "wasm")]
     let moved_disk = false;
     #[cfg(not(target_family = "wasm"))]
@@ -724,12 +999,20 @@ fn relocate_entry<H: ProjectFileHost + ?Sized>(
     if files.selected_row_key.as_deref() == Some(&format!("file:{old_norm}")) {
         files.selected_row_key = Some(format!("file:{new_norm}"));
     }
-    let updated = host
+    let maps = host
         .relocated(old_norm, new_norm, old_entry.kind, restrict)
         .into_iter()
         .filter(|m| !m.entities.is_empty())
         .collect();
-    Ok((moved_disk, updated))
+    let prefabs = if old_entry.kind == ProjectItemKind::Script {
+        host.relocated_prefabs(old_norm, new_norm, restrict_prefabs)
+            .into_iter()
+            .map(|prefab| PrefabReferences { prefab, disk: None })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((moved_disk, ScriptReferences { maps, prefabs }))
 }
 
 /// Check that `rel` can go to Trash without changing anything. Returns its entry.
@@ -876,28 +1159,49 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
             old_rel,
             new_rel,
             references,
+            prefabs,
             moved_disk,
         } => {
-            // The maps not held now are planned and written first, then the file moves back and
-            // the held maps are re-pointed; a failure puts the maps back and keeps the record.
-            let result =
-                host.files()
-                    .entries
-                    .get(&new_rel)
-                    .cloned()
-                    .ok_or_else(|| {
-                        SceneSdkError::Io(format!(
-                            "Cannot undo rename: `{new_rel}` is no longer in project."
-                        ))
-                    })
-                    .and_then(|entry| {
-                        let disk = plan_rewrites(host, &new_rel, &old_rel, Some(&references))?;
-                        write_rewrites(host, &disk)?;
-                        relocate_entry(host, &new_rel, &old_rel, &entry, Some(&references))
-                            .inspect_err(|_| {
-                                put_back(&disk);
-                            })
-                    });
+            // The maps and prefabs not held now are planned and written first, then the file
+            // moves back and the held ones are re-pointed; a failure puts the files back and
+            // keeps the record.
+            let result = host
+                .files()
+                .entries
+                .get(&new_rel)
+                .cloned()
+                .ok_or_else(|| {
+                    SceneSdkError::Io(format!(
+                        "Cannot undo rename: `{new_rel}` is no longer in project."
+                    ))
+                })
+                .and_then(|entry| {
+                    let mut disk = plan_rewrites(host, &new_rel, &old_rel, Some(&references))?;
+                    disk.extend(plan_prefab_rewrites(
+                        host,
+                        &new_rel,
+                        &old_rel,
+                        Some(&prefabs),
+                    )?);
+                    write_rewrites(host, &disk)?;
+                    match relocate_entry(
+                        host,
+                        &new_rel,
+                        &old_rel,
+                        &entry,
+                        Some(&references),
+                        Some(&prefabs),
+                    ) {
+                        Ok((_, held)) => {
+                            recorded(held, disk, host);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            put_back(&disk);
+                            Err(error)
+                        }
+                    }
+                });
             if let Err(error) = result {
                 host.files_mut()
                     .file_undo_stack
@@ -905,6 +1209,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
                         old_rel,
                         new_rel,
                         references,
+                        prefabs,
                         moved_disk,
                     });
                 return Err(error);
@@ -1056,6 +1361,11 @@ mod tests {
     const OLD: &str = "behaviors/a.pscript";
     const NEW: &str = "behaviors/quests/b.pscript";
 
+    /// The script reference pointers of entities `ids`.
+    fn at(ids: &[u64]) -> Vec<String> {
+        ids.iter().map(|&id| reference_pointer(id)).collect()
+    }
+
     /// A map where entities 1 and 3 use `OLD` and entity 2 is named after it.
     fn map_text() -> String {
         let mut doc = SceneDocument::new_template("Test", 32);
@@ -1080,7 +1390,7 @@ mod tests {
     #[test]
     fn a_rewrite_changes_the_references_text_and_nothing_else() {
         let text = map_text();
-        let out = rewrite_text(&text, OLD, NEW, &[1, 3]).unwrap();
+        let out = rewrite_text(&text, OLD, NEW, &at(&[1, 3])).unwrap();
         let doc = SceneDocument::from_json(&out).unwrap();
         assert_eq!(script_reference_targets(&doc, NEW), [1, 3]);
         assert_eq!(
@@ -1105,7 +1415,7 @@ mod tests {
         };
         assert_eq!(out, expected);
         // Only entity 3, when only it is asked for.
-        let one = rewrite_text(&text, OLD, NEW, &[3]).unwrap();
+        let one = rewrite_text(&text, OLD, NEW, &at(&[3])).unwrap();
         let doc = SceneDocument::from_json(&one).unwrap();
         assert_eq!(script_reference_targets(&doc, OLD), [1]);
     }
@@ -1114,7 +1424,7 @@ mod tests {
     fn a_reference_written_with_escapes_is_not_rewritten() {
         let text = map_text().replace(&format!("\"{OLD}\""), "\"behaviors\\/a.pscript\"");
         assert!(SceneDocument::from_json(&text).is_ok());
-        assert!(rewrite_text(&text, OLD, NEW, &[1, 3]).is_err());
+        assert!(rewrite_text(&text, OLD, NEW, &at(&[1, 3])).is_err());
     }
 
     /// A schema version past `u32` is unsupported, not wrapped to a version this build reads,
@@ -1157,6 +1467,18 @@ mod tests {
         fn held_maps(&self, _script: &str) -> Vec<MapReferences> {
             Vec::new()
         }
+        fn held_prefabs(&self, _script: &str) -> Vec<(String, bool)> {
+            Vec::new()
+        }
+        fn relocated_prefabs(
+            &mut self,
+            _old: &str,
+            _new: &str,
+            _restrict: Option<&[PrefabReferences]>,
+        ) -> Vec<String> {
+            Vec::new()
+        }
+        fn reload_prefabs(&mut self) {}
         fn refused(&mut self, banner: String) {
             self.banners.push(banner);
         }
@@ -1207,5 +1529,55 @@ mod tests {
         assert_eq!(read("scenes/a.scene.json"), text, "put back");
         assert_eq!(read("scenes/b.scene.json"), edited, "left as it is now");
         assert_eq!(host.banners.len(), 1);
+    }
+
+    /// A prefab that changes on disk after it was read is not written over, and the map
+    /// already written is put back: maps and prefabs are written as one operation.
+    #[test]
+    fn a_prefab_changed_on_disk_meanwhile_refuses_and_the_written_map_is_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        let map = map_text();
+        let mut prefab = crate::PrefabDocument::new("kit", "Kit", "Props");
+        prefab
+            .components
+            .insert("patina.behavior".into(), json!({"asset": OLD}));
+        prefab.extra.insert("x_tool".into(), json!(1));
+        let prefab_text = prefab.to_json_pretty().unwrap();
+        let mut files = ProjectExplorerState::new_with_sample();
+        files.entries.clear();
+        files.project_root = Some(root.clone());
+        std::fs::write(root.join("scenes/a.scene.json"), &map).unwrap();
+        files.register_map_entry("scenes/a.scene.json");
+        std::fs::write(root.join("prefabs/kit.prefab.json"), &prefab_text).unwrap();
+        files.register_prefab_entry("prefabs/kit.prefab.json", Some("kit".into()));
+        let mut host = Host {
+            files,
+            banners: Vec::new(),
+        };
+        let mut plans = plan_rewrites(&mut host, OLD, NEW, None).unwrap();
+        plans.extend(plan_prefab_rewrites(&mut host, OLD, NEW, None).unwrap());
+        assert_eq!(plans.len(), 2);
+        // Only the reference changes, the unknown key included.
+        assert_eq!(
+            plans[1].write,
+            prefab_text.replace(&format!("\"{OLD}\""), &format!("\"{NEW}\""))
+        );
+        let edited = prefab_text.replace("\"Kit\"", "\"Edited meanwhile\"");
+        std::fs::write(root.join("prefabs/kit.prefab.json"), &edited).unwrap();
+        match write_rewrites(&mut host, &plans) {
+            Err(SceneSdkError::PrefabReference { code, prefab, .. }) => {
+                assert_eq!(
+                    (code, prefab.as_str()),
+                    (PREFAB_CHANGED, "prefabs/kit.prefab.json")
+                );
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(read("scenes/a.scene.json"), map, "put back");
+        assert_eq!(read("prefabs/kit.prefab.json"), edited, "left as it is now");
     }
 }

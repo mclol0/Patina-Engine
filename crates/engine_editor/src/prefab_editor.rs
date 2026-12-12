@@ -64,7 +64,6 @@ impl PrefabDraft {
         self.redo.clear();
         self.last_group = None;
     }
-    #[cfg(not(target_family = "wasm"))]
     pub fn edit(&mut self, new: PrefabDocument, group: Option<u64>) {
         if self.value == new {
             return;

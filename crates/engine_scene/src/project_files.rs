@@ -194,6 +194,25 @@ pub struct DiskRewrite {
     pub after: String,
 }
 
+/// The `patina.behavior.asset` reference a script rename re-pointed in one prefab: the
+/// prefab's own reference (`components.patina.behavior.asset`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefabReferences {
+    /// Project-relative path of the prefab file.
+    pub prefab: String,
+    /// Set when the prefab was not held as a draft and was rewritten on disk.
+    pub disk: Option<DiskRewrite>,
+}
+
+/// Everything a script rename re-points, each in path order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptReferences {
+    /// The maps, with their entities.
+    pub maps: Vec<MapReferences>,
+    /// The prefabs.
+    pub prefabs: Vec<PrefabReferences>,
+}
+
 /// Reversible file-explorer operation record (`Undo` restores disk file, tree entry, tab, and references).
 #[derive(Debug, Clone)]
 pub enum FileUndoRecord {
@@ -215,6 +234,8 @@ pub enum FileUndoRecord {
         /// The maps whose `patina.behavior.asset` references were re-pointed from `old_rel` to
         /// `new_rel`, in path order.
         references: Vec<MapReferences>,
+        /// The prefabs whose own `patina.behavior.asset` was re-pointed, in path order.
+        prefabs: Vec<PrefabReferences>,
         /// Whether a file was moved on disk under `project_root`.
         moved_disk: bool,
     },

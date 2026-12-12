@@ -65,6 +65,18 @@ pub enum SceneSdkError {
         /// What was found and what to do about it.
         reason: String,
     },
+    /// A prefab whose script reference a file operation must re-point could not be rewritten
+    /// (`crate::file_ops`); nothing was changed.
+    #[error("{reason}")]
+    PrefabReference {
+        /// Stable code, one of `crate::file_ops`'s `PREFAB_*` constants, or the shared
+        /// `MAP_REFERENCE_NOT_LOCATED` / `MAP_WRITE_FAILED`.
+        code: &'static str,
+        /// Project-relative path of the prefab.
+        prefab: String,
+        /// What was found and what to do about it.
+        reason: String,
+    },
 }
 
 /// Schema and semantic validation for a structured JSON property.

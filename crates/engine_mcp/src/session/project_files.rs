@@ -4,7 +4,9 @@
 use super::{Session, ToolResult, arguments, failure};
 use engine_scene::SceneSdkError;
 use engine_scene::file_ops::{self, ProjectFileHost};
-use engine_scene::project_files::{MapReferences, ProjectExplorerState, ProjectItemKind};
+use engine_scene::project_files::{
+    MapReferences, ProjectExplorerState, ProjectItemKind, ScriptReferences,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -85,6 +87,20 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             out["map"] = json!(map);
             out
         }
+        SceneSdkError::PrefabReference {
+            code,
+            prefab,
+            reason,
+        } => {
+            let mut out = failure(
+                code,
+                reason,
+                path,
+                "Fix or move the prefab named in `prefab`, then retry; nothing was changed.",
+            );
+            out["prefab"] = json!(prefab);
+            out
+        }
         SceneSdkError::Io(message) => failure(
             "file_operation_refused",
             message,
@@ -100,9 +116,11 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
     }
 }
 
-/// The maps a rename re-points, for the result: the open map's entities as `references` (as
-/// before), and every map with its entities and whether it is rewritten on disk.
-fn listed(open_map: &str, maps: &[MapReferences]) -> (Vec<String>, Vec<Value>) {
+/// What a rename re-points, for the result: the open map's entities as `references` (as
+/// before), every map with its entities and whether it is rewritten on disk, and every prefab
+/// with whether it is rewritten on disk (MCP holds no prefab drafts, so always).
+fn listed(open_map: &str, found: &ScriptReferences) -> (Vec<String>, Vec<Value>, Vec<Value>) {
+    let maps = &found.maps;
     let ids = |m: &MapReferences| m.entities.iter().map(u64::to_string).collect::<Vec<_>>();
     let open = maps
         .iter()
@@ -113,7 +131,12 @@ fn listed(open_map: &str, maps: &[MapReferences]) -> (Vec<String>, Vec<Value>) {
         .iter()
         .map(|m| json!({"map": m.map, "entities": ids(m), "on_disk": m.disk.is_some()}))
         .collect();
-    (open, all)
+    let prefabs = found
+        .prefabs
+        .iter()
+        .map(|p| json!({"prefab": p.prefab, "on_disk": p.disk.is_some()}))
+        .collect();
+    (open, all, prefabs)
 }
 
 fn required<'a>(value: Option<&'a String>, name: &str) -> Result<&'a str, Value> {
@@ -156,6 +179,25 @@ impl ProjectFileHost for Session {
             entities: file_ops::script_reference_targets(&self.doc, script),
             disk: None,
         }]
+    }
+
+    // MCP holds no prefab drafts: every prefab is rewritten on disk.
+    fn held_prefabs(&self, _script: &str) -> Vec<(String, bool)> {
+        Vec::new()
+    }
+
+    fn relocated_prefabs(
+        &mut self,
+        _old: &str,
+        _new: &str,
+        _restrict: Option<&[engine_scene::project_files::PrefabReferences]>,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
+    // The files' problems were reported when the session opened.
+    fn reload_prefabs(&mut self) {
+        let _ = self.prefabs.load_project_prefabs(&self.root);
     }
 
     // Refusals are returned as structured errors instead of a banner.
@@ -296,8 +338,8 @@ impl Session {
                 let new = target.map_err(|e| refusal(&e, arg))?;
                 let old = path.trim().replace('\\', "/");
                 let open_map = self.active_map();
-                let maps = if old == new {
-                    Vec::new()
+                let found = if old == new {
+                    ScriptReferences::default()
                 } else if a.dry_run {
                     file_ops::check_relocate(self, &old, &new).map_err(|e| refusal(&e, arg))?;
                     file_ops::preview_references(self, &old, &new).map_err(|e| refusal(&e, arg))?
@@ -306,15 +348,20 @@ impl Session {
                     match self.files.file_undo_stack.last() {
                         Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
                             references,
+                            prefabs,
                             ..
-                        }) => references.clone(),
-                        _ => Vec::new(),
+                        }) => ScriptReferences {
+                            maps: references.clone(),
+                            prefabs: prefabs.clone(),
+                        },
+                        _ => ScriptReferences::default(),
                     }
                 };
-                let (refs, maps) = listed(&open_map, &maps);
+                let (refs, maps, prefabs) = listed(&open_map, &found);
                 (
                     "Move or rename file",
-                    json!({"path": old, "new_path": new, "references": refs, "maps": maps}),
+                    json!({"path": old, "new_path": new, "references": refs, "maps": maps,
+                        "prefabs": prefabs}),
                 )
             }
             Op::Trash => {

@@ -5707,20 +5707,28 @@ end
             format!("Moved/renamed `{old_norm}` -> `{new_norm}`."),
         );
         if let Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
-            references, ..
+            references,
+            prefabs,
+            ..
         }) = self.files.file_undo_stack.last()
-            && !references.is_empty()
+            && !(references.is_empty() && prefabs.is_empty())
         {
+            let how = |disk: bool| if disk { "rewritten on disk" } else { "unsaved" };
             let maps: Vec<String> = references
                 .iter()
                 .map(|m| {
-                    let how = if m.disk.is_some() {
-                        "rewritten on disk"
-                    } else {
-                        "unsaved"
-                    };
-                    format!("`{}` ({} entities, {how})", m.map, m.entities.len())
+                    format!(
+                        "`{}` ({} entities, {})",
+                        m.map,
+                        m.entities.len(),
+                        how(m.disk.is_some())
+                    )
                 })
+                .chain(
+                    prefabs
+                        .iter()
+                        .map(|p| format!("prefab `{}` ({})", p.prefab, how(p.disk.is_some()))),
+                )
                 .collect();
             self.log(
                 LogLevel::Info,
@@ -5872,6 +5880,50 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
                     .map(|(path, map)| held(path.clone(), &map.doc)),
             )
             .collect()
+    }
+
+    fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
+        self.prefab_drafts
+            .iter()
+            .map(|(path, draft)| {
+                (
+                    path.clone(),
+                    engine_scene::file_ops::prefab_uses_script(&draft.value, script),
+                )
+            })
+            .collect()
+    }
+
+    fn relocated_prefabs(
+        &mut self,
+        old: &str,
+        new: &str,
+        restrict: Option<&[engine_scene::project_files::PrefabReferences]>,
+    ) -> Vec<String> {
+        // A prefab tab's draft gets the new path as an edit on the draft: Undo in that tab
+        // takes it back, and the prefab stays unsaved until the user (or an agent) saves it.
+        let mut updated = Vec::new();
+        for (path, draft) in &mut self.prefab_drafts {
+            if restrict.is_some_and(|only| !only.iter().any(|p| &p.prefab == path)) {
+                continue;
+            }
+            if let Some(pointed) =
+                engine_scene::file_ops::point_prefab_reference(&draft.value, old, new)
+            {
+                draft.edit(pointed, None);
+                updated.push(path.clone());
+            }
+        }
+        updated
+    }
+
+    fn reload_prefabs(&mut self) {
+        // The files' problems were logged when the project opened.
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(root) = self.files.project_root.clone() {
+            let _ = self.prefabs.load_project_prefabs(&root);
+        }
+        self.refresh_validation();
     }
 
     fn refused(&mut self, banner: String) {
