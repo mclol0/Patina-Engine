@@ -991,6 +991,255 @@ pub fn solve_two_bone_ik(
     }
 }
 
+/// Parameters for multi-joint 3D FABRIK (Forward And Backward Reaching Inverse Kinematics,
+/// [`solve_fabrik_ik`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabrikIk3d {
+    /// Ordered joint indices from chain root (`chain_joints[0]`) to end-effector (`chain_joints[n - 1]`).
+    /// Must contain at least 2 distinct valid joints (up to [`MAX_JOINTS_3D`]).
+    pub chain_joints: Vec<u32>,
+    /// Desired end-effector position in skeleton model space.
+    pub target_model_space: [f32; 3],
+    /// Optional pole hint position in model space steering intermediate joints out of collinear lock.
+    pub pole_model_space: Option<[f32; 3]>,
+    /// Maximum reaching iterations (`1..=64`, default `16`).
+    pub max_iterations: u32,
+    /// Convergence distance tolerance in meters (`>= 1e-5`, default `1e-3`).
+    pub tolerance: f32,
+    /// Blend factor (`0.0` = no change, `1.0` = full FABRIK solve).
+    pub weight: f32,
+}
+
+impl Default for FabrikIk3d {
+    fn default() -> Self {
+        Self {
+            chain_joints: Vec::new(),
+            target_model_space: [0.0, 0.0, 0.0],
+            pole_model_space: None,
+            max_iterations: 16,
+            tolerance: 1e-3,
+            weight: 1.0,
+        }
+    }
+}
+
+/// Diagnostic outcome returned by [`solve_fabrik_ik`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabrikIkResult3d {
+    /// `true` when the chain was valid and solved cleanly.
+    pub solved: bool,
+    /// Number of forward-backward iterations executed.
+    pub iterations_used: u32,
+    /// Final model-space position of the chain end-effector.
+    pub end_position_model: [f32; 3],
+    /// Euclidean distance between `end_position_model` and `target_model_space`.
+    pub residual_error: f32,
+}
+
+/// Solves multi-joint 3D FABRIK Inverse Kinematics in place on `local_poses` for an arbitrary
+/// `N`-joint chain (`N >= 2`), accounting for rotated parent hierarchies and clamping unreachable
+/// targets smoothly without `NaN`s.
+pub fn solve_fabrik_ik(
+    skeleton: &Skeleton3d,
+    local_poses: &mut [JointTransform3d],
+    params: &FabrikIk3d,
+) -> FabrikIkResult3d {
+    let target = Vec3::from_array(params.target_model_space);
+    let weight = if params.weight.is_finite() {
+        params.weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let count = skeleton.joints.len().min(local_poses.len());
+    let max_chain = usize::try_from(MAX_JOINTS_3D).unwrap_or(64);
+    if params.chain_joints.len() < 2 || params.chain_joints.len() > max_chain || !target.is_finite()
+    {
+        return FabrikIkResult3d {
+            solved: false,
+            iterations_used: 0,
+            end_position_model: [0.0; 3],
+            residual_error: 0.0,
+        };
+    }
+
+    let mut chain = Vec::with_capacity(params.chain_joints.len());
+    for &j in &params.chain_joints {
+        let Ok(idx) = usize::try_from(j) else {
+            return FabrikIkResult3d {
+                solved: false,
+                iterations_used: 0,
+                end_position_model: [0.0; 3],
+                residual_error: 0.0,
+            };
+        };
+        if idx >= count || chain.contains(&idx) {
+            return FabrikIkResult3d {
+                solved: false,
+                iterations_used: 0,
+                end_position_model: [0.0; 3],
+                residual_error: 0.0,
+            };
+        }
+        chain.push(idx);
+    }
+
+    let worlds_0 = skeleton.evaluate_world_matrices(local_poses);
+    let n = chain.len();
+    let mut pts: Vec<Vec3> = chain
+        .iter()
+        .map(|&idx| worlds_0[idx].transform_point3(Vec3::ZERO))
+        .collect();
+    let root_origin = pts[0];
+
+    if weight <= 0.0 {
+        let end_p = pts[n - 1];
+        return FabrikIkResult3d {
+            solved: true,
+            iterations_used: 0,
+            end_position_model: end_p.to_array(),
+            residual_error: (end_p - target).length(),
+        };
+    }
+
+    let mut lengths = Vec::with_capacity(n - 1);
+    let mut total_reach = 0.0_f32;
+    for i in 0..(n - 1) {
+        let len = (pts[i + 1] - pts[i]).length();
+        if len < 1e-5 {
+            return FabrikIkResult3d {
+                solved: false,
+                iterations_used: 0,
+                end_position_model: pts[n - 1].to_array(),
+                residual_error: (pts[n - 1] - target).length(),
+            };
+        }
+        lengths.push(len);
+        total_reach += len;
+    }
+
+    let to_target = target - root_origin;
+    let dist_to_target = to_target.length();
+    let t_dir = if dist_to_target > 1e-6 {
+        to_target / dist_to_target
+    } else {
+        (pts[1] - pts[0]).normalize_or(Vec3::Y)
+    };
+
+    // Determine optional pole bend plane direction perpendicular to root->target.
+    let pole_bend_dir = params
+        .pole_model_space
+        .map(Vec3::from_array)
+        .filter(|p| p.is_finite())
+        .map(|pole| {
+            let pv = pole - root_origin;
+            let proj = pv - t_dir * pv.dot(t_dir);
+            proj.try_normalize().unwrap_or_else(|| {
+                let helper = if t_dir.y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                (helper - t_dir * helper.dot(t_dir)).normalize_or(Vec3::Z)
+            })
+        });
+
+    let mut iterations_used = 0u32;
+    if dist_to_target >= total_reach - 1e-4 {
+        // Out of reach: stretch straight along t_dir preserving exact segment lengths.
+        for i in 0..(n - 1) {
+            pts[i + 1] = pts[i] + t_dir * lengths[i];
+        }
+        iterations_used = 1;
+    } else {
+        // Seed bend plane once before reaching (breaks straight-line collinearity AND aligns pole).
+        if n >= 3 {
+            let max_off_axis = pts[1..(n - 1)]
+                .iter()
+                .map(|&p| {
+                    let v = p - root_origin;
+                    (v - t_dir * v.dot(t_dir)).length()
+                })
+                .fold(0.0_f32, f32::max);
+            if let Some(bend) = pole_bend_dir {
+                for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
+                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
+                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f32::consts::PI).sin();
+                    *p = root_origin
+                        + t_dir * (dist_to_target * frac)
+                        + bend * (total_reach * 0.35 * arch);
+                }
+            } else if max_off_axis < 1e-3 {
+                let helper = if t_dir.y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                let nudge_dir = (helper - t_dir * helper.dot(t_dir)).normalize_or(Vec3::Z);
+                for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
+                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
+                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f32::consts::PI).sin();
+                    *p += nudge_dir * (total_reach * 0.12 * arch);
+                }
+            }
+        }
+
+        let max_iters = params.max_iterations.clamp(1, 64);
+        let tol = params.tolerance.max(1e-5);
+        for iter in 0..max_iters {
+            iterations_used = iter + 1;
+            // Forward reaching: place end-effector on target, pull backwards toward root.
+            pts[n - 1] = target;
+            for i in (0..(n - 1)).rev() {
+                let dir = (pts[i] - pts[i + 1]).normalize_or(-t_dir);
+                pts[i] = pts[i + 1] + dir * lengths[i];
+            }
+            // Backward reaching: re-pin root, push forward preserving exact bone lengths.
+            pts[0] = root_origin;
+            for i in 0..(n - 1) {
+                let dir = (pts[i + 1] - pts[i]).normalize_or(t_dir);
+                pts[i + 1] = pts[i] + dir * lengths[i];
+            }
+            if (pts[n - 1] - target).length() <= tol {
+                break;
+            }
+        }
+    }
+
+    // Apply incremental local joint rotations from root to chain[n - 2].
+    let fallback_axis = pole_bend_dir.unwrap_or(Vec3::Z);
+    for i in 0..(n - 1) {
+        let j_idx = chain[i];
+        let next_idx = chain[i + 1];
+        let worlds_cur = skeleton.evaluate_world_matrices(local_poses);
+        let p_cur = worlds_cur[j_idx].transform_point3(Vec3::ZERO);
+        let p_next = worlds_cur[next_idx].transform_point3(Vec3::ZERO);
+        let cur_dir = (p_next - p_cur).normalize_or(Vec3::Y);
+        let des_dir = (pts[i + 1] - pts[i]).normalize_or(cur_dir);
+        let q_delta_world = quat_from_unit_vecs(cur_dir, des_dir, fallback_axis);
+        let parent_rot = world_parent_rotation(skeleton, &worlds_cur, j_idx);
+        let q_local_old = norm_quat(Quat::from_array(local_poses[j_idx].rotation));
+        let q_local_new =
+            norm_quat(parent_rot.conjugate() * q_delta_world * parent_rot * q_local_old);
+        let q_aligned = if q_local_old.dot(q_local_new) < 0.0 {
+            -q_local_new
+        } else {
+            q_local_new
+        };
+        local_poses[j_idx].rotation = norm_quat(q_local_old.slerp(q_aligned, weight)).to_array();
+    }
+
+    let worlds_final = skeleton.evaluate_world_matrices(local_poses);
+    let final_end = worlds_final[chain[n - 1]].transform_point3(Vec3::ZERO);
+    FabrikIkResult3d {
+        solved: true,
+        iterations_used,
+        end_position_model: final_end.to_array(),
+        residual_error: (final_end - target).length(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1169,5 +1418,76 @@ mod tests {
             "out-of-reach IK must extend straight toward target (~2.0m), got {:?}",
             far_res.end_position_model
         );
+    }
+
+    #[test]
+    fn fabrik_ik_converges_5_joint_chain_with_pole_and_clamps_out_of_reach() {
+        // 5-joint vertical chain (4 segments x 0.75m = 3.0m total reach).
+        let seg_len = 0.75_f32;
+        let joints: Vec<Joint3d> = (0..5u32)
+            .map(|i| {
+                let y_off = if i == 0 { 0.0 } else { seg_len };
+                let world_y = f32::from(u16::try_from(i).unwrap_or(0)) * seg_len;
+                Joint3d {
+                    name: format!("seg_{i}"),
+                    parent: i.checked_sub(1),
+                    rest_local: JointTransform3d {
+                        translation: [0.0, y_off, 0.0],
+                        ..JointTransform3d::default()
+                    },
+                    inverse_bind_matrix: Mat4::from_translation(Vec3::new(0.0, -world_y, 0.0))
+                        .to_cols_array_2d(),
+                }
+            })
+            .collect();
+        let skel = Skeleton3d { joints };
+
+        // Reachable target off to (+1.5, +1.8, +0.6) with +Z pole hint.
+        let mut pose = skel.rest_pose();
+        let target = [1.5, 1.8, 0.6];
+        let res = solve_fabrik_ik(
+            &skel,
+            &mut pose,
+            &FabrikIk3d {
+                chain_joints: vec![0, 1, 2, 3, 4],
+                target_model_space: target,
+                pole_model_space: Some([0.0, 1.5, 3.0]),
+                max_iterations: 24,
+                tolerance: 1e-3,
+                weight: 1.0,
+            },
+        );
+        assert!(res.solved);
+        assert!(
+            res.residual_error < 5e-3,
+            "5-joint FABRIK must converge within 5mm, got err={} iters={} pos={:?}",
+            res.residual_error,
+            res.iterations_used,
+            res.end_position_model
+        );
+        let worlds = skel.evaluate_world_matrices(&pose);
+        let mid_pos = worlds[2].transform_point3(Vec3::ZERO);
+        assert!(
+            mid_pos.z > 0.25,
+            "pole must bias mid-chain toward +Z, got {mid_pos:?}"
+        );
+
+        // Out-of-reach target (6m along +X > 3m reach) extends cleanly to ~3.0m with zero NaN.
+        let mut far_pose = skel.rest_pose();
+        let far_res = solve_fabrik_ik(
+            &skel,
+            &mut far_pose,
+            &FabrikIk3d {
+                chain_joints: vec![0, 1, 2, 3, 4],
+                target_model_space: [6.0, 0.0, 0.0],
+                pole_model_space: None,
+                max_iterations: 16,
+                tolerance: 1e-3,
+                weight: 1.0,
+            },
+        );
+        assert!(far_res.solved);
+        assert!((far_res.end_position_model[0] - 3.0).abs() < 0.01);
+        assert!(far_res.residual_error.is_finite());
     }
 }

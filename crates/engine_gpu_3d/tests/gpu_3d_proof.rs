@@ -25,17 +25,18 @@ use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
     BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
     CullObjectGpu3d, CullObjectTable3d, DebugLines3d, DebugView3d, DirectionalLight3d, DrawItem3d,
-    Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput, IndirectBatch3d,
-    InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshCollider3d, MeshData3d,
-    MeshHandle3d, MeshInstance3d, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
-    ParticleEmitter3dConfig, ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d,
-    PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2,
-    Skeleton3d, SkeletonDebugStyle3d, SkinPalette3d, SpotLight3d, TonemapMode, TrailPoint3d,
-    TwoBoneIk3d, Vertex3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_scene,
-    encode_glb_with_morph_targets, encode_glb_with_textures, generate_articulated_pillar,
-    generate_box, generate_brushed_stone_textures, generate_ground_plane,
-    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
-    pick_scene_3d, pick_scene_all_3d, solve_two_bone_ik, world_bounding_sphere_from_model,
+    FabrikIk3d, Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput,
+    IndirectBatch3d, InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
+    MaterialTexturesHandle3d, MeshCollider3d, MeshData3d, MeshHandle3d, MeshInstance3d,
+    MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d, ParticleEmitter3dConfig,
+    ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d,
+    Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
+    SkinPalette3d, SpotLight3d, TonemapMode, TrailPoint3d, TwoBoneIk3d, Vertex3d,
+    assign_clusters_cpu, cull_objects_cpu, encode_glb_scene, encode_glb_with_morph_targets,
+    encode_glb_with_textures, generate_articulated_pillar, generate_box,
+    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
+    generate_riveted_metal_textures, generate_uv_sphere, parse_glb, pick_scene_3d,
+    pick_scene_all_3d, solve_fabrik_ik, solve_two_bone_ik, world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -2856,6 +2857,102 @@ fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
         "[gpu_3d_proof] particles_trails_ok: backend={:?} quads={} occluded_green_px=0 sparks={warm_spark_px} ring={cyan_ring_px} trail={magenta_trail_px} 100km_exact=true",
         gpu.capabilities().backend,
         fx_stats.billboard_quads_drawn,
+    );
+
+    // 4. Bonus live 5-joint 3D FABRIK IK visual proof on the same renderer!
+    let joints: Vec<Joint3d> = (0..5u32)
+        .map(|i| Joint3d {
+            name: format!("chain_{i}"),
+            parent: i.checked_sub(1),
+            rest_local: JointTransform3d {
+                translation: [0.0, if i == 0 { 0.0 } else { 0.65 }, 0.0],
+                ..JointTransform3d::default()
+            },
+            inverse_bind_matrix: glam::Mat4::from_translation(glam::Vec3::new(
+                0.0,
+                -(i as f32) * 0.65,
+                0.0,
+            ))
+            .to_cols_array_2d(),
+        })
+        .collect();
+    let chain_skel = Skeleton3d { joints };
+    let mut fabrik_pose = chain_skel.rest_pose();
+    let fabrik_target = [1.45, 1.35, 0.35];
+    let fabrik_res = solve_fabrik_ik(
+        &chain_skel,
+        &mut fabrik_pose,
+        &FabrikIk3d {
+            chain_joints: vec![0, 1, 2, 3, 4],
+            target_model_space: fabrik_target,
+            pole_model_space: Some([0.0, 1.2, 2.5]),
+            max_iterations: 24,
+            tolerance: 1e-3,
+            weight: 1.0,
+        },
+    );
+    assert!(fabrik_res.solved && fabrik_res.residual_error < 5e-3);
+    let mut fabrik_scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 1.3, 5.5],
+            target_world: [0.5, 1.0, 0.0],
+            ..Camera3d::default()
+        },
+        sky_horizon: [0.02, 0.02, 0.03],
+        sky_zenith: [0.01, 0.01, 0.02],
+        ..Scene3d::default()
+    };
+    fabrik_scene.debug_lines.skeleton_bones(
+        &chain_skel,
+        &fabrik_pose,
+        [0.0, 0.0, 0.0],
+        SkeletonDebugStyle3d {
+            bone_color: [0.1, 1.0, 0.3, 1.0],
+            joint_color: [1.0, 0.9, 0.1, 1.0],
+            joint_radius: 0.12,
+            overlay: true,
+        },
+    );
+    let (fabrik_stats, _) = renderer
+        .render_frame(&mut gpu, &fabrik_scene, None)
+        .unwrap();
+    assert_eq!(fabrik_stats.debug_line_segments_drawn, 19); // 4 bones + 5 * 3 joint cross axes
+    let fabrik_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let proj_tip = fabrik_scene
+        .camera
+        .project_world_to_screen(
+            [
+                f64::from(fabrik_target[0]),
+                f64::from(fabrik_target[1]),
+                f64::from(fabrik_target[2]),
+            ],
+            320,
+            180,
+        )
+        .expect("FABRIK target projects on screen");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (tx, ty) = (
+        proj_tip[0].clamp(0.0, 319.0) as u32,
+        proj_tip[1].clamp(0.0, 179.0) as u32,
+    );
+    let mut tip_lit_px = 0u32;
+    for dy in ty.saturating_sub(6)..=(ty + 6).min(179) {
+        for dx in tx.saturating_sub(6)..=(tx + 6).min(319) {
+            let i = usize::try_from((dy * 320 + dx) * 4).unwrap_or(0);
+            if fabrik_rgba[i] > 140 || fabrik_rgba[i + 1] > 140 {
+                tip_lit_px += 1;
+            }
+        }
+    }
+    assert!(
+        tip_lit_px >= 6,
+        "FABRIK end-effector joint marker must render right on target pixel ({tx},{ty}), got {tip_lit_px}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] fabrik_3d_ok: backend={:?} iters={} err={:.5} tip_px={tip_lit_px}",
+        gpu.capabilities().backend,
+        fabrik_res.iterations_used,
+        fabrik_res.residual_error,
     );
 
     renderer.destroy(&mut gpu).unwrap();

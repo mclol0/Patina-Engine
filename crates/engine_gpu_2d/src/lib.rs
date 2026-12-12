@@ -55,9 +55,9 @@ pub use psd::{
 };
 pub use renderer::{FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d};
 pub use rig::{
-    Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, Rig2d, RigBlender2d, RigClip2d,
-    SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d, TwoBoneIk2d, TwoBoneIkResult2d,
-    lerp_angle_rad, solve_two_bone_ik_2d,
+    Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,
+    RigBlender2d, RigClip2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,
+    TwoBoneIk2d, TwoBoneIkResult2d, lerp_angle_rad, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
 };
 pub use sort_key::{Layer2d, SortKey2d};
 pub use spline::{

@@ -12,13 +12,13 @@ use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
     AseBlendMode, AseCel2d, AseColorDepth, AseFrame2d, AseLayer2d, AseSlice2d, AseTag2d,
     AseTagDirection, AsepriteDoc2d, AtlasPackConfig2d, Bone2d, BoneChannel2d, BoneTransform2d,
-    Camera2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings, NineSlice2d, Palette2d,
-    PixelFont2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, Renderer2d,
-    Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, ShadowSegment2d, Spline2d,
+    Camera2d, FabrikIk2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings, NineSlice2d,
+    Palette2d, PixelFont2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
+    Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, ShadowSegment2d, Spline2d,
     SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d,
     SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
     emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite, encode_psd,
-    generate_ui_frame_rgba8, parse_aseprite, parse_psd, solve_two_bone_ik_2d,
+    generate_ui_frame_rgba8, parse_aseprite, parse_psd, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -1482,6 +1482,85 @@ fn soft_penumbra_and_directional_spotlight_2d_render_cleanly_on_gpu() {
     eprintln!(
         "[gpu_2d_proof] soft_penumbra_spot_ok: backend={:?} soft_penumbra_px={soft_penumbra_px} hard_penumbra_px={hard_penumbra_px} umbra={soft_umbra} lit={soft_lit} spot_beam={in_beam:?} behind={behind_beam:?}",
         gpu.capabilities().backend,
+    );
+
+    // 3. Multi-bone 5-segment 2D FABRIK tentacle rendered live into Renderer2d!
+    let tip_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "fabrik_tip",
+            4,
+            4,
+            &[255, 40, 210, 255].repeat(16),
+        )
+        .unwrap();
+    let tentacle = Rig2d {
+        bones: (0..5u32)
+            .map(|i| Bone2d {
+                name: format!("t_{i}"),
+                parent: i.checked_sub(1),
+                length_px: 12.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [if i == 0 { 0.0 } else { 12.0 }, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            })
+            .collect(),
+        attachments: vec![SpriteAttachment2d {
+            slot_name: "tip_orb".to_owned(),
+            bone_index: 4,
+            texture: tip_tex,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            size_px: [8.0, 8.0],
+            pivot_uv: [0.5, 0.5],
+            local_offset_px: [0.0, 0.0],
+            rotation_offset_rad: 0.0,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            z_order: 1,
+            flip_x: false,
+            flip_y: false,
+        }],
+    };
+    let mut f_pose = tentacle.rest_pose();
+    let f_res = solve_fabrik_ik_2d(
+        &tentacle,
+        [40.0, 45.0],
+        false,
+        &mut f_pose,
+        &FabrikIk2d {
+            chain_bones: vec![0, 1, 2, 3, 4],
+            target_world_px: [74.0, 26.0],
+            bend_hint_clockwise: Some(true),
+            max_iterations: 24,
+            tolerance_px: 0.05,
+            weight: 1.0,
+        },
+    );
+    assert!(f_res.solved && f_res.residual_error_px < 0.15);
+    let mut f_sprites = Vec::new();
+    tentacle.emit_sprites(
+        [40.0, 45.0],
+        false,
+        &f_pose,
+        None,
+        Layer2d::ACTORS,
+        45.0,
+        50,
+        &mut f_sprites,
+    );
+    let (f_tex, _) = renderer.render(&mut gpu, &cam, &f_sprites, None).unwrap();
+    let f_rgba = gpu.readback_rgba8(f_tex).unwrap();
+    let tip_px = pixel(&f_rgba, 74, 26);
+    assert_eq!(
+        tip_px,
+        [255, 40, 210, 255],
+        "2D FABRIK tip orb must land directly on (74,26)"
+    );
+    eprintln!(
+        "[gpu_2d_proof] fabrik_2d_ok: backend={:?} iters={} err={:.4}px tip_px={tip_px:?}",
+        gpu.capabilities().backend,
+        f_res.iterations_used,
+        f_res.residual_error_px,
     );
 
     renderer.destroy(&mut gpu).unwrap();

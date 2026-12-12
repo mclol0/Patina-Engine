@@ -747,6 +747,257 @@ pub fn solve_two_bone_ik_2d(
     }
 }
 
+/// Parameters for multi-bone 2D FABRIK Inverse Kinematics ([`solve_fabrik_ik_2d`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabrikIk2d {
+    /// Ordered bone indices from chain root (`chain_bones[0]`) to end-effector (`chain_bones[n - 1]`).
+    /// Must contain at least 2 distinct valid bones.
+    pub chain_bones: Vec<u32>,
+    /// Desired world-space pixel target for the end-effector bone.
+    pub target_world_px: [f32; 2],
+    /// Optional bend direction bias (`Some(true)` = clockwise in unflipped Y-down screen space)
+    /// used to break straight-line collinearity.
+    pub bend_hint_clockwise: Option<bool>,
+    /// Maximum reaching iterations (`1..=64`, default `16`).
+    pub max_iterations: u32,
+    /// Convergence tolerance in pixels (`>= 1e-4`, default `0.05`).
+    pub tolerance_px: f32,
+    /// Blend weight (`0.0..=1.0`, default `1.0`).
+    pub weight: f32,
+}
+
+impl Default for FabrikIk2d {
+    fn default() -> Self {
+        Self {
+            chain_bones: Vec::new(),
+            target_world_px: [0.0, 0.0],
+            bend_hint_clockwise: None,
+            max_iterations: 16,
+            tolerance_px: 0.05,
+            weight: 1.0,
+        }
+    }
+}
+
+/// Outcome returned by [`solve_fabrik_ik_2d`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabrikIkResult2d {
+    /// `true` when the chain was valid and solved cleanly.
+    pub solved: bool,
+    /// Number of forward-backward iterations executed.
+    pub iterations_used: u32,
+    /// Final world-space pixel position of the end-effector bone.
+    pub end_pos_px: [f32; 2],
+    /// Euclidean pixel distance between `end_pos_px` and `target_world_px`.
+    pub residual_error_px: f32,
+}
+
+/// Solves multi-bone 2D FABRIK Inverse Kinematics in place on `local_poses` for an arbitrary
+/// `N`-bone chain (`N >= 2`), honoring horizontal mirroring (`flip_x`) and clamping out-of-reach
+/// targets smoothly without `NaN`s.
+pub fn solve_fabrik_ik_2d(
+    rig: &Rig2d,
+    root_pos_px: [f32; 2],
+    flip_x: bool,
+    local_poses: &mut [BoneTransform2d],
+    params: &FabrikIk2d,
+) -> FabrikIkResult2d {
+    let weight = if params.weight.is_finite() {
+        params.weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let count = rig.bones.len().min(local_poses.len());
+    if params.chain_bones.len() < 2
+        || params.chain_bones.len() > 64
+        || !params.target_world_px[0].is_finite()
+        || !params.target_world_px[1].is_finite()
+    {
+        return FabrikIkResult2d {
+            solved: false,
+            iterations_used: 0,
+            end_pos_px: [0.0, 0.0],
+            residual_error_px: 0.0,
+        };
+    }
+
+    let mut chain = Vec::with_capacity(params.chain_bones.len());
+    for &b in &params.chain_bones {
+        let Ok(idx) = usize::try_from(b) else {
+            return FabrikIkResult2d {
+                solved: false,
+                iterations_used: 0,
+                end_pos_px: [0.0, 0.0],
+                residual_error_px: 0.0,
+            };
+        };
+        if idx >= count || chain.contains(&idx) {
+            return FabrikIkResult2d {
+                solved: false,
+                iterations_used: 0,
+                end_pos_px: [0.0, 0.0],
+                residual_error_px: 0.0,
+            };
+        }
+        chain.push(idx);
+    }
+
+    let worlds_0 = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
+    let n = chain.len();
+    let mut pts: Vec<[f32; 2]> = chain.iter().map(|&idx| worlds_0[idx].origin_px).collect();
+    let root_origin = pts[0];
+    let dist_2d = |a: [f32; 2], b: [f32; 2]| -> f32 { (b[0] - a[0]).hypot(b[1] - a[1]) };
+
+    if weight <= 0.0 {
+        return FabrikIkResult2d {
+            solved: true,
+            iterations_used: 0,
+            end_pos_px: pts[n - 1],
+            residual_error_px: dist_2d(pts[n - 1], params.target_world_px),
+        };
+    }
+
+    let mut lengths = Vec::with_capacity(n - 1);
+    let mut total_reach = 0.0_f32;
+    for i in 0..(n - 1) {
+        let len = dist_2d(pts[i], pts[i + 1]);
+        if len < 1e-4 {
+            return FabrikIkResult2d {
+                solved: false,
+                iterations_used: 0,
+                end_pos_px: pts[n - 1],
+                residual_error_px: dist_2d(pts[n - 1], params.target_world_px),
+            };
+        }
+        lengths.push(len);
+        total_reach += len;
+    }
+
+    let dx_t = params.target_world_px[0] - root_origin[0];
+    let dy_t = params.target_world_px[1] - root_origin[1];
+    let dist_t = dx_t.hypot(dy_t);
+    let dir_t = if dist_t > 1e-5 {
+        [dx_t / dist_t, dy_t / dist_t]
+    } else {
+        let sx = pts[1][0] - pts[0][0];
+        let sy = pts[1][1] - pts[0][1];
+        let sl = sx.hypot(sy).max(1e-5);
+        [sx / sl, sy / sl]
+    };
+
+    let bend_cw = params.bend_hint_clockwise.unwrap_or(true) ^ flip_x;
+    let perp = if bend_cw {
+        [-dir_t[1], dir_t[0]]
+    } else {
+        [dir_t[1], -dir_t[0]]
+    };
+
+    let mut iterations_used = 0u32;
+    if dist_t >= total_reach - 1e-3 {
+        for i in 0..(n - 1) {
+            pts[i + 1] = [
+                pts[i][0] + dir_t[0] * lengths[i],
+                pts[i][1] + dir_t[1] * lengths[i],
+            ];
+        }
+        iterations_used = 1;
+    } else {
+        if n >= 3 {
+            let max_off = pts[1..(n - 1)]
+                .iter()
+                .map(|p| {
+                    let vx = p[0] - root_origin[0];
+                    let vy = p[1] - root_origin[1];
+                    (vx * perp[0] + vy * perp[1]).abs()
+                })
+                .fold(0.0_f32, f32::max);
+            if params.bend_hint_clockwise.is_some() {
+                for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
+                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
+                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f32::consts::PI).sin() * total_reach * 0.35;
+                    p[0] = root_origin[0] + dir_t[0] * (dist_t * frac) + perp[0] * arch;
+                    p[1] = root_origin[1] + dir_t[1] * (dist_t * frac) + perp[1] * arch;
+                }
+            } else if max_off < 0.05 {
+                for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
+                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
+                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f32::consts::PI).sin() * total_reach * 0.12;
+                    p[0] += perp[0] * arch;
+                    p[1] += perp[1] * arch;
+                }
+            }
+        }
+
+        let max_iters = params.max_iterations.clamp(1, 64);
+        let tol = params.tolerance_px.max(1e-4);
+        for iter in 0..max_iters {
+            iterations_used = iter + 1;
+            // Forward reaching
+            pts[n - 1] = params.target_world_px;
+            for i in (0..(n - 1)).rev() {
+                let vx = pts[i][0] - pts[i + 1][0];
+                let vy = pts[i][1] - pts[i + 1][1];
+                let vl = vx.hypot(vy);
+                let (ux, uy) = if vl > 1e-5 {
+                    (vx / vl, vy / vl)
+                } else {
+                    (-dir_t[0], -dir_t[1])
+                };
+                pts[i] = [
+                    pts[i + 1][0] + ux * lengths[i],
+                    pts[i + 1][1] + uy * lengths[i],
+                ];
+            }
+            // Backward reaching
+            pts[0] = root_origin;
+            for i in 0..(n - 1) {
+                let vx = pts[i + 1][0] - pts[i][0];
+                let vy = pts[i + 1][1] - pts[i][1];
+                let vl = vx.hypot(vy);
+                let (ux, uy) = if vl > 1e-5 {
+                    (vx / vl, vy / vl)
+                } else {
+                    (dir_t[0], dir_t[1])
+                };
+                pts[i + 1] = [pts[i][0] + ux * lengths[i], pts[i][1] + uy * lengths[i]];
+            }
+            if dist_2d(pts[n - 1], params.target_world_px) <= tol {
+                break;
+            }
+        }
+    }
+
+    for i in 0..(n - 1) {
+        let b_idx = chain[i];
+        let next_idx = chain[i + 1];
+        let worlds_cur = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
+        let p_cur = worlds_cur[b_idx].origin_px;
+        let p_next = worlds_cur[next_idx].origin_px;
+        let cur_ang = (p_next[1] - p_cur[1]).atan2(p_next[0] - p_cur[0]);
+        let des_ang = (pts[i + 1][1] - pts[i][1]).atan2(pts[i + 1][0] - pts[i][0]);
+        let handed = if (worlds_cur[b_idx].scale[0] * worlds_cur[b_idx].scale[1]) < 0.0 {
+            -1.0_f32
+        } else {
+            1.0_f32
+        };
+        let delta_world = lerp_angle_rad(0.0, des_ang - cur_ang, 1.0);
+        let new_local = local_poses[b_idx].rotation_rad + delta_world * handed;
+        local_poses[b_idx].rotation_rad =
+            lerp_angle_rad(local_poses[b_idx].rotation_rad, new_local, weight);
+    }
+
+    let worlds_final = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
+    let final_end = worlds_final[chain[n - 1]].origin_px;
+    FabrikIkResult2d {
+        solved: true,
+        iterations_used,
+        end_pos_px: final_end,
+        residual_error_px: dist_2d(final_end, params.target_world_px),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,5 +1178,72 @@ mod tests {
         assert_eq!(sprites[1].tint, [1.0, 0.2, 0.2, 1.0]);
         assert_eq!(sprites[1].size_px, [16.0, 5.0]);
         assert_ne!(blender.state_digest_u64(), 0);
+    }
+
+    #[test]
+    fn fabrik_ik_2d_converges_5_bone_tentacle_normal_and_flipped() {
+        // 5-bone chain (4 segments x 12px = 48px reach)
+        let rig = Rig2d {
+            bones: (0..5u32)
+                .map(|i| Bone2d {
+                    name: format!("seg_{i}"),
+                    parent: i.checked_sub(1),
+                    length_px: 12.0,
+                    rest_local: BoneTransform2d {
+                        pos_px: [if i == 0 { 0.0 } else { 12.0 }, 0.0],
+                        ..BoneTransform2d::default()
+                    },
+                })
+                .collect(),
+            attachments: Vec::new(),
+        };
+        let root_pos = [30.0, 45.0];
+
+        // Reachable target at (58, 22) (dist ~ 36.2px <= 48px)
+        let mut pose = rig.rest_pose();
+        let res = solve_fabrik_ik_2d(
+            &rig,
+            root_pos,
+            false,
+            &mut pose,
+            &FabrikIk2d {
+                chain_bones: vec![0, 1, 2, 3, 4],
+                target_world_px: [58.0, 22.0],
+                bend_hint_clockwise: Some(true),
+                max_iterations: 24,
+                tolerance_px: 0.05,
+                weight: 1.0,
+            },
+        );
+        assert!(res.solved);
+        assert!(
+            res.residual_error_px < 0.15,
+            "5-bone 2D FABRIK must converge within 0.15px, got err={} pos={:?}",
+            res.residual_error_px,
+            res.end_pos_px
+        );
+
+        // Horizontally flipped target at (6, 25)
+        let mut pose_flip = rig.rest_pose();
+        let res_flip = solve_fabrik_ik_2d(
+            &rig,
+            root_pos,
+            true,
+            &mut pose_flip,
+            &FabrikIk2d {
+                chain_bones: vec![0, 1, 2, 3, 4],
+                target_world_px: [6.0, 25.0],
+                bend_hint_clockwise: Some(false),
+                max_iterations: 24,
+                tolerance_px: 0.05,
+                weight: 1.0,
+            },
+        );
+        assert!(res_flip.solved);
+        assert!(
+            res_flip.residual_error_px < 0.15,
+            "flipped 5-bone 2D FABRIK must converge within 0.15px, got err={}",
+            res_flip.residual_error_px
+        );
     }
 }

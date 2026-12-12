@@ -105,10 +105,11 @@ pub use renderer3d::{
     Tonemap3dFeature, TonemapMode, TonemapUniform3d, cross_width_golden_digest,
 };
 pub use skinning::{
-    AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, Joint3d,
-    JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d, SkinPalette3d, TwoBoneIk3d,
-    TwoBoneIkResult3d, apply_additive_pose, blend_poses, generate_articulated_pillar,
-    pack_joint_indices, pack_joint_weights, solve_two_bone_ik,
+    AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, FabrikIk3d,
+    FabrikIkResult3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
+    SkinPalette3d, TwoBoneIk3d, TwoBoneIkResult3d, apply_additive_pose, blend_poses,
+    generate_articulated_pillar, pack_joint_indices, pack_joint_weights, solve_fabrik_ik,
+    solve_two_bone_ik,
 };
 pub use ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
