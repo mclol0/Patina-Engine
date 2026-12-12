@@ -5,7 +5,7 @@
 //! Runtime game binaries NEVER depend on this crate (`EDITOR_DESIGN.md` Sec 4).
 
 mod prefab_editor;
-pub mod project_files;
+pub use engine_scene::project_files;
 pub mod sample;
 pub mod script_workspace;
 mod selection;
@@ -23,8 +23,6 @@ mod triggers;
 mod comments;
 #[cfg(not(target_arch = "wasm32"))]
 mod crash_inspector;
-#[cfg(not(target_arch = "wasm32"))]
-mod file_relocation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files_ui;
 #[cfg(not(target_arch = "wasm32"))]

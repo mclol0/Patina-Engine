@@ -1,0 +1,316 @@
+//! `project_files` and `project_file_edit`: Studio's Files panel over MCP. Listing, create,
+//! rename, move, Trash and Undo File Action run [`engine_scene::file_ops`], the code Studio's
+//! Files panel runs; this session is the host, holding the open map and its undo stack.
+use super::{Session, ToolResult, arguments, failure};
+use engine_scene::SceneSdkError;
+use engine_scene::file_ops::{self, ProjectFileHost};
+use engine_scene::project_files::{ProjectExplorerState, ProjectItemKind};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// Entries one `project_files` page returns at most.
+const MAX_PAGE: usize = 512;
+
+/// The project's file list as Studio builds it when it opens the project at `root` on
+/// `active_rel`.
+pub(super) fn scan(root: &Path, active_rel: &str) -> ProjectExplorerState {
+    let mut files = ProjectExplorerState::new_with_sample();
+    if !engine_scene::project::include_sample_assets(root) {
+        files.entries.clear();
+    }
+    files.scan_project_directory(root, active_rel);
+    files
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    after: Option<String>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Op {
+    Create,
+    Rename,
+    Move,
+    Trash,
+    Undo,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    expected_revision: String,
+    dry_run: bool,
+    op: Op,
+    path: Option<String>,
+    new_name: Option<String>,
+    folder: Option<String>,
+}
+
+fn kind_name(kind: ProjectItemKind) -> &'static str {
+    match kind {
+        ProjectItemKind::Folder => "folder",
+        ProjectItemKind::MapScene => "map",
+        ProjectItemKind::Script => "script",
+        ProjectItemKind::Sprite => "sprite",
+        ProjectItemKind::Sound => "sound",
+        ProjectItemKind::Prefab => "prefab",
+        ProjectItemKind::EditableLibrary => "library",
+        ProjectItemKind::InstalledLibrary => "installed_library",
+    }
+}
+
+/// A refused or failed operation, with the argument it concerns.
+fn refusal(error: &SceneSdkError, path: &str) -> Value {
+    match error {
+        SceneSdkError::ValidationFailed {
+            component, reason, ..
+        } if component == "project" => failure(
+            "path_outside_project",
+            format!("Project files stay inside the project: {reason}."),
+            path,
+            "Use a project-relative path without `..`, an absolute root or a link out of the project.",
+        ),
+        SceneSdkError::Io(message) => failure(
+            "file_operation_refused",
+            message,
+            path,
+            "Read project_files for the current paths and choose a free destination.",
+        ),
+        other => failure(
+            "file_operation_failed",
+            other,
+            path,
+            "Read project_files and scene_validate, then retry.",
+        ),
+    }
+}
+
+fn required<'a>(value: Option<&'a String>, name: &str) -> Result<&'a str, Value> {
+    value.map(String::as_str).ok_or_else(|| {
+        failure(
+            "invalid_arguments",
+            format!("`{name}` is required for this op"),
+            name,
+            "Use the tool's published inputSchema.",
+        )
+    })
+}
+
+impl ProjectFileHost for Session {
+    fn files(&self) -> &ProjectExplorerState {
+        &self.files
+    }
+
+    fn files_mut(&mut self) -> &mut ProjectExplorerState {
+        &mut self.files
+    }
+
+    fn active_map(&self) -> String {
+        self.relative.to_string_lossy().replace('\\', "/")
+    }
+
+    // MCP holds no script drafts: a script's text is the file on disk.
+    fn script_source(&self, _rel: &str) -> Option<String> {
+        None
+    }
+
+    fn has_dependents(&self, rel: &str) -> bool {
+        !file_ops::script_dependents(&self.doc, &self.registry, &self.prefabs, rel).is_empty()
+    }
+
+    // Refusals are returned as structured errors instead of a banner.
+    fn refused(&mut self, _banner: String) {}
+
+    fn created_script(&mut self, _rel: &str, _source: &str, _wrote_disk: bool) {}
+
+    fn relocated(
+        &mut self,
+        old: &str,
+        new: &str,
+        kind: ProjectItemKind,
+        restrict: Option<&[u64]>,
+    ) -> Vec<u64> {
+        if kind == ProjectItemKind::MapScene && self.active_map() == old {
+            self.relative = new.into();
+            self.path = self.root.join(new);
+        }
+        self.gesture = self.gesture.wrapping_add(1);
+        let (updated, failed) = file_ops::point_script_references(
+            &mut self.doc,
+            &mut self.history,
+            &self.registry,
+            &self.prefabs,
+            old,
+            new,
+            restrict,
+            self.gesture,
+        );
+        for (entity, error) in failed {
+            self.file_warnings.push(json!({
+                "entity": entity.to_string(),
+                "message": format!("Entity {entity} still points at `{old}`: {error}. Set its script by hand."),
+            }));
+        }
+        updated
+    }
+
+    fn removed(&mut self, _rel: &str) {}
+
+    fn restored(&mut self, _rel: &str, _script_source: Option<String>) {}
+}
+
+impl Session {
+    pub(super) fn project_files(&self, args: Value) -> ToolResult {
+        let a: List = arguments(args)?;
+        let limit = match a.limit {
+            None => 256,
+            Some(n) => usize::try_from(n)
+                .ok()
+                .filter(|n| (1..=MAX_PAGE).contains(n))
+                .ok_or_else(|| {
+                    failure(
+                        "invalid_limit",
+                        format!("Page size must be 1..{MAX_PAGE}"),
+                        "limit",
+                        "Choose a smaller page.",
+                    )
+                })?,
+        };
+        let mut page = self
+            .files
+            .entries
+            .values()
+            .filter(|e| a.after.as_ref().is_none_or(|after| &e.rel_path > after));
+        let entries: Vec<Value> = page
+            .by_ref()
+            .take(limit)
+            .map(|e| {
+                json!({
+                    "path": e.rel_path,
+                    "kind": kind_name(e.kind),
+                    "folder": e.parent_folder,
+                    "missing": e.is_missing,
+                    "prefab": e.placeable_prefab,
+                    "library_version": e.library_version,
+                })
+            })
+            .collect();
+        let next_after = page
+            .next()
+            .and(entries.last())
+            .map(|last| last["path"].clone());
+        let notes: Vec<Value> = self
+            .files
+            .scan_notes
+            .iter()
+            .map(|n| json!({"code": n.code, "path": n.rel_path, "detail": n.detail}))
+            .collect();
+        Ok(json!({
+            "entries": entries,
+            "next_after": next_after,
+            "scan_notes": notes,
+            "undo": file_ops::describe_undo(&self.files),
+            "revision": self.history.revision().to_string(),
+        }))
+    }
+
+    pub(super) fn project_file_edit(&mut self, args: Value) -> ToolResult {
+        let a: Edit = arguments(args)?;
+        if !a.dry_run {
+            self.require_writer()?;
+        }
+        self.require_revision(&a.expected_revision)?;
+        self.file_warnings.clear();
+        let (label, result) = match a.op {
+            Op::Create => {
+                let path = required(a.path.as_ref(), "path")?;
+                let norm = file_ops::new_script_path(path).map_err(|e| refusal(&e, "path"))?;
+                if a.dry_run {
+                    file_ops::check_create_script(self, &norm).map_err(|e| refusal(&e, "path"))?;
+                    ("Create script", json!({"path": norm}))
+                } else {
+                    let source = engine_script::TALKING_CHARACTER_TEMPLATE;
+                    let norm = file_ops::create_script(self, path, source)
+                        .map_err(|e| refusal(&e, "path"))?;
+                    ("Create script", json!({"path": norm}))
+                }
+            }
+            Op::Rename | Op::Move => {
+                let path = required(a.path.as_ref(), "path")?;
+                let (target, arg) = if matches!(a.op, Op::Rename) {
+                    let name = required(a.new_name.as_ref(), "new_name")?;
+                    (file_ops::rename_target(path, name), "new_name")
+                } else {
+                    let folder = required(a.folder.as_ref(), "folder")?;
+                    (file_ops::move_target(path, folder), "folder")
+                };
+                let new = target.map_err(|e| refusal(&e, arg))?;
+                let old = path.trim().replace('\\', "/");
+                if a.dry_run {
+                    if old != new {
+                        file_ops::check_relocate(self, &old, &new).map_err(|e| refusal(&e, arg))?;
+                    }
+                    let refs = file_ops::script_reference_targets(&self.doc, &old);
+                    let refs: Vec<String> = refs.iter().map(u64::to_string).collect();
+                    (
+                        "Move or rename file",
+                        json!({"path": old, "new_path": new, "references": refs}),
+                    )
+                } else {
+                    let refs = if old == new {
+                        Vec::new()
+                    } else {
+                        file_ops::rename_or_move(self, &old, &new).map_err(|e| refusal(&e, arg))?;
+                        match self.files.file_undo_stack.last() {
+                            Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
+                                updated_entities,
+                                ..
+                            }) => updated_entities.iter().map(u64::to_string).collect(),
+                            _ => Vec::new(),
+                        }
+                    };
+                    (
+                        "Move or rename file",
+                        json!({"path": old, "new_path": new, "references": refs}),
+                    )
+                }
+            }
+            Op::Trash => {
+                let path = required(a.path.as_ref(), "path")?;
+                let norm = path.trim().replace('\\', "/");
+                if a.dry_run {
+                    file_ops::check_trash(self, &norm).map_err(|e| refusal(&e, "path"))?;
+                } else {
+                    file_ops::trash(self, &norm).map_err(|e| refusal(&e, "path"))?;
+                }
+                let kept = self.has_dependents(&norm);
+                (
+                    "Move file to Trash",
+                    json!({"path": norm, "kept_as_missing": kept}),
+                )
+            }
+            Op::Undo => {
+                let summary = if a.dry_run {
+                    file_ops::describe_undo(&self.files)
+                } else {
+                    file_ops::undo(self).map_err(|e| refusal(&e, "op"))?
+                };
+                ("Undo file action", json!({"summary": summary}))
+            }
+        };
+        let mut out = result;
+        out["dry_run"] = json!(a.dry_run);
+        out["warnings"] = json!(std::mem::take(&mut self.file_warnings));
+        out["scene"] = json!(self.active_map());
+        out["revision"] = json!(self.history.revision().to_string());
+        if !a.dry_run {
+            self.record("project_file_edit", label);
+        }
+        Ok(out)
+    }
+}

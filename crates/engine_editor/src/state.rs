@@ -26,8 +26,7 @@ use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
 
 use crate::project_files::{
-    FileUndoRecord, LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectItemKind,
-    VisibleTreeRow,
+    LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectItemKind, VisibleTreeRow,
 };
 use crate::sample::{
     PlayerSpawn, SampleNpc, SampleProp, build_meadowbrook_sample_scene, register_studio_sample_pack,
@@ -5371,39 +5370,12 @@ end
 
     /// Returns human-readable descriptions of entities in `self.doc` referencing `rel_path`.
     pub fn dependents_of_project_file(&self, rel_path: &str) -> Vec<String> {
-        let norm = rel_path.replace('\\', "/");
-        let mut deps = Vec::new();
-        for (&eid, rec) in &self.doc.entities {
-            if let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs)
-                && resolved
-                    .get("patina.behavior")
-                    .and_then(|v| v.get("asset"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.replace('\\', "/") == norm)
-            {
-                let label = resolved
-                    .get("engine.name")
-                    .and_then(|v| v.get("value"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Entity");
-                deps.push(format!("{} (#{} in {})", label, eid.0, self.doc.name));
-            }
-        }
-        deps
-    }
-
-    /// `root.join(rel)` once `rel` is a path inside the project (see
-    /// [`engine_scene::project_path::confined_join`]); otherwise a validation error, also shown
-    /// in the banner.
-    // Gated like `ProjectExplorerState::project_root`, which it serves.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn project_file_path(
-        &mut self,
-        root: &std::path::Path,
-        rel: &str,
-    ) -> Result<std::path::PathBuf, SceneSdkError> {
-        engine_scene::project_path::confined_join(root, rel)
-            .map_err(|reason| self.project_path_error(reason))
+        engine_scene::file_ops::script_dependents(
+            &self.doc,
+            &self.registry,
+            &self.prefabs,
+            rel_path,
+        )
     }
 
     /// Check that `rel` names a file inside the project, as [`Self::project_file_path`] does
@@ -5423,61 +5395,11 @@ end
     }
 
     /// Creates a new `.pscript` file inside the project (`behaviors/...`), writing to `project_root`
-    /// when open on disk and recording a reversible `FileUndoRecord::Created` action!
+    /// when open on disk and recording a reversible `FileUndoRecord::Created` action. The same
+    /// operation as MCP's `project_file_edit` `create` ([`engine_scene::file_ops`]).
     pub fn create_project_script(&mut self, rel_path: &str) -> Result<String, SceneSdkError> {
-        let mut norm = rel_path.trim().replace('\\', "/");
-        if norm.is_empty() {
-            return Err(SceneSdkError::Io("File name cannot be empty.".to_owned()));
-        }
-        if !norm.ends_with(".pscript") {
-            norm.push_str(".pscript");
-        }
-        if !norm.contains('/') {
-            norm = format!("behaviors/{norm}");
-        }
-        self.check_project_rel(&norm)?;
-        if self.files.entries.contains_key(&norm) {
-            let msg = format!("A project file already exists at `{norm}`.");
-            self.last_error_banner = Some(msg.clone());
-            return Err(SceneSdkError::Io(msg));
-        }
-
         let src = BehaviorTemplateKind::TalkingCharacter.template_source();
-        #[cfg(target_arch = "wasm32")]
-        let wrote_disk = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let wrote_disk = if let Some(root) = self.files.project_root.clone() {
-            let full = self.project_file_path(&root, &norm)?;
-            if full.exists() {
-                let msg = format!("File `{}` already exists on disk.", full.display());
-                self.last_error_banner = Some(msg.clone());
-                return Err(SceneSdkError::Io(msg));
-            }
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-            }
-            std::fs::write(&full, src).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-            true
-        } else {
-            false
-        };
-
-        let doc = ScriptDocument::new(
-            norm.clone(),
-            src,
-            !wrote_disk,
-            &self.scripts.behavior_registry,
-        );
-        self.scripts.documents.insert(norm.clone(), doc);
-        self.scripts.recompile_all_package();
-        self.files.register_script_entry(&norm, false);
-        self.open_project_file(&norm);
-        self.files.selected_row_key = Some(format!("file:{norm}"));
-        self.files.file_undo_stack.push(FileUndoRecord::Created {
-            rel_path: norm.clone(),
-            wrote_disk,
-            source: src.to_owned(),
-        });
+        let norm = engine_scene::file_ops::create_script(self, rel_path, src)?;
         self.last_error_banner = None;
         self.log(LogLevel::Info, format!("Created script `{norm}`."));
         Ok(norm)
@@ -5490,32 +5412,8 @@ end
         old_rel: &str,
         new_basename: &str,
     ) -> Result<String, SceneSdkError> {
-        let old_norm = old_rel.trim().replace('\\', "/");
-        let mut base = new_basename.trim().replace(['\\', '/'], "");
-        if base.is_empty() {
-            return Err(SceneSdkError::Io("New name cannot be empty.".to_owned()));
-        }
-        let old_lower = old_norm.to_ascii_lowercase();
-        if let Some(suffix) = [
-            ".scene.json",
-            ".prefab.json",
-            ".pscript",
-            ".png",
-            ".wav",
-            ".ogg",
-        ]
-        .into_iter()
-        .find(|suffix| old_lower.ends_with(suffix))
-            && !base.to_ascii_lowercase().ends_with(suffix)
-        {
-            base.push_str(&old_norm[old_norm.len() - suffix.len()..]);
-        }
-        let new_rel = if let Some((dir, _)) = old_norm.rsplit_once('/') {
-            format!("{dir}/{base}")
-        } else {
-            base
-        };
-        self.rename_or_move_project_file(&old_norm, &new_rel)
+        let new_rel = engine_scene::file_ops::rename_target(old_rel, new_basename)?;
+        self.rename_or_move_project_file(old_rel, &new_rel)
     }
 
     /// Moves `old_rel` into `target_dir` (`"behaviors/north"`, `"Scripts/quests"`, etc.),
@@ -5525,19 +5423,8 @@ end
         old_rel: &str,
         target_dir: &str,
     ) -> Result<String, SceneSdkError> {
-        let old_norm = old_rel.trim().replace('\\', "/");
-        let dir = target_dir
-            .trim()
-            .trim_matches(['\\', '/'])
-            .replace('\\', "/");
-        if dir.is_empty() {
-            return Err(SceneSdkError::Io(
-                "Destination folder cannot be empty.".to_owned(),
-            ));
-        }
-        let base = old_norm.rsplit('/').next().unwrap_or(&old_norm);
-        let new_rel = format!("{dir}/{base}");
-        self.rename_or_move_project_file(&old_norm, &new_rel)
+        let new_rel = engine_scene::file_ops::move_target(old_rel, target_dir)?;
+        self.rename_or_move_project_file(old_rel, &new_rel)
     }
 
     /// Preflights and executes a rename or move from `old_rel` -> `new_rel` with reference updates & undo.
@@ -5551,35 +5438,7 @@ end
         if old_norm == new_norm {
             return Ok(new_norm);
         }
-        self.check_project_rel(&old_norm)?;
-        self.check_project_rel(&new_norm)?;
-        let Some(old_entry) = self.files.entries.get(&old_norm).cloned() else {
-            let msg = format!("Project file `{old_norm}` not found.");
-            self.last_error_banner = Some(msg.clone());
-            return Err(SceneSdkError::Io(msg));
-        };
-        if old_entry.kind == ProjectItemKind::InstalledLibrary {
-            let msg = "Installed libraries are pinned and read-only.".to_owned();
-            self.last_error_banner = Some(msg.clone());
-            return Err(SceneSdkError::Io(msg));
-        }
-        let case_only = old_norm.eq_ignore_ascii_case(&new_norm);
-        if !case_only && self.files.entries.contains_key(&new_norm) {
-            let msg = format!("Cannot move/rename to `{new_norm}`: destination already exists.");
-            self.last_error_banner = Some(msg.clone());
-            return Err(SceneSdkError::Io(msg));
-        }
-
-        let moved_disk = self.apply_relocate_internal(&old_norm, &new_norm, &old_entry, None)?;
-        let updated_entities = moved_disk.1;
-        self.files
-            .file_undo_stack
-            .push(FileUndoRecord::RenamedOrMoved {
-                old_rel: old_norm.clone(),
-                new_rel: new_norm.clone(),
-                updated_entities,
-                moved_disk: moved_disk.0,
-            });
+        engine_scene::file_ops::rename_or_move(self, &old_norm, &new_norm)?;
         self.last_error_banner = None;
         self.log(
             LogLevel::Info,
@@ -5588,223 +5447,10 @@ end
         Ok(new_norm)
     }
 
-    fn apply_relocate_internal(
-        &mut self,
-        old_norm: &str,
-        new_norm: &str,
-        old_entry: &crate::project_files::ProjectFileEntry,
-        restrict_entities: Option<&[u64]>,
-    ) -> Result<(bool, Vec<u64>), SceneSdkError> {
-        #[cfg(target_arch = "wasm32")]
-        let moved_disk = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let moved_disk = if let Some(ref root) = self.files.project_root {
-            crate::file_relocation::relocate(root, old_norm, new_norm, old_entry.kind)
-                .inspect_err(|error| self.last_error_banner = Some(error.to_string()))?
-        } else {
-            false
-        };
-
-        // Update explorer entry
-        self.files.entries.remove(old_norm);
-        if old_entry.kind == ProjectItemKind::Script {
-            self.files
-                .register_script_entry(new_norm, old_entry.is_missing);
-        } else if old_entry.kind == ProjectItemKind::MapScene {
-            self.files.register_map_entry(new_norm);
-        } else {
-            let base = new_norm.rsplit('/').next().unwrap_or(new_norm).to_owned();
-            let mut updated = old_entry.clone();
-            updated.rel_path = new_norm.to_owned();
-            updated.display_name = base;
-            self.files.entries.insert(new_norm.to_owned(), updated);
-        }
-
-        // Update script workspace document & active_script
-        if let Some(mut sdoc) = self.scripts.documents.remove(old_norm) {
-            // The next autosave writes the draft's recovery file under its new name.
-            self.scripts.forget_recovery(old_norm);
-            sdoc.asset_path = new_norm.to_owned();
-            self.scripts.documents.insert(new_norm.to_owned(), sdoc);
-            if self.scripts.active_script.as_deref() == Some(old_norm) {
-                self.scripts.active_script = Some(new_norm.to_owned());
-            }
-            self.scripts.recompile_all_package();
-        }
-
-        if let Some(mut draft) = self.prefab_drafts.remove(old_norm) {
-            draft.forget_recovery();
-            self.prefab_drafts.insert(new_norm.to_owned(), draft);
-        }
-        if let Some(draft) = self.loop_drafts.remove(old_norm) {
-            #[cfg(not(target_arch = "wasm32"))]
-            let mut draft = draft;
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(root) = &self.files.project_root {
-                draft.relocate(&root.join(new_norm));
-            }
-            self.loop_drafts.insert(new_norm.to_owned(), draft);
-        }
-        // Update open tabs
-        for tab in &mut self.files.open_tabs {
-            match tab {
-                OpenTabKind::MapScene { rel_path }
-                | OpenTabKind::Script { rel_path }
-                | OpenTabKind::AssetPreview { rel_path, .. }
-                    if rel_path == old_norm =>
-                {
-                    *rel_path = new_norm.to_owned();
-                }
-                _ => {}
-            }
-        }
-        if self.files.selected_row_key.as_deref() == Some(&format!("file:{old_norm}")) {
-            self.files.selected_row_key = Some(format!("file:{new_norm}"));
-        }
-
-        // Update active map path or parked map if a scene was renamed
-        #[cfg(not(target_arch = "wasm32"))]
-        if old_entry.kind == ProjectItemKind::MapScene {
-            if self.current_map_path() == old_norm {
-                if let Some(ref root) = self.files.project_root {
-                    self.scene_path = root.join(new_norm);
-                } else {
-                    self.scene_path = PathBuf::from(new_norm);
-                }
-            } else if let Some(mut parked) = self.parked_maps.remove(old_norm) {
-                if let Some(ref root) = self.files.project_root {
-                    parked.scene_path = root.join(new_norm);
-                } else {
-                    parked.scene_path = PathBuf::from(new_norm);
-                }
-                self.parked_maps.insert(new_norm.to_owned(), parked);
-            }
-        }
-
-        // Point `patina.behavior.asset` references in the open map at the new path. These are
-        // scene edits like any other: one undoable step on the map's undo stack, which leaves
-        // the map unsaved until the user (or an agent) saves it. Nothing is written behind the
-        // undo stack's back.
-        let targets: Vec<SceneEntityId> = self
-            .doc
-            .entities
-            .iter()
-            .filter(|(eid, _)| restrict_entities.is_none_or(|allowed| allowed.contains(&eid.0)))
-            .filter(|(_, rec)| {
-                rec.components
-                    .get("patina.behavior")
-                    .and_then(|v| v.get("asset"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.replace('\\', "/") == old_norm)
-            })
-            .map(|(eid, _)| *eid)
-            .collect();
-        let mut updated_entities = Vec::new();
-        if !targets.is_empty() {
-            let group = self.allocate_interaction_group();
-            for eid in targets {
-                let edit = SceneEdit::Set {
-                    entity: eid,
-                    component: "patina.behavior".to_owned(),
-                    field: "asset".to_owned(),
-                    value: Value::String(new_norm.to_owned()),
-                };
-                match edit.execute(
-                    &mut self.undo,
-                    &mut self.doc,
-                    &self.registry,
-                    &self.prefabs,
-                    Some(group),
-                ) {
-                    Ok(()) => updated_entities.push(eid.0),
-                    Err(error) => self.log(
-                        LogLevel::Warn,
-                        format!(
-                            "Entity {} still points at `{old_norm}`: {error}. Set its script by \
-                             hand.",
-                            eid.0
-                        ),
-                    ),
-                }
-            }
-        }
-        self.refresh_validation();
-        Ok((moved_disk, updated_entities))
-    }
-
     /// Moves `rel_path` to recoverable Trash (`studio-project-files.md` §3), preserving undo state!
     pub fn trash_project_file(&mut self, rel_path: &str) -> Result<(), SceneSdkError> {
+        engine_scene::file_ops::trash(self, rel_path)?;
         let norm = rel_path.trim().replace('\\', "/");
-        self.check_project_rel(&norm)?;
-        let Some(entry) = self.files.entries.get(&norm).cloned() else {
-            let msg = format!("Project file `{norm}` not found.");
-            self.last_error_banner = Some(msg.clone());
-            return Err(SceneSdkError::Io(msg));
-        };
-        if entry.kind == ProjectItemKind::InstalledLibrary {
-            let msg = "Installed libraries are pinned and read-only.".to_owned();
-            self.last_error_banner = Some(msg.clone());
-            return Err(SceneSdkError::Io(msg));
-        }
-        if entry.kind == ProjectItemKind::MapScene && norm == self.current_map_path() {
-            let msg = "Cannot delete the currently active map scene.".to_owned();
-            self.last_error_banner = Some(msg.clone());
-            return Err(SceneSdkError::Io(msg));
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        let trashed: Vec<(String, std::path::PathBuf)> = Vec::new();
-        #[cfg(not(target_arch = "wasm32"))]
-        let trashed = if let Some(root) = self.files.project_root.clone() {
-            self.project_file_path(&root, &norm)?;
-            crate::file_relocation::move_to_trash(&root, &norm, entry.kind)
-                .inspect_err(|error| self.last_error_banner = Some(error.to_string()))?
-        } else {
-            Vec::new()
-        };
-
-        let script_source = self.scripts.documents.remove(&norm).map(|d| d.source);
-        if self.scripts.active_script.as_deref() == Some(&norm) {
-            self.scripts.active_script = self.scripts.documents.keys().next().cloned();
-            self.scripts.surface = WorkspaceSurface::Map;
-        }
-        self.scripts.recompile_all_package();
-
-        if let Some(tab_idx) = self
-            .files
-            .open_tabs
-            .iter()
-            .position(|t| t.canonical_path() == norm)
-            && self.files.open_tabs.len() > 1
-        {
-            self.remove_tab_unchecked(tab_idx);
-        }
-
-        let kept_as_missing = !self.dependents_of_project_file(&norm).is_empty();
-        if kept_as_missing {
-            if let Some(ent) = self.files.entries.get_mut(&norm) {
-                ent.is_missing = true;
-            }
-        } else {
-            self.files.entries.remove(&norm);
-        }
-        if self.files.selected_row_key.as_deref() == Some(&format!("file:{norm}"))
-            && !kept_as_missing
-        {
-            self.files.selected_row_key = self
-                .files
-                .entries
-                .keys()
-                .next()
-                .map(|k| format!("file:{k}"));
-        }
-
-        self.files.file_undo_stack.push(FileUndoRecord::Trashed {
-            entry,
-            script_source,
-            trashed,
-            kept_as_missing,
-        });
         self.last_error_banner = None;
         self.refresh_validation();
         self.log(
@@ -5816,176 +5462,11 @@ end
 
     /// Undoes the most recent File Explorer operation (`Created`, `RenamedOrMoved`, or `Trashed`).
     pub fn undo_file_operation(&mut self) -> Result<Option<String>, SceneSdkError> {
-        let Some(record) = self.files.file_undo_stack.pop() else {
-            return Ok(None);
-        };
-        match record {
-            FileUndoRecord::Created {
-                rel_path,
-                wrote_disk,
-                source,
-            } => {
-                // Undo removes only the untouched template: a script edited since (in Studio or
-                // on disk) is the user's work, and stays.
-                let edited = self
-                    .scripts
-                    .documents
-                    .get(&rel_path)
-                    .is_some_and(|doc| doc.source != source);
-                #[cfg(not(target_arch = "wasm32"))]
-                let removed = if edited {
-                    Err(SceneSdkError::Io(format!(
-                        "Not undoing the creation of `{rel_path}`: it has been edited. Move it to Trash instead."
-                    )))
-                } else if wrote_disk && let Some(root) = self.files.project_root.clone() {
-                    engine_scene::project_path::confined_join(&root, &rel_path)
-                        .map_err(SceneSdkError::Io)
-                        .and_then(|full| match std::fs::read(&full) {
-                            Ok(bytes) if bytes != source.as_bytes() => Err(SceneSdkError::Io(format!(
-                                "Not undoing the creation of `{rel_path}`: the file changed on disk. Move it to Trash instead."
-                            ))),
-                            Ok(_) => std::fs::remove_file(&full)
-                                .map_err(|e| SceneSdkError::Io(e.to_string())),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                            Err(e) => Err(SceneSdkError::Io(e.to_string())),
-                        })
-                } else {
-                    Ok(())
-                };
-                #[cfg(target_arch = "wasm32")]
-                let removed: Result<(), SceneSdkError> = if edited {
-                    Err(SceneSdkError::Io(format!(
-                        "Not undoing the creation of `{rel_path}`: it has been edited."
-                    )))
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = removed {
-                    self.last_error_banner = Some(error.to_string());
-                    self.files.file_undo_stack.push(FileUndoRecord::Created {
-                        rel_path,
-                        wrote_disk,
-                        source,
-                    });
-                    return Err(error);
-                }
-
-                self.scripts.documents.remove(&rel_path);
-                if self.scripts.active_script.as_deref() == Some(&rel_path) {
-                    self.scripts.active_script = self.scripts.documents.keys().next().cloned();
-                    self.scripts.surface = WorkspaceSurface::Map;
-                }
-                self.scripts.recompile_all_package();
-                if let Some(tab_idx) = self
-                    .files
-                    .open_tabs
-                    .iter()
-                    .position(|t| t.canonical_path() == rel_path)
-                    && self.files.open_tabs.len() > 1
-                {
-                    self.remove_tab_unchecked(tab_idx);
-                }
-                self.files.entries.remove(&rel_path);
-                let summary = format!("Undo create `{rel_path}`");
-                self.log(LogLevel::Info, &summary);
-                Ok(Some(summary))
-            }
-            FileUndoRecord::RenamedOrMoved {
-                old_rel,
-                new_rel,
-                updated_entities,
-                moved_disk,
-            } => {
-                let result = self
-                    .files
-                    .entries
-                    .get(&new_rel)
-                    .cloned()
-                    .ok_or_else(|| {
-                        SceneSdkError::Io(format!(
-                            "Cannot undo rename: `{new_rel}` is no longer in project."
-                        ))
-                    })
-                    .and_then(|entry| {
-                        self.apply_relocate_internal(
-                            &new_rel,
-                            &old_rel,
-                            &entry,
-                            Some(&updated_entities),
-                        )
-                    });
-                if let Err(error) = result {
-                    self.files
-                        .file_undo_stack
-                        .push(FileUndoRecord::RenamedOrMoved {
-                            old_rel,
-                            new_rel,
-                            updated_entities,
-                            moved_disk,
-                        });
-                    return Err(error);
-                }
-                let summary = format!("Undo move/rename `{new_rel}` -> `{old_rel}`");
-                self.log(LogLevel::Info, &summary);
-                Ok(Some(summary))
-            }
-            FileUndoRecord::Trashed {
-                mut entry,
-                script_source,
-                trashed,
-                kept_as_missing,
-            } => {
-                let rel = entry.rel_path.clone();
-                // Something new at the path is never overwritten: the record stays for later.
-                let occupied = self.files.entries.get(&rel).is_some_and(|e| !e.is_missing);
-                #[cfg(not(target_arch = "wasm32"))]
-                let restored = if occupied {
-                    Err(SceneSdkError::Io(format!(
-                        "Cannot restore `{rel}` from Trash: the project has a file there again. Rename or move it, then Undo again."
-                    )))
-                } else if let Some(root) = self.files.project_root.clone() {
-                    crate::file_relocation::restore_from_trash(&root, &trashed)
-                } else {
-                    Ok(())
-                };
-                #[cfg(target_arch = "wasm32")]
-                let restored: Result<(), SceneSdkError> = if occupied {
-                    Err(SceneSdkError::Io(format!(
-                        "Cannot restore `{rel}`: the project has a file there again."
-                    )))
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = restored {
-                    self.last_error_banner = Some(error.to_string());
-                    self.files.file_undo_stack.push(FileUndoRecord::Trashed {
-                        entry,
-                        script_source,
-                        trashed,
-                        kept_as_missing,
-                    });
-                    return Err(error);
-                }
-                entry.is_missing = false;
-
-                if let Some(src) = script_source {
-                    let doc = ScriptDocument::new(
-                        rel.clone(),
-                        src,
-                        false,
-                        &self.scripts.behavior_registry,
-                    );
-                    self.scripts.documents.insert(rel.clone(), doc);
-                    self.scripts.recompile_all_package();
-                }
-                self.files.entries.insert(rel.clone(), entry);
-                self.files.selected_row_key = Some(format!("file:{rel}"));
-                self.refresh_validation();
-                let summary = format!("Restored `{rel}` from Trash");
-                self.log(LogLevel::Info, &summary);
-                Ok(Some(summary))
-            }
+        let summary = engine_scene::file_ops::undo(self)?;
+        if let Some(summary) = &summary {
+            self.log(LogLevel::Info, summary);
         }
+        Ok(summary)
     }
 
     /// Configures the `Files` + side-by-side `Map + Script` showcase (`--files-demo` / `--files-split-demo`).
@@ -6070,6 +5551,152 @@ fn speaker_name_for_scene_id(session: &PreviewSession, sid: SceneEntityId) -> St
         return name.0.clone();
     }
     format!("Entity #{}", sid.0)
+}
+
+/// Studio's side of the Files-panel operations in [`engine_scene::file_ops`]: script drafts,
+/// editor tabs, drafts of prefabs and loop points, the open map and its references.
+impl engine_scene::file_ops::ProjectFileHost for StudioState {
+    fn files(&self) -> &ProjectExplorerState {
+        &self.files
+    }
+
+    fn files_mut(&mut self) -> &mut ProjectExplorerState {
+        &mut self.files
+    }
+
+    fn active_map(&self) -> String {
+        self.current_map_path()
+    }
+
+    fn script_source(&self, rel: &str) -> Option<String> {
+        self.scripts.documents.get(rel).map(|d| d.source.clone())
+    }
+
+    fn has_dependents(&self, rel: &str) -> bool {
+        !self.dependents_of_project_file(rel).is_empty()
+    }
+
+    fn refused(&mut self, banner: String) {
+        self.last_error_banner = Some(banner);
+    }
+
+    fn created_script(&mut self, rel: &str, source: &str, wrote_disk: bool) {
+        let doc = ScriptDocument::new(
+            rel.to_owned(),
+            source,
+            !wrote_disk,
+            &self.scripts.behavior_registry,
+        );
+        self.scripts.documents.insert(rel.to_owned(), doc);
+        self.scripts.recompile_all_package();
+        self.open_project_file(rel);
+    }
+
+    fn relocated(
+        &mut self,
+        old_norm: &str,
+        new_norm: &str,
+        kind: ProjectItemKind,
+        restrict: Option<&[u64]>,
+    ) -> Vec<u64> {
+        // Update script workspace document & active_script
+        if let Some(mut sdoc) = self.scripts.documents.remove(old_norm) {
+            // The next autosave writes the draft's recovery file under its new name.
+            self.scripts.forget_recovery(old_norm);
+            sdoc.asset_path = new_norm.to_owned();
+            self.scripts.documents.insert(new_norm.to_owned(), sdoc);
+            if self.scripts.active_script.as_deref() == Some(old_norm) {
+                self.scripts.active_script = Some(new_norm.to_owned());
+            }
+            self.scripts.recompile_all_package();
+        }
+        if let Some(mut draft) = self.prefab_drafts.remove(old_norm) {
+            draft.forget_recovery();
+            self.prefab_drafts.insert(new_norm.to_owned(), draft);
+        }
+        if let Some(draft) = self.loop_drafts.remove(old_norm) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut draft = draft;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(root) = &self.files.project_root {
+                draft.relocate(&root.join(new_norm));
+            }
+            self.loop_drafts.insert(new_norm.to_owned(), draft);
+        }
+        // Update active map path or parked map if a scene was renamed
+        #[cfg(not(target_arch = "wasm32"))]
+        if kind == ProjectItemKind::MapScene {
+            if self.current_map_path() == old_norm {
+                if let Some(ref root) = self.files.project_root {
+                    self.scene_path = root.join(new_norm);
+                } else {
+                    self.scene_path = PathBuf::from(new_norm);
+                }
+            } else if let Some(mut parked) = self.parked_maps.remove(old_norm) {
+                if let Some(ref root) = self.files.project_root {
+                    parked.scene_path = root.join(new_norm);
+                } else {
+                    parked.scene_path = PathBuf::from(new_norm);
+                }
+                self.parked_maps.insert(new_norm.to_owned(), parked);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = kind;
+        // Point `patina.behavior.asset` references in the open map at the new path. These are
+        // scene edits like any other: one undoable step on the map's undo stack, which leaves
+        // the map unsaved until the user (or an agent) saves it. Nothing is written behind the
+        // undo stack's back.
+        let group = self.allocate_interaction_group();
+        let (updated, failed) = engine_scene::file_ops::point_script_references(
+            &mut self.doc,
+            &mut self.undo,
+            &self.registry,
+            &self.prefabs,
+            old_norm,
+            new_norm,
+            restrict,
+            group,
+        );
+        for (eid, error) in failed {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Entity {eid} still points at `{old_norm}`: {error}. Set its script by hand."
+                ),
+            );
+        }
+        self.refresh_validation();
+        updated
+    }
+
+    fn removed(&mut self, rel: &str) {
+        self.scripts.documents.remove(rel);
+        if self.scripts.active_script.as_deref() == Some(rel) {
+            self.scripts.active_script = self.scripts.documents.keys().next().cloned();
+            self.scripts.surface = WorkspaceSurface::Map;
+        }
+        self.scripts.recompile_all_package();
+        if let Some(tab_idx) = self
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == rel)
+            && self.files.open_tabs.len() > 1
+        {
+            self.remove_tab_unchecked(tab_idx);
+        }
+    }
+
+    fn restored(&mut self, rel: &str, script_source: Option<String>) {
+        if let Some(src) = script_source {
+            let doc =
+                ScriptDocument::new(rel.to_owned(), src, false, &self.scripts.behavior_registry);
+            self.scripts.documents.insert(rel.to_owned(), doc);
+            self.scripts.recompile_all_package();
+        }
+        self.refresh_validation();
+    }
 }
 
 #[cfg(test)]

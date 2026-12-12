@@ -16,6 +16,10 @@ pub mod commands;
 pub mod document;
 #[cfg(feature = "dynamic-physics")]
 mod dynamics;
+#[cfg(feature = "project-files")]
+pub mod file_ops;
+#[cfg(all(feature = "project-files", not(target_arch = "wasm32")))]
+pub mod file_relocation;
 pub mod ldtk;
 pub mod lights2d;
 mod localized_text;
@@ -34,6 +38,8 @@ pub mod persistence;
 pub mod preview;
 #[cfg(not(target_family = "wasm"))]
 pub mod project;
+#[cfg(feature = "project-files")]
+pub mod project_files;
 pub mod project_path;
 #[cfg(not(target_family = "wasm"))]
 mod project_prefabs;

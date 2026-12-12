@@ -24,6 +24,8 @@ net = ["dep:engine_net"]
 save = ["dep:engine_save"]
 # The composed starter art atlas (PNG decode and encode); Studio and export, not games.
 starter-art = ["dep:png"]
+# Studio's project Files tree and its file operations, shared by Studio and MCP; not games.
+project-files = ["serde_json/raw_value"]
 
 [dependencies]
 engine_physics_rapier2d = { workspace = true, optional = true }

@@ -3,11 +3,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use engine_scene::{SceneSdkError, document::write_replacement};
+use crate::{SceneSdkError, document::write_replacement};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::ProjectItemKind;
+use crate::project_files::ProjectItemKind;
 
 #[derive(Deserialize)]
 struct Sheet<'a> {
@@ -76,10 +76,10 @@ fn check_destination(dst: &Path, case_only: bool) -> Result<(), SceneSdkError> {
 
 /// The project's Trash folder. Studio's scan skips dot-folders, so trashed files leave the
 /// Files tree but stay on disk until the user empties the folder.
-pub(crate) const TRASH_DIR: &str = ".patina-trash";
+pub const TRASH_DIR: &str = ".patina-trash";
 
 fn confined(root: &Path, rel: &str) -> Result<std::path::PathBuf, SceneSdkError> {
-    engine_scene::project_path::confined_join(root, rel).map_err(|reason| {
+    crate::project_path::confined_join(root, rel).map_err(|reason| {
         SceneSdkError::ValidationFailed {
             component: "project".to_owned(),
             field: "rel_path".to_owned(),
@@ -103,7 +103,7 @@ fn companion_rels(rel: &str, kind: ProjectItemKind) -> Vec<String> {
 /// Move `rel` and its companions into a new numbered slot of the project's [`TRASH_DIR`],
 /// returning where each went. Nothing is read into memory and nothing is deleted, so the
 /// files survive Studio closing or crashing. On a failure, whatever moved is moved back.
-pub(crate) fn move_to_trash(
+pub fn move_to_trash(
     root: &Path,
     rel: &str,
     kind: ProjectItemKind,
@@ -157,7 +157,7 @@ pub(crate) fn move_to_trash(
 }
 
 /// Move trashed files back. Refuses, changing nothing, if any original path is taken again.
-pub(crate) fn restore_from_trash(
+pub fn restore_from_trash(
     root: &Path,
     trashed: &[(String, std::path::PathBuf)],
 ) -> Result<(), SceneSdkError> {
@@ -203,14 +203,14 @@ pub(crate) fn restore_from_trash(
     Ok(())
 }
 
-pub(crate) fn relocate(
+pub fn relocate(
     root: &Path,
     old: &str,
     new: &str,
     kind: ProjectItemKind,
 ) -> Result<bool, SceneSdkError> {
     let confined = |rel: &str| {
-        engine_scene::project_path::confined_join(root, rel).map_err(|reason| {
+        crate::project_path::confined_join(root, rel).map_err(|reason| {
             SceneSdkError::ValidationFailed {
                 component: "project".to_owned(),
                 field: "rel_path".to_owned(),

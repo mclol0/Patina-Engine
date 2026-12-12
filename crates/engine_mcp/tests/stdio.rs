@@ -375,3 +375,6 @@ mod meadowbrook;
 
 #[path = "cases/validate.rs"]
 mod validate;
+
+#[path = "cases/file_ops.rs"]
+mod file_ops;

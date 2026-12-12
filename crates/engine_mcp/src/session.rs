@@ -140,6 +140,8 @@ struct Retry {
     args: Value,
     result: Value,
 }
+mod project_files;
+
 pub struct Session {
     pub archive: Option<crate::progress::ArchiveSession>,
     doc: SceneDocument,
@@ -161,6 +163,9 @@ pub struct Session {
     sprites: crate::sprite::Sprites,
     retries: VecDeque<Retry>,
     import_checks: engine_sprite::project_checks::ImportChecks,
+    files: engine_scene::project_files::ProjectExplorerState,
+    gesture: u64,
+    file_warnings: Vec<Value>,
 }
 impl Session {
     pub fn open(
@@ -220,6 +225,7 @@ impl Session {
         // Meadowbrook resolve here exactly as they do in Studio.
         engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
         registry.register(engine_script::patina_behavior_descriptor());
+        let files = project_files::scan(&root, &relative.to_string_lossy().replace('\\', "/"));
         for warning in prefabs.load_project_prefabs(&root) {
             eprintln!("{warning}");
         }
@@ -244,6 +250,9 @@ impl Session {
             sprites: Default::default(),
             retries: VecDeque::new(),
             import_checks: Default::default(),
+            files,
+            gesture: 0,
+            file_warnings: Vec::new(),
         })
     }
     pub fn executable(&self) -> bool {
@@ -500,6 +509,8 @@ impl Session {
                     json!({"properties":self.doc.properties,"fields":fields,"revision":self.history.revision().to_string()}),
                 )
             }
+            "project_files" => self.project_files(args),
+            "project_file_edit" => self.project_file_edit(args),
             "scene_validate" => {
                 let _: Empty = arguments(args)?;
                 let problems = crate::validate::scene_problems(

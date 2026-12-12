@@ -575,6 +575,22 @@ impl ProjectExplorerState {
         );
     }
 
+    /// Point open tabs on `old` at `new` after a rename or move.
+    pub fn rename_open_tabs(&mut self, old: &str, new: &str) {
+        for tab in &mut self.open_tabs {
+            match tab {
+                OpenTabKind::MapScene { rel_path }
+                | OpenTabKind::Script { rel_path }
+                | OpenTabKind::AssetPreview { rel_path, .. }
+                    if rel_path == old =>
+                {
+                    new.clone_into(rel_path);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Focuses an existing open tab for `rel_path` or appends a new tab, returning `(tab_index, OpenTabKind)`.
     pub fn open_or_focus_tab(&mut self, tab: OpenTabKind) -> (usize, OpenTabKind) {
         let target = tab.canonical_path().to_owned();

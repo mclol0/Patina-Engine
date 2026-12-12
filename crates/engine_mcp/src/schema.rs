@@ -178,6 +178,24 @@ pub fn tools() -> Vec<Tool> {
             input: none.clone(),
         },
         Tool {
+            name: "project_files",
+            description: "List the project's files as Studio's Files panel does (path, kind, folder, missing), the scan notes for what the project scan skipped (links, special files, oversized prefabs) and the next Undo File Action. Paged by path.",
+            access: Access::Read,
+            input: object(
+                json!({"after":string(),"limit":{"type":"integer","minimum":1,"maximum":512}}),
+                &[],
+            ),
+        },
+        Tool {
+            name: "project_file_edit",
+            description: "Studio's Files-panel operations: create a script, rename, move, move to the project's Trash (recoverable, never deleted) and Undo File Action. A renamed or moved script is re-pointed in the open map as an undoable, unsaved scene edit. Paths stay inside the project. Supports dry_run.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo"]},"path":string(),"new_name":string(),"folder":string()}),
+                &["expected_revision", "dry_run", "op"],
+            ),
+        },
+        Tool {
             name: "scene_validate",
             description: "List the scene's problems exactly as Studio's Problems panel does: built-in and starter checks (missing prefabs, unregistered components, map bounds, Player Spawn, patrols) and project asset checks (broken imported sprites and tilemaps, missing LDtk sprite PNGs). Validates the open scene including unsaved edits.",
             access: Access::Read,
