@@ -40,6 +40,16 @@ All IDs and counts are fixed-width. Nothing stored or sent is `usize`.
 
 **Deterministic.** Sums run in a fixed order, using only `+ - * /` and `sqrt`. `Analysis::digest` hashes IDs and counts at fixed widths and floats by their bits. A pinned digest test runs native and on `wasm32-wasip1`.
 
+**Measured, one machine only.** `tests/measure.rs` is ignored by default; run it in release. It analyses a brick wall in which each brick is bonded below and beside, with one bottom bond broken. Native release on an AMD Ryzen 7 9700X (Homebase), on 2026-12-12, two runs:
+
+| Wall | Whole analysis (best) | At 4,096 units per tick |
+|---|---|---|
+| 256 pieces | 0.009 ms | |
+| 4,096 pieces | 0.135 ms | worst tick 0.10 ms over 3 ticks |
+| 16,384 pieces | 0.54 ms | worst tick 0.29–0.34 ms over 9 ticks |
+
+A quiet tick costs about 2 ns. These are under the 1.0 ms normal-tick gate on this desktop. Wasm, browsers, weak devices and other machines are not measured. One ground anchor holds at most `MAX_BONDS_PER_PIECE` (64) bonds, so wide foundations need several anchor pieces; that cap is open to review.
+
 **Limits, on purpose.** This is game physics, not civil engineering.
 - Load follows shortest support paths, counted in bonds. Neighbours at the same distance from an anchor do not share load.
 - A joint's bending is checked at that joint, not passed further down a column.

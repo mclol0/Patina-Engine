@@ -456,6 +456,10 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - A quiet world does no work.
       - The pinned digest `0x9bc4_74ef_caba_6529` is identical native and on `wasm32-wasip1`.
       - Mutation: with bending removed, the corner-pillar, validation and side-view tests fail.
+    - **Measured, native release, AMD Ryzen 7 9700X (Homebase) only (`tests/measure.rs`, ignored by default):**
+      - A 16,384-brick wall analyses in 0.54 ms whole, and in 9 ticks of at most 0.34 ms at the default 4,096 units per tick. A 4,096-brick wall takes 0.135 ms. A quiet tick costs about 2 ns.
+      - That is under the 1.0 ms normal-tick gate on this machine. Wasm, browser and weak-device timing is not measured.
+      - One ground anchor is capped at 64 bonds (`MAX_BONDS_PER_PIECE`), so wide foundations need several anchors. The cap is open to review.
     - **Journal and save diff (`journal.rs`, `tests/journal.rs`, 4 tests, native and `wasm32-wasip1`):**
       - Fixed-width events (damage, bond broken, detached, reset) and `SaveDiff` (cooked content hash, sorted broken bonds, journal position).
       - Bounded decoding: a `u32::MAX` count is refused before allocating, and truncated, trailing, unknown or unsorted data is refused with structured issues.
