@@ -1,0 +1,552 @@
+//! Camera-relative Cinema Bokeh Depth-of-Field (DoF) and FXAA 3.11 edge-aware post-process
+//! anti-aliasing for [`crate::Renderer3d`].
+//!
+//! Both passes are **lazy and opt-in** (`enabled: false` by default):
+//! - When disabled, zero extra textures, pipelines, or passes are allocated and existing frames
+//!   remain 100% bit-identical.
+//! - **Cinema Bokeh DoF ([`DOF_BOKEH_3D_WGSL`]):** runs on resolved single-sample HDR before
+//!   HDR Bloom & Tonemap using a 16-tap golden-angle Vogel-disk bokeh gather weighted by signed
+//!   near/far Circle-of-Confusion (CoC) from a full-res linear-depth prepass, preventing sharp
+//!   focal objects from bleeding into out-of-focus backgrounds while boosting bright HDR bokeh
+//!   highlights.
+//! - **FXAA 3.11 ([`FXAA_3D_WGSL`]):** runs on sRGB-ready LDR right after Filmic Tonemap,
+//!   detecting diagonal staircase silhouettes via Rec.709 local luma contrast, walking 4 bilateral
+//!   edge-span search steps to smooth jagged silhouettes (especially valuable on `1×` WebGPU /
+//!   WebGL2 browser surfaces), and early-exiting bit-identically on flat interiors.
+//! - Both shaders validate as `ShaderTier::WebGl2Compat` (GLSL ES 3.00 clean, uniform
+//!   `textureSampleLevel`) across Vulkan, WebGPU, GL, and WebGL2.
+
+use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
+
+/// Cinema Bokeh Depth-of-Field lens parameters on [`crate::Scene3d`].
+///
+/// Defaults to `enabled: false` (zero GPU allocations or passes).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DepthOfField3dSettings {
+    /// Enable full-res HDR 16-tap Vogel-disk Bokeh Depth-of-Field (`false` by default).
+    pub enabled: bool,
+    /// Focal plane distance from the camera in meters (`> 0.0`).
+    pub focus_distance: f32,
+    /// Half-width in meters of the sharp in-focus zone around `focus_distance`.
+    pub focus_range: f32,
+    /// Maximum Circle-of-Confusion blur radius in pixels (`0.0..=16.0`).
+    pub aperture_blur_px: f32,
+    /// Foreground (closer than `focus_distance - focus_range`) CoC scale multiplier.
+    pub near_blur_scale: f32,
+    /// Background (farther than `focus_distance + focus_range`) CoC scale multiplier.
+    pub far_blur_scale: f32,
+    /// Extra energy weighting for bright HDR specular highlights inside out-of-focus bokeh disks.
+    pub bokeh_highlight_boost: f32,
+}
+
+impl Default for DepthOfField3dSettings {
+    fn default() -> Self {
+        let mut s = Self::cinematic(8.0, 2.0, 6.0);
+        s.enabled = false;
+        s
+    }
+}
+
+impl DepthOfField3dSettings {
+    /// Creates an enabled Cinema Bokeh DoF preset focused at `focus_distance` meters.
+    #[must_use]
+    pub const fn cinematic(focus_distance: f32, focus_range: f32, aperture_blur_px: f32) -> Self {
+        Self {
+            enabled: true,
+            focus_distance,
+            focus_range,
+            aperture_blur_px,
+            near_blur_scale: 1.0,
+            far_blur_scale: 1.0,
+            bokeh_highlight_boost: 1.25,
+        }
+    }
+
+    /// Evaluates the signed Circle-of-Confusion in `[-1.0, +1.0]` for a view-space linear depth
+    /// (exact CPU mirror of `dof_signed_coc` in [`DOF_BOKEH_3D_WGSL`]):
+    /// - `< 0.0`: near foreground out-of-focus
+    /// - `0.0`: inside sharp focal band
+    /// - `> 0.0`: far background out-of-focus
+    #[must_use]
+    pub fn evaluate_signed_coc(&self, linear_depth: f32) -> f32 {
+        let focus = self.focus_distance.max(0.1);
+        let range = self.focus_range.max(0.05);
+        let delta = linear_depth - focus;
+        if delta.abs() <= range {
+            return 0.0;
+        }
+        if delta < 0.0 {
+            let near_span = (focus - range).max(0.25);
+            let t = ((-delta - range) / near_span) * self.near_blur_scale.max(0.0);
+            -t.clamp(0.0, 1.0)
+        } else {
+            let far_span = (focus * 0.85 + range).max(0.5);
+            let t = ((delta - range) / far_span) * self.far_blur_scale.max(0.0);
+            t.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Packs this configuration into the 48-byte GPU uniform for [`DOF_BOKEH_3D_WGSL`].
+    #[must_use]
+    pub fn to_uniform(
+        &self,
+        width: u32,
+        height: u32,
+        far_plane: f32,
+        hdr_decode_scale: f32,
+    ) -> DofUniform3d {
+        let wf = f32::from(u16::try_from(width.max(1)).unwrap_or(1));
+        let hf = f32::from(u16::try_from(height.max(1)).unwrap_or(1));
+        DofUniform3d {
+            inv_wh_far_focus: [
+                1.0 / wf,
+                1.0 / hf,
+                far_plane.max(1.0),
+                self.focus_distance.max(0.1),
+            ],
+            range_blur_near_far: [
+                self.focus_range.max(0.05),
+                self.aperture_blur_px.clamp(0.0, 16.0),
+                self.near_blur_scale.clamp(0.0, 4.0),
+                self.far_blur_scale.clamp(0.0, 4.0),
+            ],
+            bokeh_hdr_pad: [
+                self.bokeh_highlight_boost.clamp(0.0, 4.0),
+                hdr_decode_scale.max(0.25),
+                0.0,
+                0.0,
+            ],
+        }
+    }
+
+    /// Deterministic cross-width `u64` FNV-1a state digest.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_u8 = |state: &mut u64, b: u8| {
+            *state ^= u64::from(b);
+            *state = state.wrapping_mul(0x0100_0000_01b3);
+        };
+        let mix_f32 = |state: &mut u64, v: f32| {
+            let bits = if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            for byte in bits.to_le_bytes() {
+                mix_u8(state, byte);
+            }
+        };
+        mix_u8(&mut h, u8::from(self.enabled));
+        for v in [
+            self.focus_distance,
+            self.focus_range,
+            self.aperture_blur_px,
+            self.near_blur_scale,
+            self.far_blur_scale,
+            self.bokeh_highlight_boost,
+        ] {
+            mix_f32(&mut h, v);
+        }
+        h
+    }
+}
+
+/// Edge-aware FXAA 3.11 post-process anti-aliasing settings on [`crate::Scene3d`].
+///
+/// Defaults to `enabled: false` (zero GPU allocations or passes).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Fxaa3dSettings {
+    /// Enable FXAA 3.11 edge-aware anti-aliasing over the tonemapped LDR frame (`false` by default).
+    pub enabled: bool,
+    /// Relative local contrast threshold (`0.063..=0.25`, default `0.125`).
+    pub edge_threshold: f32,
+    /// Absolute dark-region contrast floor (`0.01..=0.10`, default `0.0312`).
+    pub edge_threshold_min: f32,
+    /// Sub-pixel aliasing removal blend strength (`0.0..=1.0`, default `0.75`).
+    pub subpix_quality: f32,
+}
+
+impl Default for Fxaa3dSettings {
+    fn default() -> Self {
+        let mut s = Self::high_quality();
+        s.enabled = false;
+        s
+    }
+}
+
+impl Fxaa3dSettings {
+    /// High-quality FXAA 3.11 preset (`enabled: true`).
+    #[must_use]
+    pub const fn high_quality() -> Self {
+        Self {
+            enabled: true,
+            edge_threshold: 0.125,
+            edge_threshold_min: 0.0312,
+            subpix_quality: 0.75,
+        }
+    }
+
+    /// Packs this configuration into the 32-byte GPU uniform for [`FXAA_3D_WGSL`].
+    #[must_use]
+    pub fn to_uniform(&self, width: u32, height: u32) -> FxaaUniform3d {
+        let wf = f32::from(u16::try_from(width.max(1)).unwrap_or(1));
+        let hf = f32::from(u16::try_from(height.max(1)).unwrap_or(1));
+        FxaaUniform3d {
+            inv_wh_thresh_min: [
+                1.0 / wf,
+                1.0 / hf,
+                self.edge_threshold.clamp(0.02, 0.5),
+                self.edge_threshold_min.clamp(0.005, 0.25),
+            ],
+            subpix_pad: [self.subpix_quality.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Deterministic cross-width `u64` FNV-1a state digest.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_u8 = |state: &mut u64, b: u8| {
+            *state ^= u64::from(b);
+            *state = state.wrapping_mul(0x0100_0000_01b3);
+        };
+        let mix_f32 = |state: &mut u64, v: f32| {
+            let bits = if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            for byte in bits.to_le_bytes() {
+                mix_u8(state, byte);
+            }
+        };
+        mix_u8(&mut h, u8::from(self.enabled));
+        for v in [
+            self.edge_threshold,
+            self.edge_threshold_min,
+            self.subpix_quality,
+        ] {
+            mix_f32(&mut h, v);
+        }
+        h
+    }
+}
+
+/// GPU uniform for [`DOF_BOKEH_3D_WGSL`] (`48` bytes = `3 × vec4<f32>`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct DofUniform3d {
+    /// `[1.0 / width, 1.0 / height, far_plane, focus_distance]`.
+    pub inv_wh_far_focus: [f32; 4],
+    /// `[focus_range, aperture_blur_px, near_blur_scale, far_blur_scale]`.
+    pub range_blur_near_far: [f32; 4],
+    /// `[bokeh_highlight_boost, hdr_decode_scale, 0.0, 0.0]`.
+    pub bokeh_hdr_pad: [f32; 4],
+}
+
+/// GPU uniform for [`FXAA_3D_WGSL`] (`32` bytes = `2 × vec4<f32>`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct FxaaUniform3d {
+    /// `[1.0 / width, 1.0 / height, edge_threshold, edge_threshold_min]`.
+    pub inv_wh_thresh_min: [f32; 4],
+    /// `[subpix_quality, 0.0, 0.0, 0.0]`.
+    pub subpix_pad: [f32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DofUniform3d>() == 48);
+    assert!(std::mem::size_of::<FxaaUniform3d>() == 32);
+};
+
+/// 16-tap golden-angle Vogel-disk Cinema Bokeh Depth-of-Field WGSL shader
+/// (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean, uniform `textureSampleLevel`).
+pub const DOF_BOKEH_3D_WGSL: &str = r#"
+struct DofUniform3d {
+    inv_wh_far_focus: vec4<f32>,
+    range_blur_near_far: vec4<f32>,
+    bokeh_hdr_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> dof: DofUniform3d;
+@group(0) @binding(1) var hdr_snap_tex: texture_2d<f32>;
+@group(0) @binding(2) var prepass_tex: texture_2d<f32>;
+@group(0) @binding(3) var linear_sampler: sampler;
+@group(0) @binding(4) var nearest_sampler: sampler;
+
+struct DofVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_dof(@builtin(vertex_index) vid: u32) -> DofVsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    let p = positions[vid];
+    var out: DofVsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn dof_unpack_depth(ba: vec2<f32>, far_plane: f32) -> f32 {
+    let hi = floor(ba.x * 255.0 + 0.5);
+    let lo = floor(ba.y * 255.0 + 0.5);
+    return ((hi * 256.0 + lo) / 65535.0) * far_plane;
+}
+
+fn dof_signed_coc(depth: f32) -> f32 {
+    let focus = max(dof.inv_wh_far_focus.w, 0.1);
+    let range = max(dof.range_blur_near_far.x, 0.05);
+    let delta = depth - focus;
+    if (abs(delta) <= range) {
+        return 0.0;
+    }
+    if (delta < 0.0) {
+        let near_span = max(focus - range, 0.25);
+        let t = ((-delta - range) / near_span) * max(dof.range_blur_near_far.z, 0.0);
+        return -clamp(t, 0.0, 1.0);
+    }
+    let far_span = max(focus * 0.85 + range, 0.5);
+    let t = ((delta - range) / far_span) * max(dof.range_blur_near_far.w, 0.0);
+    return clamp(t, 0.0, 1.0);
+}
+
+@fragment
+fn fs_dof(in: DofVsOut) -> @location(0) vec4<f32> {
+    let inv_wh = dof.inv_wh_far_focus.xy;
+    let far_p = dof.inv_wh_far_focus.z;
+    let max_blur = dof.range_blur_near_far.y;
+    let highlight_boost = dof.bokeh_hdr_pad.x;
+    let hdr_decode = dof.bokeh_hdr_pad.y;
+
+    let center_hdr = textureSampleLevel(hdr_snap_tex, linear_sampler, in.uv, 0.0);
+    let center_d = dof_unpack_depth(textureSampleLevel(prepass_tex, nearest_sampler, in.uv, 0.0).ba, far_p);
+    let center_coc = dof_signed_coc(center_d);
+    let center_rad = abs(center_coc) * max_blur;
+
+    if (max_blur <= 0.05) {
+        return center_hdr;
+    }
+
+    // Golden-angle Vogel disk (16 taps) for clean circular cinema bokeh with zero grid banding.
+    let probe_rad = max(center_rad, max_blur * 0.45);
+    var accum_rgb = center_hdr.rgb;
+    var accum_w = 1.0;
+
+    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+        let fi = f32(i) + 0.5;
+        let r_norm = sqrt(fi / 16.0);
+        let theta = fi * 2.39996323; // golden angle (~137.508 deg)
+        let tap_px = vec2<f32>(cos(theta), sin(theta)) * (r_norm * probe_rad);
+        let tap_uv = clamp(in.uv + tap_px * inv_wh, vec2<f32>(0.001), vec2<f32>(0.999));
+
+        let tap_d = dof_unpack_depth(textureSampleLevel(prepass_tex, nearest_sampler, tap_uv, 0.0).ba, far_p);
+        let tap_coc = dof_signed_coc(tap_d);
+        let tap_rad = abs(tap_coc) * max_blur;
+        let tap_dist_px = r_norm * probe_rad;
+
+        // Depth-aware CoC scatter acceptance:
+        // - Near foreground bokeh (tap_coc < -0.1) bleeds softly over further pixels within tap_rad.
+        // - Sharp focal objects (center_rad < 0.25) strictly reject far-background bleeding!
+        let is_near_bleed = tap_coc < -0.10 && tap_d < center_d && tap_rad >= tap_dist_px;
+        let is_same_or_far = center_rad >= 0.25
+            && tap_dist_px <= center_rad
+            && (tap_d + 0.25 >= center_d || tap_rad >= tap_dist_px);
+
+        let accept = select(0.0, 1.0, is_near_bleed || is_same_or_far);
+        let tap_rgb = textureSampleLevel(hdr_snap_tex, linear_sampler, tap_uv, 0.0).rgb;
+        let tap_luma = dot(tap_rgb * hdr_decode, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let bokeh_w = accept * (1.0 + highlight_boost * max(tap_luma - 0.85, 0.0));
+
+        accum_rgb = accum_rgb + tap_rgb * bokeh_w;
+        accum_w = accum_w + bokeh_w;
+    }
+
+    return vec4<f32>(accum_rgb / max(accum_w, 1e-5), center_hdr.a);
+}
+"#;
+
+/// Edge-aware FXAA 3.11 post-process anti-aliasing WGSL shader
+/// (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean, uniform `textureSampleLevel`).
+pub const FXAA_3D_WGSL: &str = r#"
+struct FxaaUniform3d {
+    inv_wh_thresh_min: vec4<f32>,
+    subpix_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> fxaa: FxaaUniform3d;
+@group(0) @binding(1) var ldr_snap_tex: texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+
+struct FxaaVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_fxaa(@builtin(vertex_index) vid: u32) -> FxaaVsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    let p = positions[vid];
+    var out: FxaaVsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn fxaa_luma(rgb: vec3<f32>) -> f32 {
+    return dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+@fragment
+fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
+    let inv = fxaa.inv_wh_thresh_min.xy;
+    let edge_thresh = fxaa.inv_wh_thresh_min.z;
+    let edge_thresh_min = fxaa.inv_wh_thresh_min.w;
+    let subpix_q = fxaa.subpix_pad.x;
+
+    let rgba_m = textureSampleLevel(ldr_snap_tex, linear_sampler, in.uv, 0.0);
+    let rgb_n = textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>(0.0, -inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb;
+    let rgb_s = textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>(0.0,  inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb;
+    let rgb_w = textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>(-inv.x, 0.0), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb;
+    let rgb_e = textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>( inv.x, 0.0), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb;
+
+    let luma_m = fxaa_luma(rgba_m.rgb);
+    let luma_n = fxaa_luma(rgb_n);
+    let luma_s = fxaa_luma(rgb_s);
+    let luma_w = fxaa_luma(rgb_w);
+    let luma_e = fxaa_luma(rgb_e);
+
+    let luma_min = min(luma_m, min(min(luma_n, luma_s), min(luma_w, luma_e)));
+    let luma_max = max(luma_m, max(max(luma_n, luma_s), max(luma_w, luma_e)));
+    let luma_range = luma_max - luma_min;
+
+    // Early exit: flat interiors & low-contrast gradients stay 100% bit-identical!
+    if (luma_range < max(edge_thresh_min, luma_max * edge_thresh)) {
+        return rgba_m;
+    }
+
+    let luma_nw = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>(-inv.x, -inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb);
+    let luma_ne = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>( inv.x, -inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb);
+    let luma_sw = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>(-inv.x,  inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb);
+    let luma_se = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>( inv.x,  inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb);
+
+    let luma_ns = luma_n + luma_s;
+    let luma_we = luma_w + luma_e;
+    let subpix_rcp = 1.0 / max(luma_range, 1e-5);
+    let subpix_avg = (2.0 * (luma_ns + luma_we) + (luma_nw + luma_ne + luma_sw + luma_se)) * (1.0 / 12.0);
+    let subpix_t = clamp(abs(subpix_avg - luma_m) * subpix_rcp, 0.0, 1.0);
+    let subpix_smooth = (-2.0 * subpix_t + 3.0) * subpix_t * subpix_t;
+    let subpix_offset = subpix_smooth * subpix_smooth * subpix_q;
+
+    // Classify horizontal vs vertical edge orientation.
+    let edge_h = abs(-2.0 * luma_w + luma_nw + luma_sw)
+        + abs(-2.0 * luma_m + luma_n + luma_s) * 2.0
+        + abs(-2.0 * luma_e + luma_ne + luma_se);
+    let edge_v = abs(-2.0 * luma_n + luma_nw + luma_ne)
+        + abs(-2.0 * luma_m + luma_w + luma_e) * 2.0
+        + abs(-2.0 * luma_s + luma_sw + luma_se);
+    let is_horizontal = edge_h >= edge_v;
+
+    let luma1 = select(luma_w, luma_n, is_horizontal);
+    let luma2 = select(luma_e, luma_s, is_horizontal);
+    let grad1 = abs(luma1 - luma_m);
+    let grad2 = abs(luma2 - luma_m);
+    let is_1_steepest = grad1 >= grad2;
+    let grad_scaled = 0.25 * max(grad1, grad2);
+
+    let step_len_base = select(inv.x, inv.y, is_horizontal);
+    let step_len = select(step_len_base, -step_len_base, is_1_steepest);
+    let luma_local_avg = 0.5 * (select(luma2, luma1, is_1_steepest) + luma_m);
+
+    var curr_uv = in.uv;
+    if (is_horizontal) {
+        curr_uv.y = curr_uv.y + step_len * 0.5;
+    } else {
+        curr_uv.x = curr_uv.x + step_len * 0.5;
+    }
+
+    let edge_step = select(vec2<f32>(0.0, inv.y), vec2<f32>(inv.x, 0.0), is_horizontal);
+    var uv1 = curr_uv - edge_step;
+    var uv2 = curr_uv + edge_step;
+
+    var luma_end1 = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(uv1, vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb) - luma_local_avg;
+    var luma_end2 = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(uv2, vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb) - luma_local_avg;
+    var reached1 = abs(luma_end1) >= grad_scaled;
+    var reached2 = abs(luma_end2) >= grad_scaled;
+
+    // 4-step bilateral edge-span search along edge tangent.
+    for (var step_i: u32 = 0u; step_i < 4u; step_i = step_i + 1u) {
+        if (!reached1) {
+            uv1 = uv1 - edge_step * 1.5;
+            luma_end1 = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(uv1, vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb) - luma_local_avg;
+            reached1 = abs(luma_end1) >= grad_scaled;
+        }
+        if (!reached2) {
+            uv2 = uv2 + edge_step * 1.5;
+            luma_end2 = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(uv2, vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb) - luma_local_avg;
+            reached2 = abs(luma_end2) >= grad_scaled;
+        }
+    }
+
+    let dist1 = select(in.uv.y - uv1.y, in.uv.x - uv1.x, is_horizontal);
+    let dist2 = select(uv2.y - in.uv.y, uv2.x - in.uv.x, is_horizontal);
+    let is_dir1 = dist1 < dist2;
+    let dist_min = min(dist1, dist2);
+    let span = max(dist1 + dist2, 1e-5);
+    let pixel_offset = -dist_min / span + 0.5;
+
+    let luma_m_smaller = luma_m < luma_local_avg;
+    let correct_var = (select(luma_end2, luma_end1, is_dir1) < 0.0) != luma_m_smaller;
+    let edge_offset = select(0.0, pixel_offset, correct_var);
+    let final_offset = max(edge_offset, subpix_offset);
+
+    var final_uv = in.uv;
+    if (is_horizontal) {
+        final_uv.y = final_uv.y + final_offset * step_len;
+    } else {
+        final_uv.x = final_uv.x + final_offset * step_len;
+    }
+
+    let final_rgb = textureSampleLevel(
+        ldr_snap_tex,
+        linear_sampler,
+        clamp(final_uv, vec2<f32>(0.0005), vec2<f32>(0.9995)),
+        0.0,
+    ).rgb;
+    return vec4<f32>(final_rgb, rgba_m.a);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dof_coc_fxaa_uniforms_and_digests_are_deterministic() {
+        let def_dof = DepthOfField3dSettings::default();
+        let def_fxaa = Fxaa3dSettings::default();
+        assert!(!def_dof.enabled && !def_fxaa.enabled);
+
+        let dof = DepthOfField3dSettings::cinematic(8.0, 2.0, 6.0);
+        assert_eq!(dof.evaluate_signed_coc(8.0), 0.0, "exact focal plane must have CoC == 0");
+        assert_eq!(dof.evaluate_signed_coc(6.5), 0.0, "inside focus_range must have CoC == 0");
+        assert_eq!(dof.evaluate_signed_coc(9.5), 0.0, "inside focus_range must have CoC == 0");
+        assert!(dof.evaluate_signed_coc(2.5) < -0.4, "near foreground must have negative CoC");
+        assert!(dof.evaluate_signed_coc(18.0) > 0.6, "far background must have positive CoC");
+
+        let fxaa = Fxaa3dSettings::high_quality();
+        assert!(fxaa.enabled);
+        let u_dof = dof.to_uniform(320, 180, 100.0, 1.0);
+        let u_fxaa = fxaa.to_uniform(320, 180);
+        assert_eq!(std::mem::size_of_val(&u_dof), 48);
+        assert_eq!(std::mem::size_of_val(&u_fxaa), 32);
+
+        assert_eq!(dof.state_digest_u64(), dof.state_digest_u64());
+        assert_ne!(dof.state_digest_u64(), def_dof.state_digest_u64());
+        assert_eq!(fxaa.state_digest_u64(), fxaa.state_digest_u64());
+        assert_ne!(fxaa.state_digest_u64(), def_fxaa.state_digest_u64());
+    }
+}

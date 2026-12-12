@@ -39,6 +39,7 @@ pub mod cluster;
 pub mod culling;
 pub mod debug_lines;
 pub mod decals;
+pub mod dof_fxaa;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
@@ -78,6 +79,10 @@ pub use debug_lines::{
 pub use decals::{
     DECAL_3D_WGSL, Decal3d, DecalBatch3d, DecalBlend3d, DecalGpu3d, DecalPassUniform3d,
     DecalShape3d, DecalTable3d, MAX_DECALS_3D, decal_unit_cube_geometry,
+};
+pub use dof_fxaa::{
+    DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,
+    FxaaUniform3d,
 };
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use gltf_glb::{

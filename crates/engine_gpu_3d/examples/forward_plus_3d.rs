@@ -238,6 +238,8 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
         water_planes: Vec::new(),
         sky_atmosphere: engine_gpu_3d::SkyAtmosphere3d::default(),
         volumetric_light: engine_gpu_3d::VolumetricLight3dSettings::default(),
+        dof: engine_gpu_3d::DepthOfField3dSettings::default(),
+        fxaa: engine_gpu_3d::Fxaa3dSettings::default(),
         instanced_batches: vec![InstancedBatch3d {
             mesh: assets.pedestal,
             material: colonnade_mat,

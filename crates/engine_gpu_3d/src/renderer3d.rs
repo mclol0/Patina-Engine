@@ -43,6 +43,10 @@ use crate::decals::{
     DECAL_3D_WGSL, DecalBatch3d, DecalBlend3d, DecalPassUniform3d, DecalShape3d, DecalTable3d,
     MAX_DECALS_3D, decal_unit_cube_geometry,
 };
+use crate::dof_fxaa::{
+    DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,
+    FxaaUniform3d,
+};
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,
@@ -722,6 +726,10 @@ pub struct Scene3d {
     /// Half-resolution CSM raymarched volumetric directional sun god-rays / atmospheric light shafts
     /// (`enabled: false` by default -> zero GPU allocations or passes).
     pub volumetric_light: VolumetricLight3dSettings,
+    /// Cinema Bokeh Depth-of-Field lens settings (`enabled: false` by default -> zero GPU allocations).
+    pub dof: DepthOfField3dSettings,
+    /// Edge-aware FXAA 3.11 post-process anti-aliasing settings (`enabled: false` by default).
+    pub fxaa: Fxaa3dSettings,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -759,6 +767,8 @@ impl Default for Scene3d {
             water_planes: Vec::new(),
             sky_atmosphere: SkyAtmosphere3d::default(),
             volumetric_light: VolumetricLight3dSettings::default(),
+            dof: DepthOfField3dSettings::default(),
+            fxaa: Fxaa3dSettings::default(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -878,6 +888,10 @@ pub struct Frame3dStats {
     pub water_planes_drawn: u32,
     /// Whether half-res CSM volumetric directional sun god-rays executed this frame.
     pub volumetric_light_enabled: bool,
+    /// Whether full-res HDR Cinema Bokeh Depth-of-Field executed this frame.
+    pub dof_enabled: bool,
+    /// Whether edge-aware FXAA 3.11 anti-aliasing executed this frame.
+    pub fxaa_enabled: bool,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -2690,6 +2704,35 @@ struct Volumetric3dResources {
 }
 
 #[derive(Debug)]
+struct Dof3dResources {
+    prepass_tex: TextureHandle,
+    prepass_depth_tex: TextureHandle,
+    hdr_snapshot_tex: TextureHandle,
+    prepass_frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    prepass_frame_bg: BindGroupHandle,
+    prepass_shader: ShaderHandle,
+    prepass_pipeline: RenderPipelineHandle,
+    prepass_double_sided_pipeline: RenderPipelineHandle,
+    nearest_sampler: SamplerHandle,
+    dof_ubo: BufferHandle,
+    dof_bgl: engine_gpu::BindGroupLayoutHandle,
+    dof_bg: BindGroupHandle,
+    dof_shader: ShaderHandle,
+    dof_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
+struct Fxaa3dResources {
+    ldr_snapshot_tex: TextureHandle,
+    fxaa_ubo: BufferHandle,
+    fxaa_bgl: engine_gpu::BindGroupLayoutHandle,
+    fxaa_bg: BindGroupHandle,
+    fxaa_shader: ShaderHandle,
+    fxaa_ldr_pipeline: RenderPipelineHandle,
+    fxaa_present_pipeline: Option<RenderPipelineHandle>,
+}
+
+#[derive(Debug)]
 enum ProbePrefilterBackend {
     Compute {
         staging_buf: BufferHandle,
@@ -2888,6 +2931,8 @@ pub struct Renderer3d {
     decals: Option<DecalResources>,
     water3d: Option<Water3dResources>,
     volumetric: Option<Volumetric3dResources>,
+    dof: Option<Dof3dResources>,
+    fxaa: Option<Fxaa3dResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -2992,7 +3037,7 @@ impl Renderer3d {
             width: config.width,
             height: config.height,
             format: hdr_format,
-            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
         let scene_depth_tex = gpu.create_texture(&TextureDesc {
@@ -5695,6 +5740,8 @@ impl Renderer3d {
             decals: None,
             water3d: None,
             volumetric: None,
+            dof: None,
+            fxaa: None,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -5943,7 +5990,7 @@ impl Renderer3d {
             width: new_w,
             height: new_h,
             format: hdr_format,
-            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
         let new_scene_depth = gpu.create_texture(&TextureDesc {
@@ -6629,6 +6676,115 @@ impl Renderer3d {
             gpu.destroy_texture(old_vol)?;
             gpu.destroy_texture(old_dep)?;
             gpu.destroy_texture(old_pre)?;
+        }
+
+        // 2g. Rebuild full-resolution Cinema Bokeh DoF targets & bind group if initialized.
+        if let Some(dof) = &mut self.dof {
+            let hdr_format = if self.used_hdr_float {
+                TextureFormat::Rgba16Float
+            } else {
+                TextureFormat::Rgba8Unorm
+            };
+            let new_prepass = gpu.create_texture(&TextureDesc {
+                label: "dof_prepass_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_depth = gpu.create_texture(&TextureDesc {
+                label: "dof_prepass_depth_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let new_snap = gpu.create_texture(&TextureDesc {
+                label: "dof_hdr_snapshot_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: hdr_format,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "dof_bg_3d".to_owned(),
+                layout: dof.dof_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: dof.dof_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(new_snap),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(new_prepass),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(self.linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Sampler(dof.nearest_sampler),
+                    },
+                ],
+            })?;
+            let old_bg = std::mem::replace(&mut dof.dof_bg, new_bg);
+            let old_snap = std::mem::replace(&mut dof.hdr_snapshot_tex, new_snap);
+            let old_dep = std::mem::replace(&mut dof.prepass_depth_tex, new_depth);
+            let old_pre = std::mem::replace(&mut dof.prepass_tex, new_prepass);
+            gpu.destroy_bind_group(old_bg)?;
+            gpu.destroy_texture(old_snap)?;
+            gpu.destroy_texture(old_dep)?;
+            gpu.destroy_texture(old_pre)?;
+        }
+
+        // 2h. Rebuild full-resolution FXAA 3.11 LDR snapshot & bind group if initialized.
+        if let Some(fxaa) = &mut self.fxaa {
+            let new_snap = gpu.create_texture(&TextureDesc {
+                label: "fxaa_ldr_snapshot_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "fxaa_bg_3d".to_owned(),
+                layout: fxaa.fxaa_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: fxaa.fxaa_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(new_snap),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(self.linear_sampler),
+                    },
+                ],
+            })?;
+            let old_bg = std::mem::replace(&mut fxaa.fxaa_bg, new_bg);
+            let old_snap = std::mem::replace(&mut fxaa.ldr_snapshot_tex, new_snap);
+            gpu.destroy_bind_group(old_bg)?;
+            gpu.destroy_texture(old_snap)?;
         }
 
         // 3. Rebuild tonemap + probe-stitch bind groups pointing at new HDR + bloom + SSR textures.
@@ -8176,6 +8332,402 @@ impl Renderer3d {
         Ok(())
     }
 
+    fn ensure_dof_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.dof.is_some() {
+            return Ok(());
+        }
+        let hdr_format = if self.used_hdr_float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        let prepass_tex = gpu.create_texture(&TextureDesc {
+            label: "dof_prepass_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let prepass_depth_tex = gpu.create_texture(&TextureDesc {
+            label: "dof_prepass_depth_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })?;
+        let hdr_snapshot_tex = gpu.create_texture(&TextureDesc {
+            label: "dof_hdr_snapshot_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: hdr_format,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let prepass_frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "dof_prepass_frame_bgl_3d".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let prepass_frame_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "dof_prepass_frame_bg_3d".to_owned(),
+            layout: prepass_frame_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: self.frame_uniform_buf,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let prepass_shader = gpu.create_shader(&ShaderDesc {
+            label: "dof_prepass_3d".to_owned(),
+            wgsl: SSAO_PREPASS_WGSL.to_owned(),
+        })?;
+        let prepass_vtx_layout = VertexBufferLayout {
+            array_stride: 56,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
+                },
+            ],
+        };
+        let inst_layout = VertexBufferLayout {
+            array_stride: INSTANCE_GPU_3D_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "dof_prepass_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout.clone(), inst_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "dof_prepass_ds_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout, inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "dof_nearest_sampler_3d".to_owned(),
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let dof_ubo = gpu.create_buffer_init(
+            "dof_ubo_3d",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&DofUniform3d::default()),
+        )?;
+        let dof_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "dof_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let dof_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "dof_bg_3d".to_owned(),
+            layout: dof_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: dof_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(hdr_snapshot_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(prepass_tex),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+            ],
+        })?;
+        let dof_shader = gpu.create_shader(&ShaderDesc {
+            label: "dof_bokeh_3d".to_owned(),
+            wgsl: DOF_BOKEH_3D_WGSL.to_owned(),
+        })?;
+        let dof_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "dof_bokeh_pipeline_3d".to_owned(),
+            shader: dof_shader,
+            vertex_entry: "vs_dof".to_owned(),
+            fragment_entry: Some("fs_dof".to_owned()),
+            bind_group_layouts: vec![dof_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        self.dof = Some(Dof3dResources {
+            prepass_tex,
+            prepass_depth_tex,
+            hdr_snapshot_tex,
+            prepass_frame_bgl,
+            prepass_frame_bg,
+            prepass_shader,
+            prepass_pipeline,
+            prepass_double_sided_pipeline,
+            nearest_sampler,
+            dof_ubo,
+            dof_bgl,
+            dof_bg,
+            dof_shader,
+            dof_pipeline,
+        });
+        Ok(())
+    }
+
+    fn ensure_fxaa_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.fxaa.is_some() {
+            return Ok(());
+        }
+        let ldr_snapshot_tex = gpu.create_texture(&TextureDesc {
+            label: "fxaa_ldr_snapshot_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let fxaa_ubo = gpu.create_buffer_init(
+            "fxaa_ubo_3d",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&FxaaUniform3d::default()),
+        )?;
+        let fxaa_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "fxaa_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let fxaa_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "fxaa_bg_3d".to_owned(),
+            layout: fxaa_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: fxaa_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(ldr_snapshot_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+            ],
+        })?;
+        let fxaa_shader = gpu.create_shader(&ShaderDesc {
+            label: "fxaa_3d".to_owned(),
+            wgsl: FXAA_3D_WGSL.to_owned(),
+        })?;
+        let fxaa_ldr_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "fxaa_ldr_pipeline_3d".to_owned(),
+            shader: fxaa_shader,
+            vertex_entry: "vs_fxaa".to_owned(),
+            fragment_entry: Some("fs_fxaa".to_owned()),
+            bind_group_layouts: vec![fxaa_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let fxaa_present_pipeline = if let Some(surface_fmt) = self.config.present_format {
+            Some(gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "fxaa_present_pipeline_3d".to_owned(),
+                shader: fxaa_shader,
+                vertex_entry: "vs_fxaa".to_owned(),
+                fragment_entry: Some("fs_fxaa".to_owned()),
+                bind_group_layouts: vec![fxaa_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: surface_fmt,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?)
+        } else {
+            None
+        };
+
+        self.fxaa = Some(Fxaa3dResources {
+            ldr_snapshot_tex,
+            fxaa_ubo,
+            fxaa_bgl,
+            fxaa_bg,
+            fxaa_shader,
+            fxaa_ldr_pipeline,
+            fxaa_present_pipeline,
+        });
+        Ok(())
+    }
+
     fn pack_object_uniform(
         &self,
         model: Mat4,
@@ -8970,6 +9522,29 @@ impl Renderer3d {
                 };
                 gpu.write_buffer(vol.raymarch_ubo, 0, bytemuck::bytes_of(&ray_u))?;
                 gpu.write_buffer(vol.composite_ubo, 0, bytemuck::bytes_of(&comp_u))?;
+            }
+        }
+
+        // 4f. Prepare Cinema Bokeh Depth-of-Field & FXAA 3.11 (lazy GPU init).
+        let dof_enabled = scene.dof.enabled && !scene.debug_view.is_diagnostic();
+        if dof_enabled {
+            self.ensure_dof_resources(gpu)?;
+            if let Some(dof) = &self.dof {
+                let dof_u = scene.dof.to_uniform(
+                    self.config.width,
+                    self.config.height,
+                    far,
+                    self.hdr_decode_scale,
+                );
+                gpu.write_buffer(dof.dof_ubo, 0, bytemuck::bytes_of(&dof_u))?;
+            }
+        }
+        let fxaa_enabled = scene.fxaa.enabled && !scene.debug_view.is_diagnostic();
+        if fxaa_enabled {
+            self.ensure_fxaa_resources(gpu)?;
+            if let Some(fxaa) = &self.fxaa {
+                let fxaa_u = scene.fxaa.to_uniform(self.config.width, self.config.height);
+                gpu.write_buffer(fxaa.fxaa_ubo, 0, bytemuck::bytes_of(&fxaa_u))?;
             }
         }
 
@@ -10319,6 +10894,131 @@ impl Renderer3d {
             })?;
         }
 
+        // Pass C1c (Lazy Cinema Bokeh Depth-of-Field): full-res linear-depth prepass + 16-tap Vogel bokeh onto HDR before Bloom/Tonemap
+        if dof_enabled && let Some(dof) = &self.dof {
+            let dof_prepass_desc = RenderPassDesc {
+                label: "dof_prepass_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    dof.prepass_tex,
+                    ClearColor {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: Some(DepthAttachment::clear(dof.prepass_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &dof_prepass_desc, |pass| {
+                let mut d_is_ds = false;
+                pass.set_pipeline(dof.prepass_pipeline)?;
+                pass.set_bind_group(0, dof.prepass_frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.forward[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        if item.material.double_sided != d_is_ds {
+                            d_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if d_is_ds {
+                                dof.prepass_double_sided_pipeline
+                            } else {
+                                dof.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "dof_prepass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::forward_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
+                        || batch.visible_count == 0
+                    {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != d_is_ds {
+                            d_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if d_is_ds {
+                                dof.prepass_double_sided_pipeline
+                            } else {
+                                dof.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                Ok(())
+            })?;
+
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                self.hdr_color_tex,
+                0,
+                dof.hdr_snapshot_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            let dof_desc = RenderPassDesc {
+                label: "dof_bokeh_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.hdr_color_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &dof_desc, |pass| {
+                pass.set_pipeline(dof.dof_pipeline)?;
+                pass.set_bind_group(0, dof.dof_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        }
+
         // Pass C2 (Removable HdrBloom3dFeature): bright extract -> blur H -> blur V
         if bloom_enabled && let Some(bloom) = &self.bloom {
             let extract_desc = RenderPassDesc {
@@ -10383,8 +11083,45 @@ impl Renderer3d {
             Ok(())
         })?;
 
-        // Optional swapchain present pass (browser/window canvas)
-        if let (Some(frame), Some(present_pipe)) = (surface, self.tonemap_present_pipeline) {
+        // Optional FXAA 3.11 pass on tonemapped LDR (and swapchain present)
+        if fxaa_enabled && let Some(fxaa) = &self.fxaa {
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                self.ldr_color_tex,
+                0,
+                fxaa.ldr_snapshot_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            let fxaa_desc = RenderPassDesc {
+                label: "fxaa_ldr_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.ldr_color_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &fxaa_desc, |pass| {
+                pass.set_pipeline(fxaa.fxaa_ldr_pipeline)?;
+                pass.set_bind_group(0, fxaa.fxaa_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+            if let (Some(frame), Some(present_pipe)) = (surface, fxaa.fxaa_present_pipeline) {
+                let present_desc = RenderPassDesc {
+                    label: "fxaa_present_3d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_surface(ClearColor::BLACK)],
+                    depth_attachment: None,
+                };
+                enc.render_pass(gpu, Some(frame), &present_desc, |pass| {
+                    pass.set_pipeline(present_pipe)?;
+                    pass.set_bind_group(0, fxaa.fxaa_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                })?;
+            }
+        } else if let (Some(frame), Some(present_pipe)) = (surface, self.tonemap_present_pipeline) {
             let present_desc = RenderPassDesc {
                 label: "tonemap_present_3d".to_owned(),
                 color_attachments: vec![ColorAttachment::clear_surface(ClearColor::BLACK)],
@@ -10447,6 +11184,8 @@ impl Renderer3d {
                 decals_drawn,
                 water_planes_drawn,
                 volumetric_light_enabled,
+                dof_enabled,
+                fxaa_enabled,
                 material_bind_group_switches,
                 active_features,
             },
@@ -10501,6 +11240,33 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        if let Some(fxaa) = self.fxaa.take() {
+            if let Some(p) = fxaa.fxaa_present_pipeline {
+                gpu.destroy_render_pipeline(p)?;
+            }
+            gpu.destroy_render_pipeline(fxaa.fxaa_ldr_pipeline)?;
+            gpu.destroy_shader(fxaa.fxaa_shader)?;
+            gpu.destroy_bind_group(fxaa.fxaa_bg)?;
+            gpu.destroy_bind_group_layout(fxaa.fxaa_bgl)?;
+            gpu.destroy_buffer(fxaa.fxaa_ubo)?;
+            gpu.destroy_texture(fxaa.ldr_snapshot_tex)?;
+        }
+        if let Some(dof) = self.dof.take() {
+            gpu.destroy_render_pipeline(dof.dof_pipeline)?;
+            gpu.destroy_shader(dof.dof_shader)?;
+            gpu.destroy_bind_group(dof.dof_bg)?;
+            gpu.destroy_bind_group_layout(dof.dof_bgl)?;
+            gpu.destroy_buffer(dof.dof_ubo)?;
+            gpu.destroy_sampler(dof.nearest_sampler)?;
+            gpu.destroy_render_pipeline(dof.prepass_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(dof.prepass_pipeline)?;
+            gpu.destroy_shader(dof.prepass_shader)?;
+            gpu.destroy_bind_group(dof.prepass_frame_bg)?;
+            gpu.destroy_bind_group_layout(dof.prepass_frame_bgl)?;
+            gpu.destroy_texture(dof.hdr_snapshot_tex)?;
+            gpu.destroy_texture(dof.prepass_depth_tex)?;
+            gpu.destroy_texture(dof.prepass_tex)?;
+        }
         if let Some(v) = self.volumetric.take() {
             gpu.destroy_render_pipeline(v.composite_pipeline)?;
             gpu.destroy_shader(v.composite_shader)?;
@@ -11458,6 +12224,55 @@ mod shader_contract_tests {
                         "params_pad",
                         offset_of!(VolumetricCompositeUniform3d, params_pad),
                     ),
+                ],
+            )
+            .unwrap();
+
+        let dof_val = validate_contract(&ShaderContract {
+            name: "dof_bokeh_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: DOF_BOKEH_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_dof"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_dof"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("dof_bokeh_3d must validate for GLSL ES 3.00");
+        dof_val
+            .assert_struct_layout::<DofUniform3d>(
+                "DofUniform3d",
+                &[
+                    ("inv_wh_far_focus", offset_of!(DofUniform3d, inv_wh_far_focus)),
+                    (
+                        "range_blur_near_far",
+                        offset_of!(DofUniform3d, range_blur_near_far),
+                    ),
+                    ("bokeh_hdr_pad", offset_of!(DofUniform3d, bokeh_hdr_pad)),
+                ],
+            )
+            .unwrap();
+
+        let fxaa_val = validate_contract(&ShaderContract {
+            name: "fxaa_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: FXAA_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fxaa"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_fxaa"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("fxaa_3d must validate for GLSL ES 3.00");
+        fxaa_val
+            .assert_struct_layout::<FxaaUniform3d>(
+                "FxaaUniform3d",
+                &[
+                    (
+                        "inv_wh_thresh_min",
+                        offset_of!(FxaaUniform3d, inv_wh_thresh_min),
+                    ),
+                    ("subpix_pad", offset_of!(FxaaUniform3d, subpix_pad)),
                 ],
             )
             .unwrap();

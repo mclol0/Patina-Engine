@@ -287,6 +287,8 @@ fn build_showcase_scene(
         water_planes: Vec::new(),
         sky_atmosphere: engine_gpu_3d::SkyAtmosphere3d::default(),
         volumetric_light: engine_gpu_3d::VolumetricLight3dSettings::default(),
+        dof: engine_gpu_3d::DepthOfField3dSettings::default(),
+        fxaa: engine_gpu_3d::Fxaa3dSettings::default(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -5223,6 +5225,256 @@ fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
         "[gpu_3d_proof] live_volumetric_ok: backend={:?} msaa={} lit_gain={lit_air_gain} shadow_gain={shadow_air_gain} back_gain={back_lit_gain} shaft_px={shaft_brightened_px} 100km_exact=true resize_exact=true",
         gpu.capabilities().backend,
         stats_on.msaa_samples,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (320u32, 180u32);
+    // Use msaa_samples = 1 so FXAA 3.11 genuinely smooths real 1x WebGPU/WebGL2 diagonal aliasing!
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            enable_hiz_occlusion: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create Renderer3d");
+
+    let near_box = renderer
+        .upload_mesh(&mut gpu, "dof_near_pillar", &generate_box([0.52, 1.3, 0.45]))
+        .expect("upload near box");
+    let mid_box = renderer
+        .upload_mesh(&mut gpu, "dof_mid_pillar", &generate_box([0.92, 2.3, 0.6]))
+        .expect("upload mid box");
+    let far_box = renderer
+        .upload_mesh(&mut gpu, "dof_far_pillar", &generate_box([2.0, 5.2, 0.8]))
+        .expect("upload far box");
+
+    // High-contrast black-and-white procedural checker material makes bokeh blur unmistakable!
+    let mut checker_mat = Material3d::pbr([0.96, 0.96, 0.96], 0.0, 0.7);
+    checker_mat.checker_scale = 7.0;
+
+    let build_scene = |offset: [f64; 3],
+                       dof: engine_gpu_3d::DepthOfField3dSettings,
+                       fxaa: engine_gpu_3d::Fxaa3dSettings|
+     -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 1.5, 8.0]),
+                target_world: shift([0.0, 1.5, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 48.0_f32.to_radians(),
+                near: 0.2,
+                far: 80.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.15, 0.45, 0.88],
+                color: [1.0, 0.98, 0.95],
+                intensity: 2.6,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.06, 0.08, 0.14],
+            sky_zenith: [0.06, 0.08, 0.14],
+            ground_ambient: [0.06, 0.08, 0.14],
+            dof,
+            fxaa,
+            items: vec![
+                // Left foreground pillar at distance 4.4 m (CoC < 0 -> out-of-focus near!)
+                DrawItem3d {
+                    mesh: near_box,
+                    position_world: shift([-1.65, 1.5, 3.6]),
+                    rotation_y_radians: 0.32,
+                    scale: [1.0, 1.0, 1.0],
+                    material: checker_mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Center focal-plane pillar at distance 8.0 m (CoC == 0 -> razor sharp!)
+                DrawItem3d {
+                    mesh: mid_box,
+                    position_world: shift([0.0, 1.5, 0.0]),
+                    rotation_y_radians: 0.35,
+                    scale: [1.0, 1.0, 1.0],
+                    material: checker_mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Right far background pillar at distance 18.0 m (CoC > 0 -> out-of-focus far!)
+                DrawItem3d {
+                    mesh: far_box,
+                    position_world: shift([6.4, 1.5, -10.0]),
+                    rotation_y_radians: -0.25,
+                    scale: [1.0, 1.0, 1.0],
+                    material: checker_mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * w + x) * 4).expect("pixel index");
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    let off_scene = build_scene(
+        [0.0, 0.0, 0.0],
+        engine_gpu_3d::DepthOfField3dSettings::default(),
+        engine_gpu_3d::Fxaa3dSettings::default(),
+    );
+    let (stats_off, _) = renderer
+        .render_frame(&mut gpu, &off_scene, None)
+        .expect("render baseline");
+    assert!(!stats_off.dof_enabled && !stats_off.fxaa_enabled);
+    let rgba_off = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 1. Cinema Bokeh Depth-of-Field focused tightly on the center pillar (8.0 m ± 1.4 m).
+    let dof_cfg = engine_gpu_3d::DepthOfField3dSettings::cinematic(8.0, 1.4, 6.5);
+    let dof_scene = build_scene([0.0, 0.0, 0.0], dof_cfg, engine_gpu_3d::Fxaa3dSettings::default());
+    let (stats_dof, _) = renderer
+        .render_frame(&mut gpu, &dof_scene, None)
+        .expect("render dof");
+    assert!(stats_dof.dof_enabled && !stats_dof.fxaa_enabled);
+    let rgba_dof = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let count_diff_rect = |a: &[u8], b: &[u8], x0: u32, x1: u32, y0: u32, y1: u32, thresh: u8| -> (u32, u8) {
+        let mut changed = 0u32;
+        let mut max_d = 0u8;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pa = pixel_at(a, x, y);
+                let pb = pixel_at(b, x, y);
+                let d = pa[0]
+                    .abs_diff(pb[0])
+                    .max(pa[1].abs_diff(pb[1]))
+                    .max(pa[2].abs_diff(pb[2]));
+                max_d = max_d.max(d);
+                if d >= thresh {
+                    changed = changed.saturating_add(1);
+                }
+            }
+        }
+        (changed, max_d)
+    };
+
+    // Near foreground pillar (left screen column x=35..105, y=45..135) must blur heavily!
+    let (near_blur_px, _) = count_diff_rect(&rgba_off, &rgba_dof, 35, 105, 45, 135, 16);
+    // Center focal pillar interior (x=140..180, y=55..125) must remain razor-sharp!
+    let (focus_changed_px, focus_max_diff) =
+        count_diff_rect(&rgba_off, &rgba_dof, 140, 180, 55, 125, 4);
+    // Far background pillar (right screen column x=220..290, y=45..135) must blur heavily!
+    let (far_blur_px, _) = count_diff_rect(&rgba_off, &rgba_dof, 220, 290, 45, 135, 16);
+
+    assert!(
+        near_blur_px >= 250,
+        "near foreground pillar must exhibit strong bokeh blur (near_blur_px={near_blur_px})"
+    );
+    assert_eq!(
+        focus_changed_px, 0,
+        "in-focus center pillar interior must stay 100% razor-sharp with zero bleed (changed={focus_changed_px}, max_diff={focus_max_diff})"
+    );
+    assert!(
+        far_blur_px >= 250,
+        "far background pillar must exhibit strong bokeh blur (far_blur_px={far_blur_px})"
+    );
+
+    // 2. FXAA 3.11 edge-aware anti-aliasing on 1x rendered rotated diagonal silhouettes!
+    let fxaa_cfg = engine_gpu_3d::Fxaa3dSettings::high_quality();
+    let fxaa_scene = build_scene(
+        [0.0, 0.0, 0.0],
+        engine_gpu_3d::DepthOfField3dSettings::default(),
+        fxaa_cfg,
+    );
+    let (stats_fxaa, _) = renderer
+        .render_frame(&mut gpu, &fxaa_scene, None)
+        .expect("render fxaa");
+    assert!(!stats_fxaa.dof_enabled && stats_fxaa.fxaa_enabled);
+    let rgba_fxaa = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let (fxaa_edge_px, _) = count_diff_rect(&rgba_off, &rgba_fxaa, 0, w, 0, h, 10);
+    // Top-left flat dark sky patch (x=4..24, y=4..24) must trigger FXAA early-exit (0 diff!).
+    let (_, flat_sky_diff) = count_diff_rect(&rgba_off, &rgba_fxaa, 4, 24, 4, 24, 1);
+
+    assert!(
+        fxaa_edge_px >= 120,
+        "FXAA 3.11 must smooth jagged high-contrast 1x edges (fxaa_edge_px={fxaa_edge_px})"
+    );
+    assert_eq!(
+        flat_sky_diff, 0,
+        "FXAA 3.11 must early-exit bit-identically on flat interiors (flat_sky_diff={flat_sky_diff})"
+    );
+
+    // 3. Combined DoF + FXAA +100 km camera-relative bit-identity!
+    let both_origin = build_scene([0.0, 0.0, 0.0], dof_cfg, fxaa_cfg);
+    let (stats_both, _) = renderer
+        .render_frame(&mut gpu, &both_origin, None)
+        .expect("render both origin");
+    assert!(stats_both.dof_enabled && stats_both.fxaa_enabled);
+    let rgba_both = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let both_far = build_scene([100_000.0, -5_000.0, 100_000.0], dof_cfg, fxaa_cfg);
+    renderer
+        .render_frame(&mut gpu, &both_far, None)
+        .expect("render both +100km");
+    let rgba_both_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = rgba_both
+        .iter()
+        .zip(rgba_both_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "combined DoF + FXAA must be 100% bit-identical at +100 km (max_diff={max_100km_diff})"
+    );
+
+    // 4. Live viewport resize roundtrip keeps DoF + FXAA bit-identical with zero leaks!
+    renderer.resize(&mut gpu, 240, 136).unwrap();
+    renderer.render_frame(&mut gpu, &both_origin, None).unwrap();
+    renderer.resize(&mut gpu, w, h).unwrap();
+    renderer.render_frame(&mut gpu, &both_origin, None).unwrap();
+    let rgba_after_resize = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_resize_diff = rgba_both
+        .iter()
+        .zip(rgba_after_resize.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "combined DoF + FXAA must roundtrip resize bit-identically (max_diff={max_resize_diff})"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_dof_fxaa_ok: backend={:?} near_blur_px={near_blur_px} focus_max_diff={focus_max_diff} far_blur_px={far_blur_px} fxaa_edge_px={fxaa_edge_px} flat_sky_diff={flat_sky_diff} 100km_exact=true resize_exact=true",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();
